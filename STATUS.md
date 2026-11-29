@@ -14,3 +14,5 @@
 - 🟡 dataset study
 ## Requests to other members
 - (name) → (name): ...
+- Rakan → Bashar, Anas: dashboard auth for the lab. `openapi.yaml` says the dashboard sends a bearer token; `dashboard/README.md` (PR #9) proposes a gateway-issued session cookie, and the production build sends no `Authorization`. The gateway implements the bearer token (`NEXUS_DASHBOARD_TOKEN`). Please decide one before the lab; a cookie needs a contract change (Anas).
+- Rakan → Anas: `IncidentSummary.title` is required in `openapi.yaml` but `Incident.title` is optional. The gateway falls back to `incident_id` as the title; make one of them match?
