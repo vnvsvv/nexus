@@ -86,7 +86,12 @@ threshold:
   min_distinct: 15
   window_seconds: 10
 ```
-Fires once per `(rule, process)` per `incident_window_seconds`; all contributing events become `matched` evidence.
+Counts per `(rule, process, group)` within an inclusive sliding window of event time. Fires once per `(rule, process)`
+while repeats keep coming within `incident_window_seconds` (the suppression window slides); a repeat, including the
+same process reaching the threshold for another group, is added as evidence instead. Evidence (`matched`) is one real
+event per counted distinct value (its latest retained event inside the window) plus the triggering event, capped at
+`max_threshold_bindings`, never fewer than `min_distinct` values. `scope: lineage(max_depth)` has no agreed semantics
+yet: the endpoint engine refuses a rule that uses it.
 
 ## Response block
 
