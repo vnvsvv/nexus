@@ -42,7 +42,7 @@ Rules that keep this simple and recoverable:
 5. **Least privilege:** the network-facing API has no capabilities. Only `nexus-response` can change nftables, and it re-validates every command, defaults to `dry_run=true`, and runs `nft` with fixed argument lists, never a shell string. Endpoint commands are never executed on the gateway; agents poll them.
 
 ## Run
-Development only (R3a: incident upsert, heartbeat, incident view). From the repo root:
+Development only (R3a: incident upsert, heartbeat, incident view and list). From the repo root:
 ```bash
 pip install -e . && pip install -r server/requirements.txt
 export NEXUS_DB_URL=postgresql+psycopg://nexus:CHANGE_ME@localhost:5432/nexus NEXUS_DASHBOARD_TOKEN=...
@@ -50,7 +50,7 @@ python -m server.manage init-db                      # create tables (idempotent
 python -m server.manage gen-token linux-vm-01 --os linux   # prints the agent token once
 uvicorn --factory server.api:create_app --port 8000  # TLS and port 8443 come in R3b
 ```
-Endpoints so far: `POST /api/v1/incidents`, `POST /api/v1/endpoints/{id}/heartbeat`, `GET /api/v1/incidents/{id}` (dashboard token). The rest of `openapi.yaml` is TODO (R3b).
+Endpoints so far: `POST /api/v1/incidents`, `POST /api/v1/endpoints/{id}/heartbeat`, `GET /api/v1/incidents` (list, filters `status`/`endpoint_id`/`severity`, `limit` 1-500, `offset`) and `GET /api/v1/incidents/{id}` (both dashboard token). The rest of `openapi.yaml` is TODO (R3b).
 
 ## Test with fixtures
 ```bash
@@ -66,6 +66,9 @@ The DB tests run only if the database name in `NEXUS_TEST_DB_URL` contains `test
 
 ## Run against mock server
 TODO (R3+).
+
+### With the dashboard (development)
+Bashar's dashboard dev server (`dashboard/`, Vite) proxies `/api/v1/incidents*` to `127.0.0.1:8000` and adds `Authorization: Bearer $NEXUS_MOCK_TOKEN`. To point it at this gateway instead of the mock, run the API on port 8000 as above and give both sides the same value: `NEXUS_DASHBOARD_TOKEN` here, `NEXUS_MOCK_TOKEN` in the dashboard shell. Then post an incident with an endpoint token (for example `tools/post_manual_incident.py`). Lab authentication for the dashboard (bearer token vs session cookie) is still open; see `STATUS.md`.
 
 ## Run in the lab
 TODO (R9).

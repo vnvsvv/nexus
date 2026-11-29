@@ -2,8 +2,8 @@
 
 Roadmap: R3. Implemented so far (R3a): bearer auth, POST /incidents (upsert),
 POST /endpoints/{endpoint_id}/heartbeat, GET /incidents/{incident_id}
-(ServerIncidentView assembled from the tables).
-TODO (R3b): GET /incidents list, commands, response, /endpoints, /network/*, /ti/hashes,
+(ServerIncidentView assembled from the tables), GET /incidents (IncidentSummary list).
+TODO (R3b): commands, response, /endpoints, /network/*, /ti/hashes,
 /stream (SSE), /stats, /export/correlations, /health.
 
 Boundaries (see server/README.md, "Processes"):
@@ -26,9 +26,9 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from fastapi import Body, Depends, FastAPI, Header, Request
+from fastapi import Body, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
@@ -210,6 +210,42 @@ def create_app(
             "config_hints": {},
         }
 
+    @app.get(f"{PREFIX}/incidents")
+    def list_incidents(
+        principal: Auth,
+        status: Literal["open", "closed"] | None = None,
+        endpoint_id: str | None = None,
+        severity: Literal["low", "medium", "high", "critical"] | None = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> dict[str, Any]:
+        require_dashboard(principal)
+        t = db.incidents
+        where = []
+        if status is not None:
+            where.append(t.c.status == status)
+        if endpoint_id is not None:
+            where.append(t.c.endpoint_id == endpoint_id)
+        if severity is not None:
+            where.append(t.c.severity == severity)
+        with engine.connect() as conn:
+            total = conn.execute(
+                select(func.count()).select_from(t).where(*where)
+            ).scalar_one()
+            rows = conn.execute(
+                select(t)
+                .where(*where)
+                .order_by(
+                    t.c.detected_at_utc.desc().nulls_last(),
+                    t.c.endpoint_id,
+                    t.c.incident_id,
+                )
+                .limit(limit)
+                .offset(offset)
+            ).all()
+            items = [incident_summary(conn, r) for r in rows]
+        return {"items": items, "total": total}
+
     @app.get(f"{PREFIX}/incidents/{{incident_id}}")
     def get_incident(incident_id: str, principal: Auth) -> JSONResponse:
         require_dashboard(principal)
@@ -365,6 +401,69 @@ def _flow(row: Any) -> dict[str, Any]:
                 "predicted_at_utc": _ts(row.ml_predicted_utc),
             }
         )
+    return out
+
+
+CORRELATION_STATES = ("matched", "ambiguous", "pending", "unmatched")
+
+
+def incident_summary(conn: Any, inc: Any) -> dict[str, Any]:
+    """One IncidentSummary (contracts/openapi.yaml) for a row of the incidents table.
+
+    Fields come from the stored endpoint document; correlation_summary counts the
+    correlation rows of the current version, and ml_suspicious counts the flows that
+    the ML labelled "suspicious" on this incident's matched gateway connections
+    (duplicates of a flow seen on another interface are not counted twice).
+    """
+    doc = inc.document
+    ic = db.incident_correlations
+    key = (
+        (ic.c.endpoint_id == inc.endpoint_id)
+        & (ic.c.incident_id == inc.incident_id)
+        & (ic.c.incident_version == inc.incident_version)
+    )
+    counts = dict(
+        conn.execute(
+            select(ic.c.state, func.count()).where(key).group_by(ic.c.state)
+        ).all()
+    )
+    summary = {s: counts.get(s, 0) for s in CORRELATION_STATES}
+    matched = select(ic.c.gateway_connection_id).where(
+        key & (ic.c.state == "matched") & ic.c.gateway_connection_id.is_not(None)
+    )
+    gf = db.gateway_flows
+    summary["ml_suspicious"] = conn.execute(
+        select(func.count())
+        .select_from(gf)
+        .where(
+            gf.c.gateway_connection_id.in_(matched)
+            & (gf.c.ml_label == "suspicious")
+            & gf.c.duplicate_of.is_(None)
+        )
+    ).scalar_one()
+    out = {
+        k: doc[k]
+        for k in (
+            "incident_id",
+            "incident_version",
+            "endpoint_id",
+            "os",
+            "status",
+            "severity",
+            "confidence",
+            "title",
+            "detected_at_utc",
+            "technique_ids",
+        )
+        if doc.get(k) is not None
+    }
+    # Incident.title is optional but IncidentSummary.title is required: fall back to
+    # the incident id, a label the dashboard can show, never an invented description.
+    out.setdefault("title", doc["incident_id"])
+    out["correlation_summary"] = summary
+    local = (doc.get("local_response") or {}).get("status")
+    if local is not None:
+        out["local_response_status"] = local
     return out
 
 

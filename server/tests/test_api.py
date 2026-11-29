@@ -318,3 +318,127 @@ def test_view_response_history_and_alerts(client, engine) -> None:
     assert validate_against_schema("server_incident_view", view) == []
     assert view["server"]["response_history"] == [{"command": cmd, "result": res}]
     assert view["server"]["network_alert_ids"] == ["alert-0001"]
+
+
+# ---------- GET /incidents (IncidentSummary list) ----------
+SUMMARY_REQUIRED = {
+    "incident_id",
+    "incident_version",
+    "endpoint_id",
+    "os",
+    "status",
+    "severity",
+    "confidence",
+    "title",
+    "detected_at_utc",
+    "technique_ids",
+    "correlation_summary",
+}
+
+
+def test_list_incidents_needs_dashboard_token(client) -> None:
+    assert client.get(INC).status_code == 401
+    r = client.get(INC, headers=_h(LIN_TOKEN))
+    assert r.status_code == 401 and r.json() == {"error": "dashboard token required"}
+
+
+@pytest.mark.parametrize(
+    "query", ["limit=0", "limit=501", "offset=-1", "status=new", "severity=urgent"]
+)
+def test_list_incidents_rejects_bad_query(client, query: str) -> None:
+    r = client.get(f"{INC}?{query}", headers=_h(DASH))
+    assert r.status_code == 400 and r.json()["error"] == "bad request"
+
+
+@requires_db
+def test_list_incidents_empty(client) -> None:
+    assert client.get(INC, headers=_h(DASH)).json() == {"items": [], "total": 0}
+
+
+@requires_db
+def test_list_incidents_matches_view_fixture(client, engine) -> None:
+    fx = load_fixture("server_incident_view_linux_l1.json")
+    client.post(INC, json=fx["incident"], headers=_h(LIN_TOKEN))
+    _seed_from_view_fixture(engine, fx)
+
+    body = client.get(INC, headers=_h(DASH)).json()
+    assert body["total"] == 1
+    (item,) = body["items"]
+    assert SUMMARY_REQUIRED <= set(item)
+    inc = fx["incident"]
+    for k in SUMMARY_REQUIRED - {"correlation_summary"}:
+        assert item[k] == inc[k], k
+    states = [c["state"] for c in fx["server"]["correlations"]]
+    suspicious = sum(
+        f["ml"]["label"] == "suspicious"
+        for ev in fx["server"]["network_evidence"]
+        for f in ev["flows"]
+    )
+    assert item["correlation_summary"] == {
+        "matched": states.count("matched"),
+        "ambiguous": states.count("ambiguous"),
+        "pending": states.count("pending"),
+        "unmatched": states.count("unmatched"),
+        "ml_suspicious": suspicious,
+    }
+    assert item["local_response_status"] == inc["local_response"]["status"]
+
+
+@requires_db
+def test_list_incidents_ml_suspicious_counts_matched_flows(client, engine) -> None:
+    fx = load_fixture("server_incident_view_linux_l1.json")
+    client.post(INC, json=fx["incident"], headers=_h(LIN_TOKEN))
+    _seed_from_view_fixture(engine, fx)
+    with engine.begin() as conn:
+        conn.execute(update(db.gateway_flows).values(ml_label="suspicious"))
+    (item,) = client.get(INC, headers=_h(DASH)).json()["items"]
+    flows = sum(len(ev["flows"]) for ev in fx["server"]["network_evidence"])
+    assert flows > 0 and item["correlation_summary"]["ml_suspicious"] == flows
+
+
+def _variant(endpoint_id: str, n: int, detected: str, **extra: Any) -> dict[str, Any]:
+    doc = _incident()
+    doc["endpoint_id"] = endpoint_id
+    doc["incident_id"] = f"{endpoint_id}:INC-TEST-{n:04d}"
+    doc["detected_at_utc"] = detected
+    doc.update(extra)
+    return doc
+
+
+@requires_db
+def test_list_incidents_order_filters_and_paging(client) -> None:
+    docs = [
+        _variant("linux-vm-01", 1, "2026-11-15T10:00:00.000Z", severity="low"),
+        _variant("linux-vm-01", 2, "2026-11-15T12:00:00.000Z", status="closed"),
+        _variant("linux-vm-01", 3, "2026-11-15T11:00:00.000Z"),
+    ]
+    for d in docs:
+        assert client.post(INC, json=d, headers=_h(LIN_TOKEN)).status_code == 200
+
+    def ids(query: str = "") -> tuple[list[str], int]:
+        body = client.get(f"{INC}?{query}", headers=_h(DASH)).json()
+        return [i["incident_id"] for i in body["items"]], body["total"]
+
+    newest_first = [
+        docs[1]["incident_id"],
+        docs[2]["incident_id"],
+        docs[0]["incident_id"],
+    ]
+    assert ids() == (newest_first, 3)
+    assert ids("limit=1&offset=1") == ([newest_first[1]], 3)
+    assert ids("status=closed") == ([docs[1]["incident_id"]], 1)
+    assert ids("severity=low") == ([docs[0]["incident_id"]], 1)
+    assert ids("endpoint_id=windows-vm-01") == ([], 0)
+
+
+@requires_db
+def test_list_incidents_shows_latest_version_and_title_fallback(client) -> None:
+    doc = _incident()
+    doc.pop("title", None)
+    client.post(INC, json=doc, headers=_h(LIN_TOKEN))
+    newer = copy.deepcopy(doc)
+    newer["incident_version"] = 2
+    client.post(INC, json=newer, headers=_h(LIN_TOKEN))
+    (item,) = client.get(INC, headers=_h(DASH)).json()["items"]
+    assert item["incident_version"] == 2
+    assert item["title"] == doc["incident_id"]
