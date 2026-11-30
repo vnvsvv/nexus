@@ -1,0 +1,1261 @@
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from copy import deepcopy
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+from nexus_eval.__main__ import main
+
+ROOT = Path(__file__).resolve().parents[2]
+INCIDENT = ROOT / "contracts/fixtures/incident_linux_l1.json"
+MANIFEST = Path(__file__).parent / "data/eval/l1-synthetic-manifest.json"
+
+
+@pytest.fixture
+def incident():
+    return json.loads(INCIDENT.read_text())
+
+
+@pytest.fixture
+def manifest():
+    return json.loads(MANIFEST.read_text())
+
+
+def run(tmp_path, incidents, manifests, expected_exit=0):
+    inc = tmp_path / "incidents.json"
+    inc.write_text(incidents if isinstance(incidents, str) else json.dumps(incidents))
+    if isinstance(manifests, list):
+        directory = tmp_path / "manifests"
+        directory.mkdir()
+        for index, item in enumerate(manifests):
+            (directory / f"{index}.json").write_text(json.dumps(item))
+        manifests = directory
+    elif isinstance(manifests, dict):
+        item = manifests
+        manifests = tmp_path / "manifest.json"
+        manifests.write_text(json.dumps(item))
+    md, data = tmp_path / "report.md", tmp_path / "report.json"
+    args = [
+        "compare",
+        "--incidents",
+        str(inc),
+        "--manifests",
+        str(manifests),
+        "--out",
+        str(md),
+        "--json-out",
+        str(data),
+        "--provenance",
+        "synthetic",
+    ]
+    assert main(args) == expected_exit
+    if expected_exit:
+        assert not md.exists() and not data.exists()
+        return None
+    report = json.loads(data.read_text())
+    return report["runs"][0] if len(report["runs"]) == 1 else report
+
+
+def test_complete_synthetic_fixture(tmp_path, incident, manifest):
+    result = run(tmp_path, incident, manifest)
+    assert result["status"] == "EVALUATED"
+    assert result["process_recall"] == {"numerator": 4, "denominator": 4, "value": 1.0}
+    assert (
+        result["edge_precision"]["numerator"]
+        == result["edge_precision"]["denominator"]
+        == 5
+    )
+    assert result["edge_precision"]["value"] == 1.0
+    assert result["root"]["classification"] == "CORRECT"
+    assert not result["evidence_integrity"]["findings"]
+    assert not result["unverified_expected_relationships"]
+
+
+def test_missing_process(tmp_path, incident, manifest):
+    incident["process_nodes"].pop(2)
+    result = run(tmp_path, incident, manifest)
+    assert result["process_recall"]["value"] == 0.75
+    assert result["missing_processes"] == [2]
+
+
+@pytest.mark.parametrize(
+    "change,index",
+    [("parent", 1), ("file_path", 3), ("operation", 3), ("dst_ip", 4), ("dst_port", 4)],
+)
+def test_incorrect_edges(tmp_path, incident, manifest, change, index):
+    if change == "parent":
+        incident["relationships"][index]["from"] = incident["root_process_instance_id"]
+    elif change == "file_path":
+        incident["relationships"][index]["to"] = "file:/test/other"
+    elif change == "operation":
+        incident["evidence"][3]["event"]["file"]["operation"] = "write"
+    else:
+        incident["connections"][0][change] = {"dst_ip": "192.0.2.55", "dst_port": 8123}[
+            change
+        ]
+    result = run(tmp_path, incident, manifest)
+    # A wait window and path identify the designated read but cannot exclude a
+    # separate write. Its binding to a read step is independently auditable.
+    if change == "operation":
+        assert result["relationships"][index]["classification"] == "UNVERIFIABLE"
+        assert "RULE_PREDICATE_MISMATCH" in {
+            f["code"] for f in result["evidence_integrity"]["findings"]
+        }
+    else:
+        assert result["relationships"][index]["classification"] == "VERIFIED_INCORRECT"
+
+
+@pytest.mark.parametrize(
+    "field", ["src_port", "src_ip", "protocol", "direction", "dst_ip", "dst_port"]
+)
+def test_partial_network_observation(tmp_path, incident, manifest, field):
+    del manifest["steps"][-1][field]
+    result = run(tmp_path, incident, manifest)
+    assert result["relationships"][4]["classification"] == "UNVERIFIABLE"
+    assert field in result["relationships"][4]["reason"]
+    assert result["edge_precision"]["value"] is None
+    assert result["edge_precision"]["lower_bound"] == 0.8
+
+
+def test_planned_target_is_not_observed(tmp_path, incident, manifest):
+    manifest["steps"].pop()
+    manifest["connection_observed"] = False
+    result = run(tmp_path, incident, manifest)
+    assert result["relationships"][4]["classification"] == "UNVERIFIABLE"
+
+
+def test_wrong_root(tmp_path, incident, manifest):
+    incident["root_process_instance_id"] = incident["process_nodes"][1][
+        "process_instance_id"
+    ]
+    assert run(tmp_path, incident, manifest)["root"]["classification"] == "INCORRECT"
+
+
+def test_duplicate_pid_ambiguous(tmp_path, incident, manifest):
+    duplicate = deepcopy(incident["process_nodes"][0])
+    duplicate["process_instance_id"] += "-duplicate"
+    incident["process_nodes"].append(duplicate)
+    result = run(tmp_path, incident, manifest)
+    assert result["root"]["classification"] == "UNVERIFIABLE"
+    assert result["ambiguous_processes"] == [0]
+
+
+def test_reused_pid_outside_observation(tmp_path, incident, manifest):
+    duplicate = deepcopy(incident["process_nodes"][2])
+    duplicate.update(
+        process_instance_id="linux-vm-01:old",
+        start_time_utc="2026-11-15T10:29:00.000Z",
+        end_time_utc="2026-11-15T10:29:01.000Z",
+    )
+    incident["process_nodes"].append(duplicate)
+    assert run(tmp_path, incident, manifest)["process_recall"]["value"] == 1.0
+
+
+def test_explicit_invoked_alias(tmp_path, incident, manifest):
+    manifest["root_binary"] = manifest["steps"][0]["binary"] = "/usr/bin/python3.11"
+    manifest["steps"][0]["invoked_binary"] = "/usr/bin/python3"
+    assert run(tmp_path, incident, manifest)["root"]["classification"] == "CORRECT"
+
+
+def test_no_basename_matching(tmp_path, incident, manifest):
+    manifest["root_binary"] = manifest["steps"][0]["binary"] = "/different/python3"
+    assert run(tmp_path, incident, manifest)["root"]["classification"] == "UNVERIFIABLE"
+
+
+def test_wrong_run_despite_detection_time(tmp_path, incident, manifest):
+    for row in [manifest, *manifest["steps"]]:
+        for field in ("start_utc", "end_utc", "observed_at_utc"):
+            if field in row:
+                row[field] = row[field].replace("10:30", "11:30")
+    incident["detected_at_utc"] = manifest["start_utc"]
+    incident["updated_at_utc"] = manifest["end_utc"]
+    result = run(tmp_path, incident, manifest)
+    assert result["status"] == "MISSING_INCIDENT"
+    assert result["process_recall"]["numerator"] == 0
+
+
+def test_multiple_runs_are_not_guessed(tmp_path, incident, manifest):
+    other = deepcopy(manifest)
+    other["start_utc"] = "2026-11-15T10:30:01.125Z"
+    result = run(tmp_path, incident, [manifest, other])
+    assert {item["status"] for item in result["runs"]} == {"AMBIGUOUS_INCIDENT"}
+
+
+def test_missing_incident(tmp_path, manifest):
+    result = run(tmp_path, [], manifest)
+    assert result["root"]["classification"] == "MISSING_INCIDENT"
+    assert result["missing_processes"] == [0, 1, 2, 4]
+    assert result["edge_precision"]["value"] is None
+
+
+def test_multiple_incidents_are_not_ranked(tmp_path, incident, manifest):
+    other = deepcopy(incident)
+    other["incident_id"] += "-second"
+    result = run(tmp_path, [other, incident], manifest)
+    assert result["status"] == "AMBIGUOUS_INCIDENT"
+    assert result["process_recall"]["value"] is None
+
+
+def test_scores_highest_version(tmp_path, incident, manifest):
+    newer = deepcopy(incident)
+    newer["incident_version"] = 2
+    newer["root_process_instance_id"] = newer["process_nodes"][1]["process_instance_id"]
+    result = run(tmp_path, [newer, incident, incident], manifest)
+    assert result["incident"]["version"] == 2
+    assert result["root"]["classification"] == "INCORRECT"
+
+
+@pytest.mark.parametrize(
+    "change,code",
+    [
+        ("unknown", "UNKNOWN_EVIDENCE_ID"),
+        ("duplicate", "DUPLICATE_EVIDENCE_ID"),
+        ("contradictory", "CONTRADICTORY_EVIDENCE_ID"),
+        ("nested", "EVIDENCE_ID_MISMATCH"),
+        ("irrelevant", "IRRELEVANT_RELATIONSHIP_EVIDENCE"),
+        ("empty", "MISSING_EVIDENCE_REFERENCES"),
+        ("fallback", "MISSING_UNCERTAINTY_GAP"),
+        ("placeholder", "OVERSTATED_CONFIDENCE"),
+        ("connection", "IRRELEVANT_CONNECTION_EVIDENCE"),
+        ("binding", "INVALID_RULE_BINDING_ROLE"),
+    ],
+)
+def test_evidence_integrity(tmp_path, incident, manifest, change, code):
+    edge = incident["relationships"][3]
+    if change == "unknown":
+        edge["evidence_event_ids"] = ["unknown"]
+    elif change in {"duplicate", "contradictory"}:
+        record = deepcopy(incident["evidence"][3])
+        if change == "duplicate":
+            record["role"] = "context"  # Same payload, conflicting binding role.
+        if change == "contradictory":
+            record["event"]["file"]["operation"] = "write"
+        incident["evidence"].append(record)
+    elif change == "nested":
+        incident["evidence"][3]["event"]["event_id"] = "linux-vm-01:evt-00000000ffff"
+    elif change == "irrelevant":
+        edge["evidence_event_ids"] = [incident["evidence"][0]["event_id"]]
+    elif change == "empty":
+        edge["evidence_event_ids"] = []
+    elif change == "fallback":
+        incident["evidence"][3]["event"]["attributes"][
+            "identity_resolution"
+        ] = "pid_start_time"
+        incident["gaps"] = [
+            {"code": "IDENTITY_INFERRED", "message": "unrelated", "related": ["wrong"]}
+        ]
+    elif change == "placeholder":
+        incident["process_nodes"][2]["placeholder"] = True
+    elif change == "connection":
+        incident["connections"][0]["src_port"] += 1
+    elif change == "binding":
+        incident["rule_matches"][0]["bindings"]["read"] = incident["evidence"][2][
+            "event_id"
+        ]
+    result = run(tmp_path, incident, manifest)
+    assert code in {
+        finding["code"] for finding in result["evidence_integrity"]["findings"]
+    }
+
+
+def test_inferred_relationship_with_relevant_gap(tmp_path, incident, manifest):
+    incident["relationships"][3]["basis"] = "inferred"
+    event = incident["evidence"][3]["event"]
+    event["attributes"]["identity_resolution"] = "pid_start_time"
+    incident["confidence"] = "medium"
+    incident["gaps"] = [
+        {
+            "code": "IDENTITY_INFERRED",
+            "message": "fallback",
+            "related": [event["event_id"]],
+        }
+    ]
+    result = run(tmp_path, incident, manifest)
+    assert result["edge_precision"]["value"] == 1.0
+    assert not result["evidence_integrity"]["findings"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "bad_json",
+        "duplicate_key",
+        "incident",
+        "same_version",
+        "missing_key",
+        "bad_time",
+        "bad_incident_time",
+        "empty_dir",
+        "duplicate_step",
+        "contradictory_root",
+        "invalid_pid",
+        "duplicate_run",
+        "no_process_for_file",
+    ],
+)
+def test_invalid_input_never_produces_reports(
+    tmp_path, incident, manifest, capsys, change
+):
+    if change == "bad_json":
+        incident = '{"secret payload":'
+    elif change == "duplicate_key":
+        incident = '{"key": 1, "key": 2}'
+    elif change == "incident":
+        incident["evidence"][3]["event"].pop("file")
+    elif change == "same_version":
+        other = deepcopy(incident)
+        other["confidence"] = "medium"
+        incident = [incident, other]
+    elif change == "missing_key":
+        manifest.pop("target")
+    elif change == "bad_time":
+        manifest["end_utc"] = "2026-02-30T10:30:07.100Z"
+    elif change == "bad_incident_time":
+        incident["detected_at_utc"] = "2026-02-30T10:30:07.100Z"
+    elif change == "empty_dir":
+        manifest = []
+    elif change == "duplicate_step":
+        manifest["steps"].append(deepcopy(manifest["steps"][2]))
+    elif change == "contradictory_root":
+        manifest["root_binary"] = "/wrong/python3"
+    elif change == "invalid_pid":
+        manifest["steps"][2]["pid"] = True
+    elif change == "duplicate_run":
+        manifest = [manifest, manifest]
+    elif change == "no_process_for_file":
+        manifest["steps"][3]["pid"] = 900
+    run(tmp_path, incident, manifest, expected_exit=2)
+    error = capsys.readouterr().err
+    assert error and "secret payload" not in error and str(tmp_path) not in error
+
+
+def test_empty_denominator(tmp_path, manifest):
+    manifest.update(steps=[], connection_observed=False)
+    result = run(tmp_path, [], manifest)
+    assert result["process_recall"] == {"numerator": 0, "denominator": 0, "value": None}
+    assert result["edge_precision"]["lower_bound"] is None
+
+
+def test_current_writer_shape_does_not_verify_historical_file(
+    tmp_path, incident, manifest
+):
+    spec = importlib.util.spec_from_file_location(
+        "l1_manifest_writer", ROOT / "lab/scenarios/l1_stage_and_send.py"
+    )
+    assert spec is not None and spec.loader is not None
+    writer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(writer)
+
+    def clock(value: str) -> str:
+        return f"{datetime.fromisoformat(value).timestamp():.6f}"
+
+    reader, client = manifest["steps"][2], manifest["steps"][4]
+    trace = (
+        f"reader\t{reader['pid']}\t{clock(reader['start_utc'])}\t{clock(reader['end_utc'])}\t0\n"
+        "socket\t\t0\t192.168.20.10\t8443\t200\n"
+        f"client\t{client['pid']}\t{clock(client['start_utc'])}\t{clock(client['end_utc'])}\t0\n"
+    )
+    manifest["steps"][2:] = writer.child_steps(trace, manifest["steps"][1]["pid"])
+    result = run(tmp_path, incident, manifest)
+    assert result["process_recall"]["value"] == 1.0
+    # The historical path and the current writer refer to different accesses.
+    assert result["relationships"][3]["classification"] == "UNVERIFIABLE"
+    assert result["relationships"][4]["classification"] == "UNVERIFIABLE"
+
+
+def test_report_cli_is_deterministic(tmp_path):
+    outputs = []
+    for suffix in ("first", "second"):
+        md, data = tmp_path / f"{suffix}.md", tmp_path / f"{suffix}.json"
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "nexus_eval",
+                "compare",
+                "--incidents",
+                str(INCIDENT),
+                "--manifests",
+                str(MANIFEST),
+                "--out",
+                str(md),
+                "--json-out",
+                str(data),
+                "--provenance",
+                "synthetic",
+            ],
+            env=os.environ
+            | {
+                "PYTHONPATH": os.pathsep.join(
+                    (str(ROOT / "endpoint-linux"), os.environ.get("PYTHONPATH", ""))
+                )
+            },
+            cwd=ROOT,
+            check=True,
+        )
+        outputs.append((md.read_bytes(), data.read_bytes()))
+    assert outputs[0] == outputs[1]
+    assert b"Synthetic" in outputs[0][0] and b"100.0%" in outputs[0][0]
+    assert str(ROOT).encode() not in outputs[0][1]
+
+
+def test_stale_open_lifetime_does_not_verify_root(tmp_path, incident, manifest):
+    node = incident["process_nodes"][0]
+    event = incident["evidence"][0]["event"]
+    old = "2026-11-15T09:00:00.000Z"
+    node["start_time_utc"] = event["process_start_time_utc"] = event[
+        "timestamp_utc"
+    ] = old
+    result = run(tmp_path, incident, manifest)
+    assert result["root"]["classification"] == "UNVERIFIABLE"
+    assert result["unverifiable_processes"] == [0]
+
+
+def test_parent_ppid_can_disambiguate_without_using_reported_edges(
+    tmp_path, incident, manifest
+):
+    node = deepcopy(incident["process_nodes"][2])
+    node["process_instance_id"] += "-rival"
+    event = deepcopy(incident["evidence"][2])
+    event["event_id"] = event["event"]["event_id"] = "linux-vm-01:evt-00000000abcd"
+    event["event"]["process_instance_id"] = node["process_instance_id"]
+    event["event"]["ppid"] = 999
+    incident["process_nodes"].append(node)
+    incident["evidence"].append(event)
+    assert run(tmp_path, incident, manifest)["process_recall"]["value"] == 1.0
+
+
+def test_same_pid_can_be_matched_twice_with_distinct_incarnations(
+    tmp_path, incident, manifest
+):
+    later = deepcopy(manifest["steps"][2])
+    later.update(
+        start_utc="2026-11-15T10:30:06.100Z", end_utc="2026-11-15T10:30:06.500Z"
+    )
+    manifest["steps"].append(later)
+    duplicate = deepcopy(incident["process_nodes"][2])
+    duplicate.update(
+        process_instance_id="linux-vm-01:new-cat",
+        start_time_utc=later["start_utc"],
+        end_time_utc=later["end_utc"],
+    )
+    incident["process_nodes"].append(duplicate)
+    result = run(tmp_path, incident, manifest)
+    assert result["process_recall"]["value"] == 1.0
+    assert (
+        result["processes"][2]["process_instance_id"]
+        != result["processes"][-1]["process_instance_id"]
+    )
+
+
+def test_node_with_undated_start_cannot_count_twice(tmp_path, incident, manifest):
+    later = deepcopy(manifest["steps"][2])
+    later.update(
+        start_utc="2026-11-15T10:30:06.100Z", end_utc="2026-11-15T10:30:06.500Z"
+    )
+    manifest["steps"].append(later)
+    node = incident["process_nodes"][2]
+    node.pop("start_time_utc")
+    node.pop("end_time_utc")
+    incident["evidence"] = [
+        r
+        for r in incident["evidence"]
+        if r["event"]["process_instance_id"] != node["process_instance_id"]
+    ]
+    result = run(tmp_path, incident, manifest)
+    assert result["ambiguous_processes"] == [2, 6]
+
+
+@pytest.mark.parametrize("edge,steps", [(0, [0, 1]), (1, [1, 2])])
+def test_unreported_edge_does_not_change_reported_edge_precision(
+    tmp_path, incident, manifest, edge, steps
+):
+    incident["relationships"].pop(edge)
+    result = run(tmp_path, incident, manifest)
+    assert result["edge_precision"]["value"] == 1.0
+    assert result["unverified_expected_relationships"] == [
+        {
+            "type": "PARENT_OF",
+            "manifest_steps": steps,
+            "classification": "NO_CORRESPONDING_REPORTED_EDGE",
+        }
+    ]
+
+
+def test_all_unverifiable_edges_have_no_lower_bound(tmp_path, incident, manifest):
+    incident["relationships"] = incident["relationships"][4:]
+    manifest["steps"][-1].pop("src_port")
+    result = run(tmp_path, incident, manifest)
+    assert (
+        result["edge_precision"]["value"]
+        is result["edge_precision"]["lower_bound"]
+        is None
+    )
+
+
+def test_external_parent_without_native_id_requires_gap(tmp_path, incident, manifest):
+    incident["process_nodes"][0].pop("parent_process_instance_id")
+    incident["evidence"][0]["event"].pop("parent_process_instance_id")
+    findings = run(tmp_path, incident, manifest)["evidence_integrity"]["findings"]
+    assert {(item["code"], item["location"]) for item in findings} >= {
+        ("MISSING_UNCERTAINTY_GAP", "process_nodes/0"),
+        ("OVERSTATED_CONFIDENCE", "confidence"),
+    }
+
+
+def test_dns_relationship_is_audited_outside_precision(tmp_path, incident, manifest):
+    incident["relationships"].append(
+        {
+            "type": "RESOLVED",
+            "from": incident["root_process_instance_id"],
+            "to": "dns:test.invalid",
+            "basis": "observed",
+            "evidence_event_ids": [incident["evidence"][0]["event_id"]],
+        }
+    )
+    result = run(tmp_path, incident, manifest)
+    assert result["edge_precision"]["denominator"] == 5
+    assert result["evidence_integrity"]["relationships_audited"] == 6
+    assert result["evidence_integrity"]["findings"][0]["location"] == "relationships/5"
+
+
+def test_no_output_overwrites_input_or_other_format(tmp_path):
+    before = MANIFEST.read_bytes()
+    args = [
+        "compare",
+        "--incidents",
+        str(INCIDENT),
+        "--manifests",
+        str(MANIFEST),
+        "--out",
+        str(MANIFEST),
+        "--json-out",
+        str(tmp_path / "report.json"),
+    ]
+    assert main(args) == 2
+    assert MANIFEST.read_bytes() == before
+    assert not (tmp_path / "report.json").exists()
+
+
+def test_unwritable_report_destination_is_an_operational_failure(tmp_path):
+    md = tmp_path / "report.md"
+    md.write_text("existing report")
+    args = [
+        "compare",
+        "--incidents",
+        str(INCIDENT),
+        "--manifests",
+        str(MANIFEST),
+        "--out",
+        str(md),
+        "--json-out",
+        str(tmp_path / "missing-dir" / "report.json"),
+    ]
+    assert main(args) == 3
+    assert md.read_text() == "existing report"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["report.md"]
+
+
+def test_socket_claim_with_unknown_port_stays_unknown(tmp_path, incident, manifest):
+    incident["connections"][0]["src_port"] = 0
+    result = run(tmp_path, incident, manifest)
+    assert result["relationships"][4]["classification"] == "UNVERIFIABLE"
+    codes = {finding["code"] for finding in result["evidence_integrity"]["findings"]}
+    assert {
+        "IRRELEVANT_CONNECTION_EVIDENCE",
+        "MISSING_SUPPORTED_HOST_CONNECTION",
+    } <= codes
+
+
+def test_network_event_can_be_compared_when_host_connection_is_missing(
+    tmp_path, incident, manifest
+):
+    incident["connections"].clear()
+    result = run(tmp_path, incident, manifest)
+    assert result["relationships"][4]["classification"] == "VERIFIED_CORRECT"
+    assert [f["code"] for f in result["evidence_integrity"]["findings"]] == [
+        "MISSING_SUPPORTED_HOST_CONNECTION"
+    ]
+
+
+def test_version_chain_that_changes_runs_is_ambiguous(tmp_path, incident, manifest):
+    newer = deepcopy(incident)
+    newer["incident_version"] = 2
+    for node in newer["process_nodes"]:
+        for field in ("start_time_utc", "end_time_utc"):
+            if field in node:
+                node[field] = node[field].replace("10:30", "11:30")
+    for item in newer["evidence"]:
+        for field in ("timestamp_utc", "process_start_time_utc"):
+            if field in item["event"]:
+                item["event"][field] = item["event"][field].replace("10:30", "11:30")
+    for match in newer["rule_matches"]:
+        match["matched_at_utc"] = match["matched_at_utc"].replace("10:30", "11:30")
+    other = deepcopy(manifest)
+    for row in [other, *other["steps"]]:
+        for field in ("start_utc", "end_utc", "observed_at_utc"):
+            if field in row:
+                row[field] = row[field].replace("10:30", "11:30")
+    result = run(tmp_path, [newer, incident], [manifest, other])
+    assert [row["status"] for row in result["runs"]] == ["AMBIGUOUS_INCIDENT"] * 2
+    assert len(result["other_incident_audits"]) == 2
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "context",
+        "ppid",
+        "scope",
+        "duplicate",
+        "extra",
+        "binding",
+        "annotation",
+        "coverage",
+        "partial",
+    ],
+)
+def test_audit_regression(case, tmp_path, incident, manifest):
+    nodes, events, edges = (
+        incident[k] for k in ("process_nodes", "evidence", "relationships")
+    )
+    if case == "context":
+        context = nodes[1].copy()
+        for node in nodes:
+            node["pid"] += 10000
+        for item in events:
+            item["event"]["pid"] += 10000
+            item["event"]["ppid"] += 10000
+        nodes.append(
+            context | {"role": "context", "process_instance_id": "linux-vm-01:context"}
+        )
+    elif case == "ppid":
+        events[0]["event"]["ppid"] = 9999
+    elif case == "scope":
+        for node in nodes:
+            node["process_instance_id"] = "foreign:" + node["process_instance_id"]
+    elif case == "duplicate":
+        edges[3]["to"] = "file:/wrong"
+        edges.extend([edges[0]] * 20)
+    elif case == "extra":
+        item = deepcopy(events[3])
+        item["event_id"] = item["event"]["event_id"] = "linux-vm-01:evt-000000000abc"
+        item["role"] = "context"
+        item["event"]["file"]["path"] = "/other"
+        events.append(item)
+        edges.append(
+            edges[3] | {"to": "file:/other", "evidence_event_ids": [item["event_id"]]}
+        )
+    elif case == "binding":
+        b = incident["rule_matches"][0]["bindings"]
+        b["net"], b["read"] = b["read"], b["net"]
+    elif case == "annotation":
+        events[3]["event"]["attributes"]["identity_resolution"] = {}
+    elif case == "coverage":
+        del edges[1:]
+    else:
+        del nodes[2:]
+    r = run(tmp_path, incident, manifest)
+    if case == "context":
+        assert r["association"] == "UNASSOCIATED"
+    elif case == "ppid":
+        assert r["root"]["classification"] == "UNVERIFIABLE"
+    elif case == "scope":
+        assert r["process_recall"]["numerator"] == 0
+    elif case == "duplicate":
+        assert r["edge_precision"]["value"] == 0.8
+    elif case == "extra":
+        assert r["relationships"][-1]["classification"] == "UNVERIFIABLE"
+    elif case in ("binding", "annotation"):
+        code = (
+            "RULE_STEP_TYPE_MISMATCH"
+            if case == "binding"
+            else "UNSUPPORTED_IDENTITY_RESOLUTION"
+        )
+        assert code in {f["code"] for f in r["evidence_integrity"]["findings"]}
+    elif case == "coverage":
+        assert r["expected_edge_coverage"]["value"] == 0.2
+    else:
+        assert r["process_recall"]["value"] == 0.5
+
+
+def test_declared_provenance_and_supported_coverage(tmp_path, incident, manifest):
+    incident["relationships"][0]["evidence_event_ids"] = []
+    r = run(tmp_path, incident, manifest)
+    assert r["expected_edge_coverage"]["value"] == 1.0
+    assert r["verified_correct_with_passing_edge_audit"] == 4
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["provenance"] == {
+        "caller_declared": "synthetic",
+        "acquisition_verified": False,
+    }
+
+
+def test_unknown_rule_version_is_disclosed(tmp_path, incident, manifest):
+    incident["rule_matches"][0]["rule_version"] = "unavailable"
+    run(tmp_path, incident, manifest)
+    report = json.loads((tmp_path / "report.json").read_text())
+    audit = report["other_incident_audits"][0]["evidence_integrity"]
+    assert "RULE_STEP_UNVERIFIABLE" in {f["code"] for f in audit["findings"]}
+
+
+def test_extra_socket_is_outside_ground_truth(tmp_path, incident, manifest):
+    item = deepcopy(incident["evidence"][-1])
+    identity = "linux-vm-01:evt-000000000abc"
+    item["event_id"] = item["event"]["event_id"] = identity
+    item["event"]["network"]["dst_port"] = 9000
+    item["role"] = "context"
+    incident["evidence"].append(item)
+    incident["relationships"].append(
+        incident["relationships"][-1]
+        | {"to": "net:192.168.20.10:9000/TCP", "evidence_event_ids": [identity]}
+    )
+    r = run(tmp_path, incident, manifest)
+    assert r["relationships"][-1]["classification"] == "UNVERIFIABLE"
+
+
+def test_unlinked_starts_do_not_associate(tmp_path, incident, manifest):
+    bindings = incident["rule_matches"][0]["bindings"]
+    for step in ("net", "read"):
+        del bindings[step]
+    for item in incident["evidence"]:
+        item["event"].pop("ppid", None)
+        item["event"].pop("parent_process_instance_id", None)
+    assert run(tmp_path, incident, manifest)["association"] == "UNASSOCIATED"
+
+
+def test_conflicting_start_binary_withholds_root(tmp_path, incident, manifest):
+    incident["evidence"][0]["event"]["binary"] = "/foreign"
+    result = run(tmp_path, incident, manifest)
+    assert result["root"]["classification"] == "UNVERIFIABLE"
+    assert result["process_recall"]["numerator"] == 3
+
+
+def test_unknown_rule_without_bindings_is_unverifiable(tmp_path, incident, manifest):
+    incident["rule_matches"][0].update(rule_version="unavailable", bindings={})
+    run(tmp_path, incident, manifest)
+    report = json.loads((tmp_path / "report.json").read_text())
+    findings = report["other_incident_audits"][0]["evidence_integrity"]["findings"]
+    assert "RULE_STEP_UNVERIFIABLE" in {finding["code"] for finding in findings}
+
+
+def test_missing_binding_is_reported(tmp_path, incident, manifest):
+    del incident["rule_matches"][0]["bindings"]["read"]
+    result = run(tmp_path, incident, manifest)
+    assert "MISSING_RULE_BINDING" in {
+        finding["code"] for finding in result["evidence_integrity"]["findings"]
+    }
+
+
+def test_equivalent_network_target_cannot_inflate_precision(
+    tmp_path, incident, manifest
+):
+    edges = incident["relationships"]
+    edges[3]["to"] = "file:/wrong"
+    edges.append(edges[-1] | {"to": edges[-1]["to"].replace(":8443/", ":08443/")})
+    result = run(tmp_path, incident, manifest)
+    assert result["edge_precision"]["value"] == 0.8
+    assert result["duplicate_relationship_indices"] == [5]
+
+
+def test_uncertain_association_without_node_clocks(tmp_path, incident, manifest):
+    incident["evidence"].clear()
+    for node in incident["process_nodes"]:
+        node.pop("start_time_utc", None)
+    result = run(tmp_path, incident, manifest)
+    assert result["process_recall"]["value"] is None
+    assert result["root"]["classification"] == "UNVERIFIABLE"
+
+
+def test_internal_parent_identity_conflict_withholds_credit(
+    tmp_path, incident, manifest
+):
+    incident["process_nodes"][0]["parent_process_instance_id"] = "linux-vm-01:other"
+    result = run(tmp_path, incident, manifest)
+    assert result["root"]["classification"] == "UNVERIFIABLE"
+
+
+def test_empty_export_has_no_measured_recall_or_coverage(tmp_path, manifest):
+    result = run(tmp_path, [], manifest)
+    assert result["association"] == "UNASSOCIATED"
+    assert result["process_recall"]["value"] is None
+    assert result["expected_edge_coverage"]["value"] is None
+    assert result["expected_edge_coverage"]["denominator"] == 5
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["starts", "duplicate_conflict", "parents", "late_start", "replay", "upgrade"],
+)
+def test_native_start_consistency(tmp_path, incident, manifest, case):
+    events = incident["evidence"]
+    node = incident["process_nodes"][0]
+    extra = deepcopy(events[0])
+    if case != "duplicate_conflict" and case != "replay":
+        extra["event_id"] = extra["event"]["event_id"] = "linux-vm-01:evt-000000000abc"
+    if case in ("starts", "late_start"):
+        node.pop("start_time_utc")
+        extra["event"]["timestamp_utc"] = extra["event"]["process_start_time_utc"] = (
+            "2026-11-15T10:30:03.000Z"
+        )
+    if case == "late_start":
+        events.pop(0)
+    if case in ("parents", "duplicate_conflict"):
+        extra["event"]["ppid"] = 5555
+    if case == "upgrade":
+        extra["event"]["attributes"]["identity_resolution"] = "placeholder"
+        extra["event"]["timestamp_utc"] = "2026-11-15T10:30:01.110Z"
+        extra["event"].pop("process_start_time_utc")
+        events.insert(0, extra)
+    else:
+        events.append(extra)
+    result = run(tmp_path, incident, manifest)
+    if case in ("replay", "upgrade"):
+        assert result["process_recall"]["numerator"] == 4
+        assert result["root"]["classification"] == "CORRECT"
+        assert result["verified_correct_with_passing_edge_audit"] == 5
+    else:
+        assert result["process_recall"]["numerator"] == 3
+        assert result["root"]["classification"] == "UNVERIFIABLE"
+        assert result["verified_correct_with_passing_edge_audit"] < 5
+        if case != "late_start":
+            assert 0 not in result["evidence_integrity"]["passed_relationship_indices"]
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_native_parent_anchors(tmp_path, incident, manifest, partial):
+    for item in incident["evidence"]:
+        item["event"].pop("ppid", None)
+    if partial:
+        del incident["process_nodes"][3:]
+        del incident["relationships"][2:]
+    result = run(tmp_path, incident, manifest)
+    assert result["status"] == "EVALUATED"
+    assert result["root"]["classification"] == "CORRECT"
+
+
+def test_duplicate_wrong_socket_target(tmp_path, incident, manifest):
+    edges = incident["relationships"]
+    edges[-1]["to"] = "net:192.168.20.10:1111/TCP"
+    edges.append(edges[-1] | {"to": "net:192.168.20.10:01111/TCP"})
+    assert run(tmp_path, incident, manifest)["edge_precision"]["value"] == 0.8
+
+
+def test_read_binding_cannot_identify_extra_write(tmp_path, incident, manifest):
+    read = incident["evidence"][3]
+    write = deepcopy(read)
+    write["event_id"] = write["event"]["event_id"] = "linux-vm-01:evt-000000000abc"
+    write["event"]["timestamp_utc"] = "2026-11-15T10:30:02.051Z"
+    write["event"]["file"]["operation"] = "write"
+    incident["evidence"].append(write)
+    incident["relationships"].append(
+        incident["relationships"][3] | {"evidence_event_ids": [write["event_id"]]}
+    )
+    for item in (read, write):
+        incident["rule_matches"][0]["bindings"]["read"] = item["event_id"]
+        result = run(tmp_path, incident, manifest)
+        assert result["relationships"][-1]["classification"] == "UNVERIFIABLE"
+
+
+def test_binding_predicates(tmp_path, incident, manifest):
+    b = incident["rule_matches"][0]["bindings"]
+    b["interp"], b["shell"] = b["shell"], b["interp"]
+    audit = run(tmp_path, incident, manifest)["evidence_integrity"]
+    assert "RULE_PREDICATE_MISMATCH" in {f["code"] for f in audit["findings"]}
+
+
+def test_unavailable_rule_directory(tmp_path, incident, manifest, monkeypatch):
+    from nexus_eval import evidence
+
+    monkeypatch.setattr(evidence, "RULE_DIRECTORY", tmp_path / "absent", raising=False)
+    assert run(tmp_path, incident, manifest)["status"] == "UNASSOCIATED"
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert any(
+        f["code"] == "RULE_STEP_UNVERIFIABLE"
+        for f in report["other_incident_audits"][0]["evidence_integrity"]["findings"]
+    )
+
+
+@pytest.mark.parametrize("case", ["wait", "exit", "open"])
+def test_wait_and_exit_bounds(tmp_path, incident, manifest, case):
+    node = incident["process_nodes"][2]
+    if case == "open":
+        node.pop("end_time_utc")
+    else:
+        node["end_time_utc"] = "2026-11-15T11:00:00.000Z"
+        if case == "wait":
+            incident["evidence"].pop(4)
+    assert run(tmp_path, incident, manifest)["process_recall"]["numerator"] == (
+        4 if case == "open" else 3
+    )
+
+
+def test_future_bindings_cannot_anchor(tmp_path, incident, manifest):
+    incident["rule_matches"][0]["matched_at_utc"] = "2026-11-15T09:00:00.000Z"
+    assert run(tmp_path, incident, manifest)["association"] == "UNASSOCIATED"
+
+
+def test_separate_socket_occurrences(tmp_path, incident, manifest):
+    observed = manifest["steps"][-1]
+    second = observed | {"start_utc": "2026-11-15T10:30:06.500Z"}
+    observed["end_utc"] = "2026-11-15T10:30:06.100Z"
+    manifest["steps"].append(second)
+    event = deepcopy(incident["evidence"][-1])
+    event["event_id"] = event["event"]["event_id"] = "linux-vm-01:evt-000000000abc"
+    event["event"]["timestamp_utc"] = second["start_utc"]
+    event["role"] = "context"
+    incident["evidence"].append(event)
+    incident["relationships"].append(
+        incident["relationships"][-1] | {"evidence_event_ids": [event["event_id"]]}
+    )
+    r = run(tmp_path, incident, manifest)
+    assert (
+        r["edge_precision"]["numerator"]
+        == r["expected_edge_coverage"]["denominator"]
+        == 6
+    )
+
+
+def test_native_activity_after_exit_disputes_lifetime(tmp_path, incident, manifest):
+    incident["evidence"][3]["event"]["timestamp_utc"] = "2026-11-15T10:30:02.061Z"
+    r = run(tmp_path, incident, manifest)
+    assert r["process_recall"]["numerator"] == 3
+
+
+def test_replay_is_disclosed_without_failing_audit(tmp_path, incident, manifest):
+    item = incident["evidence"][0]
+    incident["evidence"].append(deepcopy(item))
+    audit = run(tmp_path, incident, manifest)["evidence_integrity"]
+    assert audit["status"] == "PASS"
+    assert audit["replayed_evidence_ids"] == [item["event_id"]]
+
+
+def test_manifest_parent_conflict_through_native_link(tmp_path, incident, manifest):
+    for item in incident["evidence"]:
+        item["event"].pop("ppid", None)
+    manifest["steps"][2]["parent_pid"] = 9000
+    r = run(tmp_path, incident, manifest)
+    assert r["process_recall"]["numerator"] == 3
+
+
+def test_native_sibling_binding_anchors(tmp_path, incident, manifest):
+    bindings = incident["rule_matches"][0]["bindings"]
+    del bindings["interp"], bindings["shell"]
+    for item in incident["evidence"]:
+        item["event"].pop("ppid", None)
+    assert run(tmp_path, incident, manifest)["status"] == "EVALUATED"
+
+
+def test_contradictory_network_identity_cannot_disappear(tmp_path, incident, manifest):
+    record = deepcopy(incident["evidence"][-1])
+    record["event"]["pid"] += 100
+    incident["evidence"].append(record)
+    r = run(tmp_path, incident, manifest)
+    assert r["process_recall"]["numerator"] == 3
+
+
+def test_network_binding_predicate(tmp_path, incident, manifest):
+    incident["evidence"][-1]["event"]["network"]["dst_ip"] = "127.0.0.2"
+    audit = run(tmp_path, incident, manifest)["evidence_integrity"]
+    assert "RULE_PREDICATE_MISMATCH" in {f["code"] for f in audit["findings"]}
+
+
+@pytest.mark.parametrize(
+    "case", ["contradictory", "matching", "absent", "unresolved", "ambiguous"]
+)
+def test_root_node_parent_against_manifest(tmp_path, incident, manifest, case):
+    root = incident["process_nodes"][0]
+    start = incident["evidence"][0]["event"]
+    start.pop("ppid")
+    start.pop("parent_process_instance_id")
+    incident["confidence"] = "medium"
+    incident["gaps"].append(
+        {"code": "PARENT_NOT_OBSERVED", "message": "Parent missing from start event."}
+    )
+    if case == "absent":
+        root.pop("parent_process_instance_id")
+    elif case != "unresolved":
+        parent = root | {
+            "process_instance_id": root["parent_process_instance_id"],
+            "pid": 1800 if case == "matching" else 8123,
+            "role": "context",
+        }
+        parent.pop("parent_process_instance_id")
+        incident["process_nodes"].append(parent)
+        if case == "ambiguous":
+            incident["process_nodes"].append(parent | {"pid": 1800})
+
+    result = run(tmp_path, incident, manifest)
+    if case == "contradictory":
+        assert result["process_recall"]["numerator"] == 3
+        assert result["root"]["classification"] == "UNVERIFIABLE"
+        assert result["expected_edge_coverage"]["numerator"] == 4
+    else:
+        assert result["process_recall"]["numerator"] == 4
+        assert result["root"]["classification"] == "CORRECT"
+
+
+@pytest.mark.parametrize(
+    "case,code",
+    [
+        ("foreign", "FOREIGN_PROCESS_NAMESPACE"),
+        ("contradictory", "CONTRADICTORY_EVIDENCE_ID"),
+        ("unknown", "UNKNOWN_EVIDENCE_ID"),
+        ("after_exit", "CONNECTION_PROCESS_LIFETIME_CONFLICT"),
+        ("extra_reference", "UNKNOWN_EVIDENCE_ID"),
+    ],
+)
+def test_network_occurrence_requires_usable_linkage(
+    tmp_path, incident, manifest, case, code
+):
+    item = incident["evidence"][-1]
+    edge = incident["relationships"][-1]
+    conn = incident["connections"][0]
+    unknown = "linux-vm-01:evt-000000000abc"
+    if case == "foreign":
+        item["event"]["process_instance_id"] = "foreign:exec-curl01"
+    elif case == "contradictory":
+        copy = deepcopy(item)
+        copy["event"]["network"]["dst_port"] = 9000
+        incident["evidence"].append(copy)
+    elif case == "unknown":
+        edge["evidence_event_ids"] = conn["evidence_event_ids"] = [unknown]
+    elif case == "after_exit":
+        incident["process_nodes"][-1]["end_time_utc"] = "2026-11-15T10:30:06.050Z"
+        conn["first_seen_utc"] = "2026-11-15T10:30:06.900Z"
+        incident["evidence"].pop()
+        del incident["rule_matches"][0]["bindings"]["net"]
+    else:
+        edge["evidence_event_ids"].append(unknown)
+        conn["evidence_event_ids"].append(unknown)
+    result = run(tmp_path, incident, manifest)
+    valid = case == "extra_reference"
+    assert result["relationships"][-1]["classification"] == (
+        "VERIFIED_CORRECT" if valid else "UNVERIFIABLE"
+    )
+    assert result["expected_edge_coverage"]["numerator"] == (5 if valid else 4)
+    assert code in {f["code"] for f in result["evidence_integrity"]["findings"]}
+
+
+@pytest.mark.parametrize("case", ["unrelated_write", "wrong_path", "read", "missing"])
+def test_file_path_contradiction_requires_relevant_occurrence(
+    tmp_path, incident, manifest, case
+):
+    edge = incident["relationships"][3]
+    if case == "unrelated_write":
+        item = deepcopy(incident["evidence"][3])
+        item["event_id"] = item["event"]["event_id"] = "linux-vm-01:evt-000000000abc"
+        item["role"] = "context"
+        item["event"]["timestamp_utc"] = "2026-11-15T10:30:02.050Z"
+        item["event"]["file"]["operation"] = "write"
+        incident["evidence"].append(item)
+        edge["evidence_event_ids"] = [item["event_id"]]
+    if case in ("unrelated_write", "wrong_path"):
+        edge["to"] = "file:/unrecorded"
+    if case == "missing":
+        edge["evidence_event_ids"] = []
+    result = run(tmp_path, incident, manifest)
+    expected = {
+        "unrelated_write": "UNVERIFIABLE",
+        "wrong_path": "VERIFIED_INCORRECT",
+        "read": "VERIFIED_CORRECT",
+        "missing": "UNVERIFIABLE",
+    }
+    assert result["relationships"][3]["classification"] == expected[case]
+    if case == "unrelated_write":
+        assert "IRRELEVANT_RELATIONSHIP_EVIDENCE" in {
+            f["code"] for f in result["evidence_integrity"]["findings"]
+        }
+
+
+@pytest.mark.parametrize("case", ["future", "exited", "overlap", "unknown", "reused"])
+def test_parent_instance_lifetime(tmp_path, incident, manifest, case):
+    root, shell, reader = incident["process_nodes"][:3]
+    if case == "reused":
+        parent = shell | {
+            "process_instance_id": "linux-vm-01:old-shell",
+            "start_time_utc": "2026-11-15T10:30:01.400Z",
+            "end_time_utc": "2026-11-15T10:30:01.700Z",
+            "role": "context",
+        }
+        old_shell = manifest["steps"][1] | {
+            "start_utc": parent["start_time_utc"],
+            "end_utc": parent["end_time_utc"],
+        }
+        manifest["steps"].append(old_shell)
+        reader["parent_process_instance_id"] = parent["process_instance_id"]
+        for item in incident["evidence"]:
+            if item["event"]["pid"] == reader["pid"]:
+                item["event"]["parent_process_instance_id"] = parent[
+                    "process_instance_id"
+                ]
+    else:
+        parent = {
+            "process_instance_id": root["parent_process_instance_id"],
+            "parent_process_instance_id": "linux-vm-01:external-parent",
+            "pid": 1800,
+            "binary": "/usr/bin/parent",
+            "role": "context",
+        }
+        if case == "future":
+            parent["start_time_utc"] = "2026-11-15T10:30:05.000Z"
+        elif case == "exited":
+            parent["end_time_utc"] = "2026-11-15T10:30:01.119Z"
+        elif case == "overlap":
+            parent["start_time_utc"] = "2026-11-15T10:30:01.000Z"
+            parent["end_time_utc"] = "2026-11-15T10:30:01.120Z"
+    incident["process_nodes"].append(parent)
+    result = run(tmp_path, incident, manifest)
+    invalid = case in ("future", "exited", "reused")
+    assert result["process_recall"]["numerator"] == (
+        (5 if case == "reused" else 4) - invalid
+    )
+    assert result["root"]["classification"] == (
+        "UNVERIFIABLE" if invalid and case != "reused" else "CORRECT"
+    )
+    codes = {f["code"] for f in result["evidence_integrity"]["findings"]}
+    assert ("PARENT_PROCESS_LIFETIME_CONFLICT" in codes) == invalid
+    if invalid:
+        assert (
+            result["relationships"][1 if case == "reused" else 0]["classification"]
+            == "UNVERIFIABLE"
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "after_exit",
+        "before_start",
+        "time_disagreement",
+        "after_wait",
+        "unknown_end",
+        "extra_bad_ref",
+    ],
+)
+def test_connection_occurrence_timing(tmp_path, incident, manifest, case):
+    conn = incident["connections"][0]
+    if case == "before_start":
+        conn["first_seen_utc"] = "2026-11-15T10:30:05.899Z"
+    if case == "after_exit":
+        incident["process_nodes"][-1]["end_time_utc"] = "2026-11-15T10:30:06.050Z"
+        conn["first_seen_utc"] = "2026-11-15T10:30:06.900Z"
+    if case == "time_disagreement":
+        conn["first_seen_utc"] = "2026-11-15T10:30:06.001Z"
+    if case in ("after_wait", "unknown_end"):
+        manifest["steps"][4]["end_utc"] = "2026-11-15T10:30:06.050Z"
+        manifest["steps"][5].pop("end_utc")
+        conn["first_seen_utc"] = "2026-11-15T10:30:06.900Z"
+        if case == "unknown_end":
+            manifest["steps"][4].pop("wait_status")
+    if case == "extra_bad_ref":
+        incident["relationships"][-1]["evidence_event_ids"].append(
+            "linux-vm-01:evt-000000000abc"
+        )
+    result = run(tmp_path, incident, manifest)
+    valid = case in ("valid", "extra_bad_ref")
+    assert result["relationships"][-1]["classification"] == (
+        "VERIFIED_CORRECT" if valid else "UNVERIFIABLE"
+    )
+    if case == "after_wait":
+        assert "wait" in result["relationships"][-1]["reason"]
+
+
+@pytest.mark.parametrize(
+    "case", ["alternative_path", "ambiguous_read", "unrelated_ref"]
+)
+def test_file_reference_identifies_occurrence_first(tmp_path, incident, manifest, case):
+    other = manifest["steps"][3].copy()
+    edge = incident["relationships"][3]
+    if case == "alternative_path":
+        other["path"] = "/lab/protected/other.txt"
+        edge["to"] = f"file:{other['path']}"
+        manifest["steps"].append(other)
+    elif case == "ambiguous_read":
+        other["start_utc"] = "2026-11-15T10:30:02.035Z"
+        manifest["steps"].append(other)
+    else:
+        item = deepcopy(incident["evidence"][3])
+        item["event_id"] = item["event"]["event_id"] = "linux-vm-01:evt-000000000abc"
+        item["role"] = "context"
+        item["event"]["file"]["path"] = "/unobserved"
+        edge["evidence_event_ids"].append(item["event_id"])
+        incident["evidence"].append(item)
+    result = run(tmp_path, incident, manifest)
+    assert (
+        result["relationships"][3]["classification"]
+        == {
+            "alternative_path": "VERIFIED_INCORRECT",
+            "ambiguous_read": "UNVERIFIABLE",
+            "unrelated_ref": "VERIFIED_CORRECT",
+        }[case]
+    )
+
+
+def test_expired_parent_instance_outside_manifest(tmp_path, incident, manifest):
+    shell, reader = incident["process_nodes"][1:3]
+    old_shell = shell | {
+        "process_instance_id": "linux-vm-01:old-shell",
+        "start_time_utc": "2026-11-15T10:30:01.400Z",
+        "end_time_utc": "2026-11-15T10:30:01.700Z",
+        "role": "context",
+    }
+    incident["process_nodes"].append(old_shell)
+    reader["parent_process_instance_id"] = old_shell["process_instance_id"]
+    for item in incident["evidence"]:
+        if item["event"]["process_instance_id"] == reader["process_instance_id"]:
+            item["event"]["parent_process_instance_id"] = old_shell[
+                "process_instance_id"
+            ]
+
+    result = run(tmp_path, incident, manifest)
+    assert result["root"]["classification"] == "CORRECT"
+    assert result["process_recall"]["numerator"] == 3
+    assert result["relationships"][1]["classification"] == "UNVERIFIABLE"
+    assert result["expected_edge_coverage"]["numerator"] == 3
+
+
+@pytest.mark.parametrize("exit_ms", ["05.999", "06.001"])
+def test_event_only_network_against_native_exit(tmp_path, incident, manifest, exit_ms):
+    incident["connections"].clear()
+    event = incident["evidence"][-1]["event"]
+    event["attributes"]["identity_resolution"] = "pid_start_time"
+    incident["relationships"][-1]["basis"] = "inferred"
+    incident["confidence"] = "medium"
+    incident["gaps"].append(
+        {
+            "code": "IDENTITY_INFERRED",
+            "message": "PID/start-time fallback for the socket event.",
+            "related": [event["event_id"]],
+        }
+    )
+    exit_item = deepcopy(incident["evidence"][-2])
+    exit_item["role"] = "context"
+    exit_item["event_id"] = exit_item["event"]["event_id"] = (
+        "linux-vm-01:evt-000000000abc"
+    )
+    exit_item["event"].update(
+        event_type="process_exit",
+        timestamp_utc=f"2026-11-15T10:30:{exit_ms}Z",
+        exit={"exit_code": 0},
+    )
+    incident["evidence"].append(exit_item)
+
+    result = run(tmp_path, incident, manifest)
+    earlier_exit = exit_ms == "05.999"
+    assert result["process_recall"]["numerator"] == 4
+    assert result["relationships"][-1]["classification"] == (
+        "UNVERIFIABLE" if earlier_exit else "VERIFIED_CORRECT"
+    )
+    assert result["expected_edge_coverage"]["numerator"] == (4 if earlier_exit else 5)
+    audit = result["evidence_integrity"]
+    assert (
+        "NETWORK_EVENT_PROCESS_LIFETIME_CONFLICT"
+        in {f["code"] for f in audit["findings"]}
+    ) == earlier_exit
+    assert (4 in audit["passed_relationship_indices"]) == (not earlier_exit)

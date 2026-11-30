@@ -1,0 +1,212 @@
+"""Render deterministic reports and stage both files before replacing either."""
+
+import json
+import re
+from contextlib import ExitStack
+from html import escape
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any
+
+PROVENANCE = {
+    "synthetic": "Synthetic test data. Scores demonstrate the evaluator using example inputs.",
+    "measured": "Caller-declared measured inputs. Provenance depends on the supplied recordings.",
+    "unspecified": "Input provenance is unspecified. Treat these scores as an offline comparison.",
+}
+
+
+def inline(value: object) -> str:
+    escaped = escape(str(value).replace("\r", " ").replace("\n", " "), quote=False)
+    return re.sub(r"([\\`*_\[\]|])", lambda match: "\\" + match[0], escaped)
+
+
+def percent(value: float | None) -> str:
+    return "N/A" if value is None else f"{value:.1%}"
+
+
+def metric(data: dict[str, Any]) -> str:
+    score = percent(data["value"])
+    counts = f"{data['numerator']}/{data['denominator']}"
+    return f"{counts} ({score})" if data["value"] is not None else f"{score} ({counts})"
+
+
+def render_summary(report: dict[str, Any]) -> str:
+    inputs = report["incident_input"]
+    lines = [
+        "# NEXUS offline reconstruction evaluation",
+        "",
+        PROVENANCE[report["provenance"]["caller_declared"]]
+        + " Acquisition provenance is unverified.",
+        "",
+        f"Incident input **{inline(inputs['name'])}** (SHA-256 `{inputs['sha256']}`).",
+        "",
+        "Precision measures agreement among unique reported claims. Coverage measures how many independently expected relationships were verified. The passing-audit count requires a verified relationship with valid supporting evidence at the relationship level.",
+        "",
+        "| Scenario | Endpoint | Evaluation | Process recall | Edge precision | Expected-edge coverage | Verified with passing edge audit | Precision lower bound | Root | Evidence audit |",
+        "|---|---|---|---:|---:|---:|---:|---:|---|---|",
+    ]
+    for run in report["runs"]:
+        precision = run["edge_precision"]
+        evidence = run.get("evidence_integrity", {}).get("status", "N/A")
+        cells = [
+            inline(run["scenario"]),
+            inline(run["endpoint_id"]),
+            run["status"],
+            metric(run["process_recall"]),
+            metric(precision),
+            metric(run["expected_edge_coverage"]),
+            (
+                str(run["verified_correct_with_passing_edge_audit"])
+                if "incident" in run
+                else "N/A"
+            ),
+            percent(precision["lower_bound"]),
+            run["root"]["classification"],
+            evidence,
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+
+    for run in report["runs"]:
+        manifest = run["manifest"]
+        lines += [
+            "",
+            f"## {inline(run['scenario'])} at {inline(run['endpoint_id'])} · {run['start_utc']}",
+            "",
+            f"Manifest **{inline(manifest['name'])}** (SHA-256 `{manifest['sha256']}`).",
+            f"Run window {run['start_utc']} to {run['end_utc']}.",
+        ]
+        if "incident" in run:
+            incident = run["incident"]
+            lines.append(
+                f"Incident **{inline(incident['incident_id'])}** version {incident['version']}, input indices {incident['input_indices']}."
+            )
+        if run["diagnostics"]:
+            lines += ["", f"Diagnostics — {', '.join(run['diagnostics'])}."]
+        if run["status"] == "AMBIGUOUS_INCIDENT":
+            lines += ["", "Candidate incidents", ""]
+            for candidate in run["incident_candidates"]:
+                options = ", ".join(
+                    inline(name) for name in candidate["candidate_manifests"]
+                )
+                lines.append(
+                    f"- {inline(candidate['incident_id'])} version {candidate['version']} → {options}"
+                )
+        precision = run["edge_precision"]
+        lines += [
+            "",
+            f"Root — {run['root']['reason']}",
+            f"Reported edges — {precision['numerator']} correct, {precision['incorrect']} incorrect, {precision['unverifiable']} unverifiable. {precision['reason']}",
+            "",
+            "### Reconstruction details",
+            "",
+        ]
+        details = [
+            f"- Duplicate relationship {index} was excluded from precision."
+            for index in run["duplicate_relationship_indices"]
+        ]
+        for process in run["processes"]:
+            if process["classification"] != "VERIFIED":
+                candidates = ", ".join(
+                    map(inline, process.get("candidate_process_instance_ids", []))
+                )
+                suffix = f" Candidates are {candidates}." if candidates else ""
+                details.append(
+                    f"- Process step {process['manifest_step']} (PID {process['pid']}, {inline(process['binary'])}) — "
+                    f"{process['classification']}. {process['reason']}{suffix}"
+                )
+            elif process.get("parent_pid_conflict"):
+                details.append(
+                    f"- Process step {process['manifest_step']} — process-start PPID disagrees with the manifest."
+                )
+        for edge in run["relationships"]:
+            if edge["classification"] != "VERIFIED_CORRECT":
+                details.append(
+                    f"- Edge {edge['relationship_index']} ({edge['type']}, {inline(edge['from'])} → "
+                    f"{inline(edge['to'])}) — {edge['classification']}. {edge['reason']}"
+                )
+        for expected in run["unverified_expected_relationships"]:
+            details.append(
+                f"- Expected {expected['type']} at steps {expected['manifest_steps']} — {expected['classification']}."
+            )
+        lines.extend(
+            details
+            or [
+                (
+                    "No unresolved evaluated reconstruction details."
+                    if run["status"] == "EVALUATED"
+                    else "Reconstruction details are unavailable."
+                )
+            ]
+        )
+        lines += ["", "### Evidence integrity", ""]
+        if "evidence_integrity" not in run:
+            lines.append("No associated incident version to audit for this run.")
+        else:
+            lines.extend(audit_lines(run["evidence_integrity"]))
+
+    if report["other_incident_audits"]:
+        lines += ["", "## Other incident versions audited", ""]
+        for incident in report["other_incident_audits"]:
+            lines += [
+                f"### {inline(incident['incident_id'])} version {incident['version']} · {incident['status']}",
+                "",
+                *audit_lines(incident["evidence_integrity"]),
+                "",
+            ]
+    lines += [
+        "",
+        "## Limitations",
+        "",
+        *(f"- {item}" for item in report["limitations"]),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def audit_lines(audit: dict[str, Any]) -> list[str]:
+    count = audit["relationships_audited"]
+    findings = audit["findings"]
+    valid = audit["relationships_with_valid_references"]
+    lines = [
+        f"{valid}/{count} relationships had valid, relevant references. The audit found {len(findings)} evidence-integrity issues. Full rule-match semantics remain unverified."
+    ]
+    if findings:
+        lines.append("")
+        for finding in findings:
+            ref = (
+                f" Reference {inline(finding['reference'])}."
+                if "reference" in finding
+                else ""
+            )
+            lines.append(
+                f"- {finding['code']} at {inline(finding['location'])}. {finding['detail']}{ref}"
+            )
+    return lines
+
+
+def write_reports(report: dict[str, Any], markdown: Path, data: Path) -> None:
+    outputs = [
+        (markdown, render_summary(report)),
+        (
+            data,
+            json.dumps(
+                report, ensure_ascii=True, allow_nan=False, indent=2, sort_keys=True
+            )
+            + "\n",
+        ),
+    ]
+    with ExitStack() as cleanup:
+        staged = []
+        for target, body in outputs:
+            with NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                dir=target.parent,
+                delete=False,
+            ) as stream:
+                temporary = Path(stream.name)
+                cleanup.callback(temporary.unlink, missing_ok=True)
+                stream.write(body)
+            staged.append((temporary, target))
+        for temporary, target in staged:
+            temporary.replace(target)

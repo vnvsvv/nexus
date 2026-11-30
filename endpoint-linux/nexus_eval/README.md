@@ -1,0 +1,235 @@
+# NEXUS M7 offline reconstruction evaluation
+
+Compare canonical endpoint incidents with independently recorded Linux scenario
+manifests. The comparison and the evidence audit both run on local files.
+
+## Run
+
+Set up a Python 3.11 environment from the repository root.
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[tools]'
+python -m pip install -e './endpoint-core[dev]'
+```
+
+Endpoint Core supplies the canonical rule metadata loader for comparison and testing. The comparison itself uses the
+shared contracts installed from the root. Module invocation leaves the shared
+packaging independent of M7.
+
+```bash
+PYTHONPATH=endpoint-linux python -m nexus_eval compare \
+  --incidents incidents.json \
+  --manifests ./manifests \
+  --out report.md \
+  --json-out report.json \
+  --provenance measured
+```
+
+Use `--provenance synthetic` for test data. The default is `unspecified`.
+`measured` is a caller declaration for inputs from a genuine recorded run.
+Keep the reports with their original inputs when archiving a comparison.
+
+### Input and output formats
+
+- `--incidents` takes one canonical `Incident` object or a JSON list of them.
+  An empty list represents a run without supplied incidents. Each item must
+  pass the shared JSON Schema and `nexus_contracts.Incident` model, including the
+  embedded event and connection formats. M7 also checks that timestamps parse
+  as timezone-aware calendar date-times.
+- `--manifests` takes one file or a directory of immediate `*.json` manifest
+  files sorted by filename. Keep reports and unrelated JSON outside that directory.
+  Manifests use the format emitted by the [L1 scenario writer](../../lab/scenarios/l1_stage_and_send.py).
+  Required fields are `scenario`, `endpoint_id`, `start_utc`, `end_utc`,
+  `root_pid`, `root_binary`, `target`, and `steps`. Times in this input are UTC
+  with milliseconds and `Z`. Steps describe processes, file observations or
+  socket observations. An activity must belong to a unique process observation
+  by PID and available bounds. Reused PIDs can appear in disjoint process
+  windows. Overlapping executions of one PID, duplicate observations,
+  contradictory root declarations and impossible time bounds are input errors.
+- The JSON report identifies inputs by filename and SHA-256. Every run result
+  names its incident version and zero-based input index when a unique incident
+  is selected. `manifest_step` and `manifest_steps` refer to zero-based indices
+  in the manifest's `steps` array. Relationship indices refer to the incident's
+  `relationships` array. Evidence findings identify the affected location and,
+  when available, the event ID. A metric value of `null` corresponds to N/A.
+- The Markdown report summarizes each run and includes unresolved observations,
+  evidence findings, and input provenance. Evidence defects remain reviewable
+  for unmatched, ambiguous and superseded incident versions. Reports omit raw
+  command lines, user names and embedded events. They can contain process IDs,
+  executable names, file paths and network endpoints.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Both reports were written. Read their statuses to assess reconstruction and evidence, including missing or ambiguous runs. |
+| `2` | Invalid CLI usage, JSON, canonical incident, manifest, conflicting incident version, or output collision. |
+| `3` | File access or report writing failed. |
+
+Invalid inputs leave existing reports untouched. Both report bodies are staged
+before either file is replaced. Each replacement is atomic for its own file.
+A failure during the second replacement can leave the first report updated.
+Put the report files at distinct paths. Outputs can replace previous reports.
+
+### Run and process association
+
+1. Establish the same Linux endpoint and at least two distinct manifest executions with exact PID and executable
+   matches to separate identities bound in the same versioned rule match. Each bound
+   event must have the declared step type, compatible PPID and run-local timing.
+   Two uniquely identified bound executions must have a parent-child link or a common
+   verified parent. Numeric PPIDs and native parent-instance IDs can corroborate
+   the link. A supplied conflicting PPID disqualifies the anchor.
+   The L1 inputs have no shared acquisition run ID. A lone context node cannot associate a run.
+   Compare observation times against activity, even when the incident was
+   constructed much later. A process with an explicit observation time may
+   start up to one second before that time for the L1 interpreter launch.
+   A much older start with an open lifetime needs a contemporaneous event to
+   verify the observed identity.
+2. Evaluate the run only when one incident ID maps to one manifest across all
+   supplied versions. Score the highest version if it still has a reliable
+   anchor. Collapse identical submissions of a version and reject conflicting
+   submissions of the same ID and version. Multiple IDs for one run, versions
+   spanning multiple runs, and latest versions with no remaining anchor are
+   ambiguous. Missing association leaves detection status unknown.
+3. Match canonical nodes by PID, exact Linux executable path or explicit
+   `invoked_binary` alias, and compatible node or event timing. Use the
+   process-start event's PPID to distinguish candidates when available. Missing
+   PPID can leave a competitor unresolved. An explicit PPID conflict makes identity
+   and root verification unresolved. A unique, usable in-incident parent node
+   also supplies a reported parent PID through the node's parent-instance ID.
+   An absent or nonunique parent reference supplies no PID. A resolved parent
+   instance must be alive at the child's known start. A known boundary is
+   inclusive. Missing lifetime bounds leave that part of ancestry unresolved.
+   A direct manifest observation that the sole candidate parent was already
+   running can disprove its reported late start without disproving the child's
+   identity. The audit still flags the link. Excluding an expired or
+   out-of-window parent from manifest matching does not resolve an explicit
+   ancestry contradiction.
+   Foreign endpoint namespaces receive no local identity credit. Placeholder nodes, unanchored candidates, and
+   identities that could satisfy multiple observations receive no recall credit.
+
+### Metrics and uncertainty
+
+| Metric | Calculation |
+|---|---|
+| Process-node recall | Independently verified expected processes divided by all valid manifest process steps. Missing, ambiguous and unverifiable nodes stay in the denominator. Absent or ambiguous association yields N/A, as does an empty denominator. The counts still identify the number of independent expectations. |
+| Relationship-edge precision | `VERIFIED_CORRECT` reported `PARENT_OF`, `ACCESSED_FILE` and `CONNECTED_TO` edges divided by unique reported claims of those types. Every edge gets a verdict. An empty denominator or any `UNVERIFIABLE` edge makes full precision N/A. When verified verdicts exist alongside unverifiable edges, the same fraction is shown as a conservative lower bound. |
+| Expected-edge coverage | Unique verified manifest links divided by uniquely identifiable expected parent links and recorded file/socket occurrences. Unverifiable links receive no credit. Empty denominators or uncertain association yield N/A. |
+| Root correctness | `CORRECT` if the reported ID equals the unique verified process for the manifest root PID and executable. A different ID yields `INCORRECT` once the expected ID is known. Unresolved root identity or incident ambiguity yields `UNVERIFIABLE`. No associated incident yields `MISSING_INCIDENT`. |
+
+A parent edge needs both process identities and the independently recorded
+child PPID. When the manifest shows PID reuse, the possible parent lifetime must
+also be unique. A file edge compares the process, time window, exact path and
+operation. Canonical relationships carry the file path in `to` and the
+referenced file event supplies the claimed operation and time.
+
+For network edges, compare the process, observed time window, protocol,
+direction, source and destination addresses and ports. The connection
+records sharing a usable network event reference and the network event supply
+the reported tuple. A shared invalid reference cannot establish occurrence
+identity. A linked connection's first-seen time must fit the known source
+process lifetime, including any independently recorded wait bound, and agree
+with the usable event timestamp. Network event timing must also fit known
+process bounds when a connection record is absent. A native exit can
+contradict a network event that uses PID/start-time fallback. The relationship's target must agree with the remote endpoint
+(destination for outbound, source for inbound). Missing source port or other
+fields prevent full verification. A contradiction on any independently
+observed field can still establish an incorrect edge. The planned `target`
+does not supply socket ground truth.
+
+File evidence is matched to an independent occurrence by process, path,
+operation and time before the edge target is compared. Separate out-of-scope
+references do not supply occurrence credit.
+
+File and socket observations cover designated activity. Other accesses in the
+same window remain unverifiable. Contradictions can be graded when the claim
+identifies a unique occurrence by observed path, operation and time, or a linked tuple
+identifies the recorded socket. A binding cannot designate an occurrence for ground-truth scoring. For example,
+a write in a recorded read window stays unverifiable even when bound to a read step.
+The binding audit reports the predicate mismatch separately. A planned destination cannot establish occurrence.
+
+Precision groups claims by type, source, target and verdict. A parent link has
+one occurrence per pair. Verified claims use the independent manifest step or parent-child step pair
+as its occurrence key. Other activity uses its distinct evidence references. Socket targets use normalized
+IP addresses and numeric ports for every verdict.
+All original rows remain traceable through their indices and duplicate markers.
+The supported count includes unique verified manifest links with at least one
+passing relationship-level audit. Incident-wide findings are reported separately.
+`UNVERIFIABLE` covers missing independent facts, missing usable claim details,
+ambiguous identity and activity outside observed slots. Unrepresented manifest
+links appear in a separate list so missing edges remain visible even when
+reported-edge precision is 100%.
+
+### Evidence integrity
+
+The audit checks every reported relationship including `RESOLVED`. It verifies
+that references resolve uniquely, embedded IDs and endpoint scope agree,
+and events support the relationship type, process and target. Network
+connections must agree with their referenced connection events, including
+tuple, direction and first-seen time. Rule bindings must point to matched
+evidence of the canonical step type available by the reported match timestamp. Static Linux executable, file, network and directly decidable lineage constraints
+are checked against compiled canonical step metadata. Full rule-match semantics
+remain unverified. Unknown versions or unavailable metadata yield a finding.
+An identical replay is indexed once. Conflicting native identity, parent or
+lifetime observations make dependent identities and references unusable. A procFS
+snapshot supplies no native start time. A recorded wait bounds termination from
+above, while an ordinary window end alone supplies no such bound.
+
+Fallback or placeholder identity and unresolved parentage require relevant
+`IDENTITY_INFERRED` or `PARENT_NOT_OBSERVED` gaps as applicable. A gap can be
+incident-wide or scoped to the affected process or event. Claimed observed
+edges with uncertain identity or ancestry and incidents with confidence above
+medium are flagged. An explicit parent identity can anchor a process-start
+event even when that external parent is outside the incident graph.
+Evidence findings and reconstruction verdicts answer different questions.
+The evaluator reports both and preserves the supplied incident.
+
+## Test with fixtures
+
+```bash
+python tools/validate_fixtures.py
+PYTHONPATH=endpoint-linux python -m pytest -q endpoint-linux/tests/test_eval.py
+PYTHONPATH=endpoint-linux python -m pytest -q tests/ endpoint-core/tests/ endpoint-linux/tests/
+ruff check endpoint-linux/nexus_eval endpoint-linux/tests/test_eval.py
+black --check endpoint-linux/nexus_eval endpoint-linux/tests/test_eval.py
+```
+
+```bash
+PYTHONPATH=endpoint-linux python -m nexus_eval compare \
+  --incidents contracts/fixtures/incident_linux_l1.json \
+  --manifests endpoint-linux/tests/data/eval/l1-synthetic-manifest.json \
+  --out /tmp/nexus-m7-example.md \
+  --json-out /tmp/nexus-m7-example.json \
+  --provenance synthetic
+```
+
+The example manifest was authored for the canonical historical fixture, whose
+file path and timing differ from current L1 captures. The synthetic example
+scores 4/4 processes, 5/5 edges, correct root and zero evidence findings.
+These fixture scores demonstrate the harness.
+
+## Run against mock server
+
+Save the canonical `incident` object from a previously exported mock server
+view and pass the saved file to `compare`. For multiple views, save a list
+containing the `incident` object from each. The same offline input path applies
+to future gateway exports that use the canonical contract.
+
+## Run in the lab
+
+Use saved manifests from actual runs with their corresponding canonical
+incidents. Keep genuine recordings and reports with recorded provenance.
+For the graduation evaluation, repeat each genuine scenario three times and
+summarize the per-run measurements with the mean and range. Follow the
+[project evaluation plan](../../docs/07-DEMO-AND-EVALUATION.md).
+
+M7 results cover Linux endpoint reconstruction and evidence. Gateway
+correlation, live ML, detection rates and latency require future integration.
+Real performance claims require genuine recordings and the automatic A3/A4
+path. Manifest launch and wait bounds describe windows on the endpoint clock.
+The current writer sometimes omits socket data and does not provide a
+wall-clock conversion for `start_ticks`.
+
+Report format 2.0 records caller-declared provenance and acquisition verification separately. Live measurements require retained independent manifest and sensor acquisitions, run-to-export linkage, endpoint and clock records, and capture hashes with a trusted acquisition record. M7 computes input hashes and does not authenticate the acquisition.
