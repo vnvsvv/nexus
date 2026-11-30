@@ -16,7 +16,7 @@ Across the first 1,000 rows, all three TCP flag masks were in the range 0 to 255
 
 ## Fixture and live integration
 
-The dataset and simulated NFStream paths produce identical vectors on the shared fixture. The computed source byte rate is 867.816091954023 and the fixture expects 867.8160919540229. The shared validator uses exact equality. Anas owns the comparison policy. Actual NFStream packet bins and direction still require a gateway comparison.
+The dataset and simulated NFStream paths produce identical vectors on the shared fixture. The computed source byte rate is 867.816091954023 and the fixture expects 867.8160919540229. The shared validator accepts this one-ULP difference under the nf-lite-1 floating-point comparison policy. Actual NFStream packet bins and direction still require a gateway comparison.
 
 Dataset reference: Sarhan, Layeghy and Portmann, Towards a Standard Feature Set for Network Intrusion Detection System Datasets. https://doi.org/10.1007/s11036-021-01843-0
 

@@ -21,12 +21,7 @@ python -m pytest -q ml
 python tools/validate_fixtures.py
 ```
 
-The exact shared validator currently reports a difference for
-`src_to_dst_second_bytes`. The documented arithmetic gives
-`867.816091954023` and the fixture stores `867.8160919540229`. The package tests
-require exact equality between the two recomputed paths and allow a tight
-tolerance only for this one fixture comparison. The shared validator and
-fixture retain their existing comparison behavior pending a team decision.
+Both conversion paths match the fixture under the nf-lite-1 policy. Run python tools/validate_fixtures.py --require-ml to require both paths. Integer features and feature ordering use exact comparison. Mean packet size and four rates use the shared floating-point tolerance.
 
 ## Run against the mock server
 
