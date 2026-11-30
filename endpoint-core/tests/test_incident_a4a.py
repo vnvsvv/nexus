@@ -1,0 +1,1475 @@
+"""Incident builder, phase A4a: building one incident per fresh EngineMatch and the frozen-version protocol.
+
+Events are synthetic or come from ``contracts/fixtures/rules``; every test follows the calling contract
+(``graph.apply``, ``engine.evaluate``, ``builder.process``). Acknowledgements use test doubles: nothing here is durable
+and nothing is delivered. No live sensor is involved.
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import itertools
+import json
+import random
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from nexus_contracts import HostEvent, Incident, load_schema, validate_against_schema
+from nexus_endpoint_core import EngineLimits, EngineResult, ProcessGraph, RuleEngine, load_rule, load_rules
+from pydantic import ValidationError
+from nexus_endpoint_core import incident as incident_module
+from nexus_endpoint_core.incident import (MAX_EVIDENCE, MAX_PROCESS_NODES, BuilderStats, IncidentBuilder,
+                                          IncidentBuilderError, IncidentFlushError, IncidentLimits, PendingVersion)
+from nexus_endpoint_core.rules import RuleSet
+
+ROOT = Path(__file__).resolve().parents[2]
+RULES = ROOT / "contracts" / "rules"
+FIXTURES = ROOT / "contracts" / "fixtures"
+LIN, WIN = "linux-vm-01", "windows-vm-01"
+NOW = datetime(2026, 11, 15, 10, 0, 0, tzinfo=timezone.utc)
+PY, BASH, CAT, CURL = "/usr/bin/python3", "/usr/bin/bash", "/usr/bin/cat", "/usr/bin/curl"
+LAB_BIN = "/lab/bin/lab-test"
+CMD = "C:\\Windows\\System32\\cmd.exe"
+_ids = itertools.count(1)
+
+
+@pytest.fixture(scope="module")
+def shipped() -> RuleSet:
+    return load_rules(RULES, strict=True)
+
+
+# ------------------------------------------------------------------ builders
+def stamp(offset: float) -> str:
+    moment = NOW + timedelta(seconds=offset)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
+def ev(endpoint: str, etype: str, proc: str, t: float, parent: str | None = None, binary: str | None = None,
+       **extra: Any) -> HostEvent:
+    linux = endpoint == LIN
+    body: dict[str, Any] = {
+        "event_id": f"{endpoint}:evt-{next(_ids):012x}", "endpoint_id": endpoint, "os": "linux" if linux else "windows",
+        "timestamp_utc": stamp(t), "event_type": etype, "process_instance_id": f"{endpoint}:{proc}",
+        "pid": 100 + sum(map(ord, proc)), "binary": binary or (CURL if linux else CMD)}
+    if parent is not None:
+        body["parent_process_instance_id"] = f"{endpoint}:{parent}"
+    if etype == "file_access":
+        body["file"] = {"path": "/tmp/work.txt", "operation": "write"}
+    if etype == "network_connect":
+        body["network"] = {"protocol": "TCP", "src_ip": "192.168.10.10" if linux else "192.168.20.10",
+                           "src_port": 50000, "dst_ip": "192.168.20.10" if linux else "192.168.10.10",
+                           "dst_port": 8443, "direction": "outbound"}
+    for key, value in extra.items():
+        body[key] = {**body[key], **value} if key in ("file", "network") else value
+    return HostEvent.model_validate(body)
+
+
+def lin(etype: str, proc: str, t: float, parent: str | None = None, binary: str | None = None, **extra: Any) -> HostEvent:
+    return ev(LIN, etype, proc, t, parent, binary, **extra)
+
+
+def win(etype: str, proc: str, t: float, parent: str | None = None, binary: str | None = None, **extra: Any) -> HostEvent:
+    return ev(WIN, etype, proc, t, parent, binary, **extra)
+
+
+def fixture_events(name: str) -> list[HostEvent]:
+    text = (FIXTURES / "rules" / f"{name}.events.jsonl").read_text(encoding="utf-8")
+    return [HostEvent.model_validate(json.loads(line)) for line in text.splitlines() if line.strip()]
+
+
+def counter_ids(endpoint: str = LIN):
+    numbers = itertools.count(1)
+    return lambda detected: f"{endpoint}:INC-{detected:%Y%m%dT%H%M%S}-{next(numbers):04d}"
+
+
+class Pipe:
+    """The calling contract: apply, evaluate, process. Keeps every result for inspection."""
+
+    def __init__(self, rules: Any, endpoint: str = LIN, *, graph: ProcessGraph | None = None,
+                 engine_limits: EngineLimits | None = None, **builder: Any) -> None:
+        self.engine = RuleEngine(rules, endpoint_id=endpoint, limits=engine_limits)
+        self.graph = graph if graph is not None else ProcessGraph()     # an empty graph is falsy (__len__)
+        builder.setdefault("id_factory", counter_ids(endpoint))
+        self.builder = IncidentBuilder(self.engine, os="linux" if endpoint == LIN else "windows", **builder)
+        self.results: list[EngineResult] = []
+
+    def feed(self, *events: HostEvent) -> list[EngineResult]:
+        out = []
+        for event in events:
+            self.graph.apply(event)
+            result = self.engine.evaluate(self.graph, event)
+            self.builder.process(self.graph, event, result)
+            out.append(result)
+        self.results += out
+        return out
+
+    def matches(self):
+        return [m for r in self.results for m in r.matches]
+
+    def only_document(self) -> dict[str, Any]:
+        (pending,) = self.builder.flush()
+        return pending.to_dict()
+
+
+def check(doc: dict[str, Any]) -> None:
+    """Contract validity plus the A4a evidence invariants."""
+    assert validate_against_schema("incident", doc) == []
+    Incident.model_validate(doc)
+    evidence = {item["event_id"]: item for item in doc["evidence"]}
+    nodes = {node["process_instance_id"] for node in doc["process_nodes"]}
+    assert len(evidence) == len(doc["evidence"]) <= MAX_EVIDENCE
+    assert len(nodes) == len(doc["process_nodes"]) <= MAX_PROCESS_NODES
+    for match in doc["rule_matches"]:
+        for event_id in match["bindings"].values():
+            assert evidence[event_id]["role"] == "matched"
+    bound = {e for m in doc["rule_matches"] for e in m["bindings"].values()}
+    assert {e for e, item in evidence.items() if item["role"] == "matched"} == bound
+    for item in doc["evidence"]:
+        event = item["event"]
+        assert event["event_id"] == item["event_id"]
+        assert event["process_instance_id"] in nodes
+        assert not (event["event_type"] == "process_start" and (event["attributes"].get("placeholder") is True
+                    or event["attributes"].get("identity_resolution") == "placeholder"))
+    for rel in doc["relationships"]:
+        assert rel["from"] in nodes
+        if rel["type"] == "PARENT_OF":
+            assert rel["to"] in nodes
+        assert set(rel["evidence_event_ids"]) <= set(evidence)
+        if rel["basis"] == "observed":
+            assert rel["evidence_event_ids"]
+    connection_ids = [c["connection_id"] for c in doc["connections"]]
+    assert len(connection_ids) == len(set(connection_ids))
+    for connection in doc["connections"]:
+        assert re.fullmatch(r"conn-[0-9a-f]{20}", connection["connection_id"])
+        (event_id,) = connection["evidence_event_ids"]
+        assert evidence[event_id]["event"]["event_type"] == "network_connect"
+        assert connection["process_instance_id"] == evidence[event_id]["event"]["process_instance_id"]
+    assert doc["root_process_instance_id"] in nodes
+    assert [n for n in doc["process_nodes"] if n["role"] == "root"] == [
+        n for n in doc["process_nodes"] if n["process_instance_id"] == doc["root_process_instance_id"]]
+
+
+def gap_codes(doc: dict[str, Any]) -> list[str]:
+    return [g["code"] for g in doc["gaps"]]
+
+
+def l1(t0: float = 0.0, **attrs: dict) -> list[HostEvent]:
+    """An NX-LIN-001 story: python3 -> bash -> cat (reads the canary), bash -> curl (connects out)."""
+    return [lin("process_start", "py", t0, parent="login", binary=PY, attributes=attrs.get("py", {})),
+            lin("process_start", "bash", t0 + 1, parent="py", binary=BASH),
+            lin("process_start", "cat", t0 + 2, parent="bash", binary=CAT),
+            lin("file_access", "cat", t0 + 2.1, parent="bash", binary=CAT,
+                file={"path": "/lab/protected/confidential.txt", "operation": "read"}),
+            lin("process_start", "curl", t0 + 3, parent="bash", binary=CURL),
+            lin("network_connect", "curl", t0 + 4, parent="bash", binary=CURL, attributes=attrs.get("net", {}))]
+
+
+def lab_run(t0: float = 0.0, parent: str | None = "login", **net: Any) -> list[HostEvent]:
+    """An NX-LIN-003 story: a lab binary starts, then connects out (the rule requests terminate_process)."""
+    return [lin("process_start", "bin", t0, parent=parent, binary=LAB_BIN),
+            lin("network_connect", "bin", t0 + 1, parent=parent, binary=LAB_BIN, network=net)]
+
+
+def scan(t0: float, n: int, proc: str = "scan", step: float = 0.1) -> list[HostEvent]:
+    return [lin("network_connect", proc, t0 + i * step, parent="sh", binary=PY,
+                network={"src_port": 40000 + i, "dst_port": 1000 + i}) for i in range(n)]
+
+
+# ================================================================== building: the shipped fixtures
+def test_nx_lin_001_fixture_structure_matches_the_incident_fixture(shipped):
+    """Structure equals incident_linux_l1.json; evidence quality is asserted separately (below), because the fixture's
+    ``gaps: []`` and its matched_at do not follow from the events it embeds."""
+    events = fixture_events("NX-LIN-001")
+    pipe = Pipe(shipped, agent_version="0.1.0")
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    fixture = json.loads((FIXTURES / "incident_linux_l1.json").read_text(encoding="utf-8"))
+    for key in ("schema_version", "endpoint_id", "os", "status", "severity", "technique_ids", "root_process_instance_id",
+                "process_nodes", "relationships", "evidence", "local_response", "related_incident_ids", "agent_version",
+                "incident_version"):
+        assert doc[key] == fixture[key], key
+    assert [{k: v for k, v in c.items() if k != "connection_id"} for c in doc["connections"]] == \
+        [{k: v for k, v in c.items() if k != "connection_id"} for c in fixture["connections"]]
+    (ours,), (theirs,) = doc["rule_matches"], fixture["rule_matches"]
+    assert {k: ours[k] for k in ("rule_id", "rule_version", "bindings")} == \
+        {k: theirs[k] for k in ("rule_id", "rule_version", "bindings")}
+
+
+def test_nx_lin_001_evidence_quality_follows_the_observed_events(shipped):
+    events = fixture_events("NX-LIN-001")
+    pipe = Pipe(shipped)
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    # matched_at is the latest bound event time (RULE-FORMAT.md); the fixture's 10:30:07.000 is not derivable
+    assert doc["rule_matches"][0]["matched_at_utc"] == doc["detected_at_utc"] == events[-1].timestamp_utc
+    # exec-systemd-user never appears in the events: the root's parent is a placeholder, which is a gap
+    assert doc["gaps"] == [{
+        "code": "PARENT_NOT_OBSERVED",
+        "message": "parent linux-vm-01:exec-systemd-user of the root linux-vm-01:exec-py01 was never observed "
+                   "starting (placeholder)",
+        "related": ["linux-vm-01:exec-systemd-user", "linux-vm-01:exec-py01"]}]
+    assert doc["confidence"] == "high"          # the root's own parent is outside the matched path
+    assert pipe.matches()[0].root_parent_is_placeholder is True
+
+
+def test_nx_win_001_fixture(shipped):
+    events = fixture_events("NX-WIN-001")
+    expect = json.loads((FIXTURES / "rules" / "NX-WIN-001.expect.json").read_text(encoding="utf-8"))
+    pipe = Pipe(shipped, WIN)
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    assert doc["root_process_instance_id"] == expect["root_process_instance_id"]
+    assert [n["process_instance_id"] for n in doc["process_nodes"]] == expect["expected_process_instance_ids"]
+    assert doc["rule_matches"][0]["bindings"] == expect["bindings"]
+    assert [(e["event_id"], e["role"]) for e in doc["evidence"]] == [
+        (events[0].event_id, "context"), *((events[i].event_id, "matched") for i in (1, 2, 3))]
+    assert gap_codes(doc) == ["PARENT_NOT_OBSERVED", "FILE_READ_NOT_OBSERVABLE_ON_WINDOWS"]
+    assert doc["gaps"][1]["related"] == [events[2].event_id]
+    assert doc["confidence"] == "high"
+    assert [r["type"] for r in doc["relationships"]] == ["PARENT_OF", "ACCESSED_FILE", "CONNECTED_TO"]
+
+
+# ================================================================== building: rule kinds and metadata
+def test_single_rule_with_a_response_request_claims_no_outcome(shipped):
+    pipe = Pipe(shipped, WIN)
+    pipe.feed(win("process_start", "shell", 0, binary=CMD),
+              win("process_start", "lab", 1, parent="shell", binary="C:\\Lab\\bin\\lab-test.exe"))
+    doc = pipe.only_document()
+    check(doc)
+    rule = shipped.get("NX-WIN-002")
+    assert doc["rule_matches"][0]["rule_id"] == "NX-WIN-002"
+    assert (doc["severity"], doc["technique_ids"], doc["title"]) == (rule.severity, list(rule.technique_ids), rule.title)
+    response = doc["local_response"]
+    assert response["action"] == "terminate_process" and response["status"] == "not_requested"
+    assert response["target_process_instance_id"] == f"{WIN}:lab"
+    assert "nothing was executed" in response["detail"] and "command_id" not in response
+    assert doc["root_process_instance_id"] == f"{WIN}:shell"
+    assert [n["role"] for n in doc["process_nodes"]] == ["root", "matched"]
+
+
+def test_sequence_with_a_response_and_its_bound_process(shipped):
+    pipe = Pipe(shipped)
+    pipe.feed(lin("process_start", "login", 0, binary=BASH), *lab_run(1))
+    doc = pipe.only_document()
+    check(doc)
+    assert doc["local_response"]["target_process_instance_id"] == f"{LIN}:bin"
+    assert doc["local_response"]["status"] == "not_requested"
+    assert doc["root_process_instance_id"] == f"{LIN}:login"
+
+
+def test_threshold_incident_binds_every_counted_port_with_a_connection_each(shipped):
+    pipe = Pipe(shipped)
+    pipe.feed(lin("process_start", "sh", 0, binary=BASH), lin("process_start", "scan", 0.5, parent="sh", binary=PY),
+              *scan(1, 15))
+    (match,) = pipe.matches()
+    assert match.distinct_count == 15 and len(match.bindings) == 15
+    doc = pipe.only_document()
+    check(doc)
+    matched = [e for e in doc["evidence"] if e["role"] == "matched"]
+    assert len(matched) == 15
+    assert sorted(c["dst_port"] for c in doc["connections"]) == list(range(1000, 1015))
+    assert {c["connection_id"] for c in doc["connections"]} == {
+        "conn-" + hashlib.sha256(e["event_id"].encode()).hexdigest()[:20] for e in matched}
+    assert sum(r["type"] == "CONNECTED_TO" for r in doc["relationships"]) == 15
+    assert doc["root_process_instance_id"] == f"{LIN}:sh"
+    assert [e["event"]["event_type"] for e in doc["evidence"] if e["role"] == "context"] == ["process_start"] * 2
+    assert doc["confidence"] == "high" and doc["severity"] == "medium" and doc["technique_ids"] == ["T1046"]
+    assert pipe.builder.stats().threshold_values_unwitnessed == 0
+
+
+def test_threshold_capacity_with_default_limits_stays_far_below_the_contract(shipped):
+    """A fresh threshold match binds min_distinct values (plus a duplicate trigger at most); a repeat at most
+    max_values_per_key + 1 = 33 events with the default limits. Both are far below the 200-event incident."""
+    pipe = Pipe(shipped, strict=False)
+    pipe.feed(lin("process_start", "scan", 0, binary=PY), *scan(1, 60, step=0.05))
+    doc = pipe.only_document()
+    check(doc)
+    assert len(doc["rule_matches"][0]["bindings"]) == 15
+    largest = max(len(m.bindings) for r in pipe.results for m in r.suppressed)
+    assert largest == pipe.engine.limits.max_values_per_key == 32       # in order, the trigger is its value's witness
+    assert largest <= pipe.engine.limits.max_values_per_key + 1 < MAX_EVIDENCE
+    assert "EVIDENCE_TRUNCATED" not in gap_codes(doc)
+    assert pipe.builder.stats().repeats_unsupported == 45     # the 16th..60th ports are repeats (A4b)
+
+
+def test_engine_side_threshold_truncation_of_a_fresh_match_is_reported(shipped):
+    """A fresh match is truncated by the engine only when it fires on a window that already holds more values than
+    max_threshold_bindings, which needs a lost suppression entry. The builder then says so instead of presenting the
+    kept witnesses as the whole story."""
+    limits = EngineLimits(max_suppression_entries=1, max_threshold_bindings=16)
+    pipe = Pipe(shipped, engine_limits=limits, strict=False)
+    a_ports = [lin("network_connect", "a", 1 + 0.01 * i, binary=PY, network={"src_port": 41000 + i, "dst_port": 1000 + i})
+               for i in range(21)]
+    b_ports = [lin("network_connect", "b", 1.3 + 0.01 * i, binary=PY, network={"src_port": 42000 + i, "dst_port": 1000 + i})
+               for i in range(15)]
+    pipe.feed(lin("process_start", "a", 0, binary=PY), *a_ports, lin("process_start", "b", 0.5, binary=PY), *b_ports)
+    assert pipe.engine.stats().suppression_evicted == 1      # b's detection pushed out a's suppression entry
+    pipe.feed(lin("network_connect", "a", 1.5, binary=PY, network={"src_port": 41100, "dst_port": 1021}))
+    first, second, third = pipe.matches()
+    assert (len(first.bindings), len(second.bindings), len(third.bindings)) == (15, 15, 16)
+    assert third.distinct_count == 22 and pipe.engine.stats().threshold_bindings_truncated >= 1   # repeats count too
+    documents = [p.to_dict() for p in pipe.builder.flush()]
+    for doc in documents:
+        check(doc)
+    assert ["EVIDENCE_TRUNCATED" in gap_codes(doc) for doc in documents] == [False, False, True]
+    (gap,) = [g for g in documents[2]["gaps"] if g["code"] == "EVIDENCE_TRUNCATED"]
+    assert gap["related"] == ["NX-LIN-002"]
+    assert gap["message"].startswith("6 of the 22 counted values of network.dst_port have no witness")
+    assert len([e for e in documents[2]["evidence"] if e["role"] == "matched"]) == 16
+    assert pipe.builder.stats().threshold_values_unwitnessed == 1
+    assert documents[2]["confidence"] == "high"              # the threshold is still proven
+
+
+def lost_suppression_pipe(shipped, cap: int) -> Pipe:
+    """Process a scans ports 1000..1015 (1003 stamped late at 1.005), then b's detection takes the only suppression
+    slot, so a's next counting event is judged as a fresh detection on a window that already holds 16 values."""
+    pipe = Pipe(shipped, engine_limits=EngineLimits(max_suppression_entries=1, max_threshold_bindings=cap), strict=False)
+    a_ports = [lin("network_connect", "a", 1.005 if i == 0 else 1 + 0.01 * i, binary=PY,
+                   network={"src_port": 41000 + i, "dst_port": 1000 + i}) for i in range(16)]
+    b_ports = [lin("network_connect", "b", 1.3 + 0.01 * i, binary=PY, network={"src_port": 42000 + i, "dst_port": 1000 + i})
+               for i in range(15)]
+    pipe.feed(lin("process_start", "a", 0, binary=PY), *a_ports, lin("process_start", "b", 0.5, binary=PY), *b_ports)
+    assert pipe.engine.stats().suppression_evicted == 1
+    return pipe
+
+
+def test_exactly_reaching_the_binding_cap_is_not_reported_as_truncation(shipped):
+    """Review counterexample: 16 bindings with max_threshold_bindings=16, nothing cut by the engine."""
+    pipe = lost_suppression_pipe(shipped, cap=16)
+    pipe.feed(lin("network_connect", "a", 1.5, binary=PY, network={"src_port": 41100, "dst_port": 1003}))
+    third = pipe.matches()[-1]
+    assert (len(third.bindings), third.distinct_count) == (16, 16)
+    assert pipe.engine.stats().threshold_bindings_truncated == 0
+    doc = pipe.builder.flush()[-1].to_dict()
+    check(doc)
+    assert "EVIDENCE_TRUNCATED" not in gap_codes(doc)
+    assert pipe.builder.stats().threshold_values_unwitnessed == 0
+
+
+def test_a_redundant_trigger_witness_is_not_a_missing_value(shipped):
+    """A late event of an already witnessed value (port 1000 at 1.000, before its witness at 1.005) triggers.
+
+    With the default cap the engine binds 16 witnesses plus the trigger: 17 events for 16 values. With a cap of 16 it
+    cuts the oldest other witness, which is port 1000's own (1.005): the engine counts a truncation, yet every counted
+    value keeps a witness, so A4a reports nothing. A4a cannot see such a cut, and does not claim to."""
+    for cap, bound, truncations in ((200, 17, 0), (16, 16, 1)):
+        pipe = lost_suppression_pipe(shipped, cap=cap)
+        late = lin("network_connect", "a", 1.0, binary=PY, network={"src_port": 41200, "dst_port": 1000})
+        pipe.feed(late)
+        third = pipe.matches()[-1]
+        assert (len(third.bindings), third.distinct_count) == (bound, 16), cap
+        assert third.trigger_event_id == late.event_id
+        assert pipe.engine.stats().threshold_bindings_truncated == truncations, cap
+        doc = pipe.builder.flush()[-1].to_dict()
+        check(doc)
+        assert "EVIDENCE_TRUNCATED" not in gap_codes(doc), cap
+        ports = [e["event"]["network"]["dst_port"] for e in doc["evidence"] if e["role"] == "matched"]
+        assert len(set(ports)) == 16
+
+
+def test_witnessed_values_use_the_engine_canonicalization(shipped, tmp_path):
+    """Two spellings of one IPv6 address, and two cases of one Windows name, are one counted value each."""
+    def variant(base: str, threshold: dict) -> Any:
+        data = yaml.safe_load((RULES / f"{base}.yaml").read_text(encoding="utf-8"))
+        data["threshold"] = threshold
+        path = tmp_path / f"{base}.yaml"
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        return load_rule(path)
+
+    ips = variant("NX-LIN-002", {"event_type": "network_connect", "where": {"network.direction": {"equals": "outbound"}},
+                                 "scope": "process", "distinct_field": "network.dst_ip", "min_distinct": 3,
+                                 "window_seconds": 10})
+    pipe = Pipe([ips])
+    pipe.feed(lin("process_start", "p", 0, binary=PY),
+              *(lin("network_connect", "p", 1 + 0.1 * i, binary=PY, network={"dst_ip": ip})
+                for i, ip in enumerate(["2001:db8::1", "2001:db8::2", "2001:db8::3"])))
+    (match,) = pipe.matches()
+    respelled = lin("network_connect", "p", 1.05, binary=PY, network={"dst_ip": "2001:db8:0:0:0:0:0:1"})
+    widened = dataclasses.replace(match, bindings={**match.bindings, "hit_004": respelled.event_id},
+                                  events={**match.events, "hit_004": respelled})
+    assert IncidentBuilder._unwitnessed_values(widened, list(widened.events.values())) == 0     # 4 events, 3 values
+
+    names = variant("NX-WIN-003", {"event_type": "dns_query", "where": {"dns.query": {"endswith_any": [".lab"]}},
+                                   "scope": "process", "distinct_field": "dns.query", "min_distinct": 3,
+                                   "window_seconds": 10})
+    pipe = Pipe([names], WIN)
+    pipe.feed(*(win("dns_query", "q", 1 + 0.1 * i, dns={"query": q}) for i, q in enumerate(["a.lab", "b.lab", "c.lab"])))
+    (match,) = pipe.matches()
+    upper = win("dns_query", "q", 1.05, dns={"query": "A.LAB"})
+    widened = dataclasses.replace(match, bindings={**match.bindings, "hit_004": upper.event_id},
+                                  events={**match.events, "hit_004": upper})
+    assert IncidentBuilder._unwitnessed_values(widened, list(widened.events.values())) == 0
+    fewer = dataclasses.replace(match, bindings=dict(list(match.bindings.items())[1:]),
+                                events=dict(list(match.events.items())[1:]))
+    assert IncidentBuilder._unwitnessed_values(fewer, list(fewer.events.values())) == 1
+
+
+def test_the_rejected_startup_guard_is_not_needed(shipped):
+    """max_threshold_bindings < max_values_per_key + 1 is a valid engine configuration: the builder accepts it and
+    reports a capped match per incident instead of refusing to start."""
+    limits = EngineLimits(max_threshold_keys=16, max_values_per_key=300, max_threshold_bindings=200)
+    engine = RuleEngine(shipped, endpoint_id=LIN, limits=limits)
+    IncidentBuilder(engine, os="linux")
+
+
+# ================================================================== building: roots, parents, identity
+def test_placeholder_bound_process_is_inferred_identity_and_medium(shipped):
+    """The connecting process's start was never seen, so it is a placeholder (docs/02 section 1: at most medium)."""
+    pipe = Pipe(shipped, strict=False)
+    pipe.feed(*scan(1, 15))                                   # 'scan' never started: a placeholder
+    doc = pipe.only_document()
+    check(doc)
+    assert doc["root_process_instance_id"] == f"{LIN}:scan"
+    assert {n["process_instance_id"]: n["placeholder"] for n in doc["process_nodes"]} == {f"{LIN}:scan": True}
+    assert gap_codes(doc) == ["PARENT_NOT_OBSERVED", "IDENTITY_INFERRED"]
+    assert doc["confidence"] == "medium"
+
+
+def test_placeholder_on_the_lineage_path_lowers_confidence(shipped):
+    events = l1()
+    hidden = lin("dns_query", "mid", 0.5, parent="py", binary="<unknown>", dns={"query": "lab.local"})
+    events[1] = lin("process_start", "bash", 1, parent="mid", binary=BASH)   # bash -> mid (placeholder) -> py
+    pipe = Pipe(shipped)
+    pipe.feed(events[0], hidden, *events[1:])
+    doc = pipe.only_document()
+    check(doc)
+    ids = [n["process_instance_id"] for n in doc["process_nodes"]]
+    assert f"{LIN}:mid" in ids
+    assert {(r["from"], r["to"], r["basis"]) for r in doc["relationships"] if r["type"] == "PARENT_OF"} >= {
+        (f"{LIN}:py", f"{LIN}:mid", "observed"), (f"{LIN}:mid", f"{LIN}:bash", "observed")}
+    assert ("IDENTITY_INFERRED", [f"{LIN}:mid"]) in [(g["code"], g["related"]) for g in doc["gaps"]]
+    assert any(g["code"] == "PARENT_NOT_OBSERVED" and g["related"] == [f"{LIN}:mid", f"{LIN}:bash"] for g in doc["gaps"])
+    assert doc["confidence"] == "medium"
+
+
+def test_root_parent_missing_from_the_graph_is_a_gap(shipped):
+    graph = ProcessGraph(max_nodes=2, auto_gc_interval=0)
+    pipe = Pipe(shipped, graph=graph)
+    pipe.feed(lin("process_start", "login", 0, binary=BASH), lin("process_start", "bin", 1, parent="login", binary=LAB_BIN),
+              lin("process_exit", "login", 1.5, binary=BASH), lin("process_start", "other", 1.6, binary=BASH))
+    graph.gc()                                                # forced eviction: the exited parent goes first
+    assert graph.get(f"{LIN}:login") is None
+    pipe.feed(lin("network_connect", "bin", 2, parent="login", binary=LAB_BIN))
+    (match,) = pipe.matches()
+    assert match.root_parent_missing is True
+    doc = pipe.only_document()
+    check(doc)
+    assert doc["gaps"][0]["code"] == "PARENT_NOT_OBSERVED" and "not in the process graph" in doc["gaps"][0]["message"]
+    assert doc["confidence"] == "high"
+
+
+def test_unresolved_ancestry_of_the_root_is_reported_without_an_event_id(shipped):
+    pipe = Pipe(shipped)
+    start = lin("process_start", "bin", 0, binary=LAB_BIN,
+                attributes={"identity_resolution": "native", "parent_unresolved": "sensor_task_walk"})
+    pipe.feed(start, lin("network_connect", "bin", 1, binary=LAB_BIN))
+    doc = pipe.only_document()
+    check(doc)
+    (gap,) = doc["gaps"]
+    assert gap["code"] == "PARENT_NOT_OBSERVED" and "sensor_task_walk" in gap["message"]
+    assert gap["related"] == [f"{LIN}:bin"]
+    assert doc["confidence"] == "high"
+
+
+def test_unresolved_ancestry_later_established_is_a_historical_note(shipped):
+    pipe = Pipe(shipped)
+    pipe.feed(lin("process_start", "login", 0, binary=BASH),
+              lin("process_start", "bin", 1, binary=LAB_BIN, attributes={"parent_unresolved": "conflicting_sensor_parent"}),
+              lin("network_connect", "bin", 2, parent="login", binary=LAB_BIN))   # the parent link arrives here
+    doc = pipe.only_document()
+    check(doc)
+    assert doc["root_process_instance_id"] == f"{LIN}:login"
+    assert any(g["code"] == "OTHER" and "conflicting_sensor_parent" in g["message"] for g in doc["gaps"])
+    assert not any(g["code"] == "PARENT_NOT_OBSERVED" and f"{LIN}:bin" in g["related"] for g in doc["gaps"])
+
+
+def test_inferred_identity_of_a_bound_event(shipped):
+    pipe = Pipe(shipped)
+    events = l1(net={"identity_resolution": "pid_start_time"})
+    pipe.feed(lin("process_start", "login", -1, binary="/usr/lib/systemd/systemd"), *events)
+    doc = pipe.only_document()
+    check(doc)
+    net = events[-1].event_id
+    assert ("IDENTITY_INFERRED", [net, f"{LIN}:curl"]) in [(g["code"], g["related"]) for g in doc["gaps"]]
+    (edge,) = [r for r in doc["relationships"] if r["type"] == "CONNECTED_TO"]
+    assert edge["basis"] == "inferred" and "pid_start_time" in edge["note"]
+    assert doc["confidence"] == "medium"
+
+
+def test_parent_link_without_an_included_supporting_event_is_inferred(shipped):
+    """cat's start event left the graph's cache and no other cat event names its parent."""
+    graph = ProcessGraph(max_events=3)
+    events = l1()
+    events[3] = lin("file_access", "cat", 2.1, binary=CAT, file={"path": "/lab/protected/confidential.txt",
+                                                                  "operation": "read"})
+    pipe = Pipe(shipped, graph=graph)
+    pipe.feed(*events)
+    assert graph.events.get(events[2].event_id) is None
+    doc = pipe.only_document()
+    check(doc)
+    (edge,) = [r for r in doc["relationships"] if r["type"] == "PARENT_OF" and r["to"] == f"{LIN}:cat"]
+    assert edge["basis"] == "inferred" and edge["evidence_event_ids"] == [] and "process graph" in edge["note"]
+
+
+def test_seeded_placeholder_starts_are_never_evidence(shipped):
+    """A psutil-seeded process (synthetic start event) scans: it is bound, but its seeded start is not evidence."""
+    pipe = Pipe(shipped, WIN, strict=False)
+    seed = win("process_start", "seeded", 0, binary="C:\\Lab\\bin\\scan.exe",
+               attributes={"identity_resolution": "placeholder"})
+    ports = [win("network_connect", "seeded", 1 + 0.01 * i, binary="C:\\Lab\\bin\\scan.exe",
+                 network={"src_port": 41000 + i, "dst_port": 1000 + i}) for i in range(15)]
+    pipe.feed(seed, *ports)
+    doc = pipe.only_document()
+    check(doc)
+    assert seed.event_id not in {e["event_id"] for e in doc["evidence"]}
+    assert len(doc["evidence"]) == 15
+    assert doc["process_nodes"][0]["placeholder"] is True
+    assert "IDENTITY_INFERRED" in gap_codes(doc) and doc["confidence"] == "medium"
+
+
+# ================================================================== building: process set, evidence, caps
+def test_descendants_within_depth_and_window_are_context(shipped):
+    """NX-LIN-003: max_descendant_depth 2 and a 30 s window around the bound events (0 s and 25 s)."""
+    pipe = Pipe(shipped)
+    pipe.feed(lin("process_start", "bin", 0, binary=LAB_BIN),
+              lin("process_start", "kid", 0.5, parent="bin", binary=CAT),
+              lin("process_start", "grandkid", 0.6, parent="kid", binary=CAT),
+              lin("process_start", "too-deep", 0.7, parent="grandkid", binary=CAT),
+              lin("file_access", "kid", 0.8, parent="bin", binary=CAT),
+              lin("network_connect", "bin", 25, binary=LAB_BIN))
+    doc = pipe.only_document()
+    check(doc)
+    roles = {n["process_instance_id"]: n["role"] for n in doc["process_nodes"]}
+    assert roles == {f"{LIN}:bin": "root", f"{LIN}:kid": "context", f"{LIN}:grandkid": "context"}
+    assert [e["event"]["event_type"] for e in doc["evidence"]] == [
+        "process_start", "process_start", "process_start", "file_access", "network_connect"]
+    assert {(r["from"], r["to"]) for r in doc["relationships"] if r["type"] == "PARENT_OF"} == {
+        (f"{LIN}:bin", f"{LIN}:kid"), (f"{LIN}:kid", f"{LIN}:grandkid")}
+
+
+def test_events_after_the_match_are_not_added_in_a4a(shipped):
+    pipe = Pipe(shipped)
+    pipe.feed(*lab_run(0, parent=None))
+    pipe.feed(lin("process_start", "after", 2, parent="bin", binary=CAT),
+              lin("file_access", "bin", 3, binary=LAB_BIN))
+    doc = pipe.only_document()
+    assert [n["process_instance_id"] for n in doc["process_nodes"]] == [f"{LIN}:bin"]
+    assert len(doc["evidence"]) == 2
+
+
+def test_process_set_truncation_is_deterministic_and_reported(shipped):
+    def run() -> dict[str, Any]:
+        pipe = Pipe(shipped)
+        kids = [lin("process_start", f"kid{i:02d}", 0.1 + i * 0.01, parent="bin", binary=CAT) for i in range(60)]
+        pipe.feed(lin("process_start", "bin", 0, binary=LAB_BIN), *kids, lin("network_connect", "bin", 2, binary=LAB_BIN))
+        return pipe.only_document()
+
+    doc = run()
+    check(doc)
+    assert len(doc["process_nodes"]) == MAX_PROCESS_NODES
+    assert [n["process_instance_id"] for n in doc["process_nodes"]][1:] == [f"{LIN}:kid{i:02d}" for i in range(49)]
+    (gap,) = [g for g in doc["gaps"] if g["code"] == "PROCESS_SET_TRUNCATED"]
+    assert gap["message"].startswith("11 ")
+    assert doc["confidence"] == "high"
+    assert pipe_stats_truncated(doc)
+    second = run()                                            # same story, fresh event ids: same shape
+    assert [n["process_instance_id"] for n in second["process_nodes"]] == [n["process_instance_id"]
+                                                                          for n in doc["process_nodes"]]
+    assert len(second["evidence"]) == len(doc["evidence"]) == 1 + 49 + 1
+
+
+def pipe_stats_truncated(doc: dict[str, Any]) -> bool:
+    """Evidence of the dropped processes is dropped with them."""
+    nodes = {n["process_instance_id"] for n in doc["process_nodes"]}
+    return all(e["event"]["process_instance_id"] in nodes for e in doc["evidence"])
+
+
+def test_evidence_truncation_keeps_every_bound_event_and_the_earliest_context(shipped):
+    pipe = Pipe(shipped)
+    files = [lin("file_access", "bin", 0.1 + i * 0.01, binary=LAB_BIN, file={"path": f"/tmp/f{i:03d}", "operation": "write"})
+             for i in range(250)]
+    start = lin("process_start", "bin", 0, binary=LAB_BIN)
+    net = lin("network_connect", "bin", 5, binary=LAB_BIN)
+    pipe.feed(start, *files, net)
+    doc = pipe.only_document()
+    check(doc)
+    ids = [e["event_id"] for e in doc["evidence"]]
+    assert len(ids) == MAX_EVIDENCE
+    assert {start.event_id, net.event_id} <= set(ids)
+    assert ids[1:-1] == [f.event_id for f in files[:198]]
+    (gap,) = [g for g in doc["gaps"] if g["code"] == "EVIDENCE_TRUNCATED"]
+    assert gap["message"].startswith("52 ")
+    assert pipe.builder.stats().evidence_truncated == 1
+    assert sum(r["type"] == "ACCESSED_FILE" for r in doc["relationships"]) == 198
+
+
+def test_connection_with_an_unparsable_address_is_omitted_with_a_gap(shipped):
+    pipe = Pipe(shipped)
+    pipe.feed(*lab_run(0, parent=None, src_ip="not-an-ip"))
+    doc = pipe.only_document()
+    check(doc)
+    assert doc["connections"] == []
+    assert any(g["code"] == "OTHER" and "do not parse" in g["message"] for g in doc["gaps"])
+    assert pipe.builder.stats().connections_omitted == 1
+    assert [r["type"] for r in doc["relationships"]] == ["CONNECTED_TO"]
+
+
+def test_connection_ids_are_stable_for_the_same_event(shipped):
+    events = fixture_events("NX-LIN-001")
+    ids = []
+    for _ in range(2):
+        pipe = Pipe(shipped)
+        pipe.feed(*events)
+        ids.append(pipe.only_document()["connections"][0]["connection_id"])
+    assert ids[0] == ids[1] == "conn-" + hashlib.sha256(events[-1].event_id.encode()).hexdigest()[:20]
+
+
+def test_inbound_connection_is_listed_without_a_connected_to_edge(shipped):
+    pipe = Pipe(shipped)
+    pipe.feed(lin("process_start", "bin", 0, binary=LAB_BIN),
+              lin("network_connect", "bin", 0.5, binary=LAB_BIN, network={"direction": "inbound", "src_port": 9000}),
+              lin("network_connect", "bin", 1, binary=LAB_BIN))
+    doc = pipe.only_document()
+    check(doc)
+    assert sorted(c["direction"] for c in doc["connections"]) == ["inbound", "outbound"]
+    assert [r["type"] for r in doc["relationships"]] == ["CONNECTED_TO"]
+
+
+def test_contract_caps_are_the_schema_caps():
+    schema = load_schema("incident")
+    assert schema["properties"]["process_nodes"]["maxItems"] == MAX_PROCESS_NODES
+    assert schema["properties"]["evidence"]["maxItems"] == MAX_EVIDENCE
+
+
+# ================================================================== building: unrepresentable and unsupported input
+def test_bound_process_missing_from_the_graph_is_unrepresentable(shipped):
+    pipe = Pipe(shipped)
+    pipe.feed(*l1()[:-1])
+    net = l1()[-1]
+    pipe.graph.apply(net)
+    result = pipe.engine.evaluate(pipe.graph, net)
+    assert result.matches
+    with pytest.raises(IncidentBuilderError, match="cannot be represented"):
+        pipe.builder.process(ProcessGraph(), net, result)
+    assert pipe.builder.state_sizes()["incidents"] == 0 and pipe.builder.stats() == BuilderStats()
+
+    lenient = IncidentBuilder(pipe.engine, os="linux", strict=False)
+    lenient.process(ProcessGraph(), net, result)
+    assert lenient.stats().matches_unrepresentable == 1 and lenient.flush() == ()
+
+
+def test_binding_without_its_event_is_unrepresentable(shipped):
+    pipe = Pipe(shipped)
+    events = l1()
+    pipe.feed(*events[:-1])
+    pipe.graph.apply(events[-1])
+    result = pipe.engine.evaluate(pipe.graph, events[-1])
+    (match,) = result.matches
+    partial = dataclasses.replace(match, events={k: v for k, v in match.events.items() if k != "read"})
+    with pytest.raises(IncidentBuilderError, match="no bound event"):
+        pipe.builder.process(pipe.graph, events[-1], EngineResult(matches=(partial,)))
+    assert pipe.builder.incident_ids() == ()
+
+
+def test_one_bad_match_in_a_result_commits_nothing_in_strict_mode(shipped):
+    pipe = Pipe(shipped)
+    events = l1()
+    pipe.feed(*events[:-1])
+    pipe.graph.apply(events[-1])
+    result = pipe.engine.evaluate(pipe.graph, events[-1])
+    (good,) = result.matches
+    bad = dataclasses.replace(good, events={k: v for k, v in good.events.items() if k != "net"})
+    with pytest.raises(IncidentBuilderError):
+        pipe.builder.process(pipe.graph, events[-1], EngineResult(matches=(good, bad)))
+    assert pipe.builder.incident_ids() == () and pipe.builder.stats() == BuilderStats()
+
+    lenient = IncidentBuilder(pipe.engine, os="linux", id_factory=counter_ids(), strict=False)
+    lenient.process(pipe.graph, events[-1], EngineResult(matches=(bad, good)))
+    assert len(lenient.incident_ids()) == 1
+    assert (lenient.stats().matches_unrepresentable, lenient.stats().incidents_created) == (1, 1)
+    check(lenient.flush()[0].to_dict())
+
+
+def test_suppressed_match_is_refused_in_strict_mode_and_counted_otherwise(shipped):
+    strict = Pipe(shipped)
+    with pytest.raises(IncidentBuilderError, match="A4b"):
+        strict.feed(lin("process_start", "scan", 0, binary=PY), *scan(1, 16))
+    assert len(strict.builder.incident_ids()) == 1               # the 15th port's incident; the 16th was refused
+    assert strict.builder.stats().repeats_unsupported == 0
+
+    lenient = Pipe(shipped, strict=False)
+    lenient.feed(lin("process_start", "scan", 0, binary=PY), *scan(1, 18))
+    assert lenient.builder.stats().repeats_unsupported == 3
+    (pending,) = lenient.builder.flush()
+    assert len([e for e in pending.to_dict()["evidence"] if e["role"] == "matched"]) == 15   # repeats add nothing
+
+
+def two_match_result(pipe: Pipe) -> tuple[HostEvent, EngineResult]:
+    """One evaluate result with two fresh NX-LIN-001 matches: nested interpreters under a deep chain climb to two
+    different roots (max_ancestors 3 from py2 stops one generation below the climb from py1)."""
+    chain = [lin("process_start", f"g{i}", -1 + 0.1 * i, parent=f"g{i - 1}" if i else None, binary="/usr/bin/env")
+             for i in range(4)]
+    for event in chain:
+        pipe.graph.apply(event)
+        pipe.engine.evaluate(pipe.graph, event)
+    events = [lin("process_start", "py1", 0, parent="g3", binary=PY),
+              lin("process_start", "py2", 0.5, parent="py1", binary=PY),
+              lin("process_start", "bash", 1, parent="py2", binary=BASH),
+              lin("process_start", "cat", 2, parent="bash", binary=CAT),
+              lin("file_access", "cat", 2.1, parent="bash", binary=CAT,
+                  file={"path": "/lab/protected/confidential.txt", "operation": "read"}),
+              lin("process_start", "curl", 3, parent="bash", binary=CURL)]
+    for event in events:
+        pipe.graph.apply(event)
+        pipe.engine.evaluate(pipe.graph, event)
+    net = lin("network_connect", "curl", 4, parent="bash", binary=CURL)
+    pipe.graph.apply(net)
+    result = pipe.engine.evaluate(pipe.graph, net)
+    assert len(result.matches) == 2
+    return net, result
+
+
+def test_strict_capacity_refuses_the_whole_call_and_changes_nothing(shipped):
+    pipe = Pipe(shipped, limits=IncidentLimits(max_incidents=1))
+    net, result = two_match_result(pipe)
+    before = (pipe.builder.incident_ids(), pipe.builder.stats(), pipe.builder._newest)
+    with pytest.raises(IncidentBuilderError, match="max_incidents=1"):
+        pipe.builder.process(pipe.graph, net, result)
+    assert (pipe.builder.incident_ids(), pipe.builder.stats(), pipe.builder._newest) == before
+    assert pipe.builder.flush() == ()
+
+
+def test_lenient_capacity_drops_counts_and_logs_and_room_returns_after_release(shipped, caplog):
+    pipe = Pipe(shipped, WIN, limits=IncidentLimits(max_incidents=1, close_grace_seconds=0), strict=False)
+    pipe.feed(win("process_start", "a", 0, binary="C:\\Lab\\bin\\a.exe"))
+    with caplog.at_level("ERROR", logger="nexus_endpoint_core.incident"):
+        pipe.feed(win("process_start", "b", 1, binary="C:\\Lab\\bin\\b.exe"))
+    assert pipe.builder.stats().matches_dropped_capacity == 1 and len(pipe.builder.incident_ids()) == 1
+    assert any("dropped" in r.getMessage() and f"{WIN}:b" in r.getMessage() for r in caplog.records)
+    for pending in pipe.builder.flush():
+        pipe.builder.ack(pending)
+    pipe.feed(win("process_start", "tick", 61, binary=CMD))       # watermark passes the 60 s window
+    (closed,) = pipe.builder.flush()
+    assert closed.status == "closed"
+    pipe.builder.ack(closed)
+    assert pipe.builder.incident_ids() == ()
+    pipe.feed(win("process_start", "c", 62, binary="C:\\Lab\\bin\\c.exe"))
+    assert len(pipe.builder.incident_ids()) == 1
+
+
+def test_lenient_capacity_keeps_what_fits_from_one_result(shipped):
+    pipe = Pipe(shipped, limits=IncidentLimits(max_incidents=1), strict=False)
+    net, result = two_match_result(pipe)
+    pipe.builder.process(pipe.graph, net, result)
+    assert len(pipe.builder.incident_ids()) == 1 and pipe.builder.stats().matches_dropped_capacity == 1
+
+
+def test_construction_checks(shipped):
+    engine = RuleEngine(shipped, endpoint_id=LIN)
+    with pytest.raises(ValueError, match="endpoint_id"):
+        IncidentBuilder(RuleEngine(shipped), os="linux")
+    with pytest.raises(ValueError, match="os"):
+        IncidentBuilder(engine, os="macos")
+    with pytest.raises(TypeError):
+        IncidentBuilder(object(), os="linux")
+    for bad in ({"max_incidents": 0}, {"remembered_ids": -1}, {"close_grace_seconds": -1},
+                {"idle_close_seconds": 1, "close_grace_seconds": 2}):
+        with pytest.raises(ValueError):
+            IncidentLimits(**bad)
+    with pytest.raises(TypeError, match="agent_version"):
+        IncidentBuilder(engine, os="linux", agent_version=123)                # type: ignore[arg-type]
+
+
+def test_invalid_id_factory_output_is_refused_before_any_change(shipped):
+    for factory in (lambda d: "INC-1", lambda d: f"{WIN}:INC-1", lambda d: f"{LIN}:inc-1"):
+        pipe = Pipe(shipped, id_factory=factory)
+        with pytest.raises(IncidentBuilderError, match="invalid incident id"):
+            pipe.feed(*fixture_events("NX-LIN-001"))
+        assert pipe.builder.incident_ids() == ()
+    pipe = Pipe(shipped, WIN, id_factory=lambda d: f"{WIN}:INC-SAME")
+    pipe.feed(win("process_start", "first", 0, binary="C:\\Lab\\bin\\a.exe"))
+    with pytest.raises(IncidentBuilderError, match="in use or was released"):
+        pipe.feed(win("process_start", "second", 1, binary="C:\\Lab\\bin\\b.exe"))
+    assert len(pipe.builder.incident_ids()) == 1
+
+
+def release_all(pipe: Pipe, store: dict) -> None:
+    for _ in range(2):
+        for pending in pipe.builder.flush():
+            store[(pending.incident_id, pending.version)] = pending.document
+            pipe.builder.ack(pending)
+
+
+def test_a_released_id_is_not_issued_again(shipped):
+    """Review counterexample M1: a factory keyed on the detection second used to reissue a released id, putting a
+    second, different version 1 under it."""
+    store: dict[tuple[str, int], bytes] = {}
+    pipe = Pipe(shipped, WIN, id_factory=lambda d: f"{WIN}:INC-{d:%Y%m%dT%H%M%S}",
+                limits=IncidentLimits(close_grace_seconds=0))
+    pipe.feed(win("process_start", "x", 0, binary="C:\\Lab\\bin\\x.exe"))
+    release_all(pipe, store)
+    pipe.feed(win("process_start", "tick", 61, binary=CMD))
+    release_all(pipe, store)
+    assert pipe.builder.incident_ids() == () and len(store) == 2
+    before = pipe.builder.stats()
+    with pytest.raises(IncidentBuilderError, match="in use or was released"):
+        pipe.feed(win("process_start", "y", 0.4, binary="C:\\Lab\\bin\\y.exe"))     # same detection second
+    assert pipe.builder.incident_ids() == () and pipe.builder.stats() == before
+
+
+def test_the_released_id_horizon_is_bounded(shipped):
+    pipe = Pipe(shipped, WIN, id_factory=lambda d: f"{WIN}:INC-{d:%Y%m%dT%H%M%S}",
+                limits=IncidentLimits(close_grace_seconds=0, remembered_ids=1))
+    store: dict[tuple[str, int], bytes] = {}
+    for t in (0, 100):                                         # two released incidents; only the last one is remembered
+        pipe.feed(win("process_start", f"x{t}", t, binary="C:\\Lab\\bin\\x.exe"))
+        release_all(pipe, store)
+        pipe.feed(win("process_start", f"tick{t}", t + 61, binary=CMD))
+        release_all(pipe, store)
+    assert len(pipe.builder._released) == 1
+    with pytest.raises(IncidentBuilderError):
+        pipe.feed(win("process_start", "again100", 100.2, binary="C:\\Lab\\bin\\x.exe"))
+    pipe.feed(win("process_start", "again0", 0.2, binary="C:\\Lab\\bin\\x.exe"))   # beyond the horizon: the factory's job
+    assert len(pipe.builder.incident_ids()) == 1
+
+
+def test_a_colliding_default_draw_is_redrawn(shipped, monkeypatch):
+    draws = iter(["0123456789abcdef", "0123456789abcdef", "fedcba9876543210"])
+    monkeypatch.setattr(incident_module.secrets, "token_hex", lambda n: next(draws))
+    pipe = Pipe(shipped, WIN, id_factory=None)
+    pipe.feed(win("process_start", "a", 0, binary="C:\\Lab\\bin\\a.exe"), win("process_start", "b", 0.2,
+                                                                              binary="C:\\Lab\\bin\\b.exe"))
+    first, second = pipe.builder.incident_ids()
+    assert first.endswith("-0123456789abcdef") and second.endswith("-fedcba9876543210")
+    assert pipe.builder.stats().ids_redrawn == 1
+
+
+def test_default_ids_follow_the_contract_pattern(shipped):
+    engine = RuleEngine(shipped, endpoint_id=LIN)
+    builder = IncidentBuilder(engine, os="linux")
+    graph = ProcessGraph()
+    for event in fixture_events("NX-LIN-001"):
+        graph.apply(event)
+        builder.process(graph, event, engine.evaluate(graph, event))
+    (incident_id,) = builder.incident_ids()
+    assert re.fullmatch(r"linux-vm-01:INC-20261115T103006-[0-9a-f]{16}", incident_id)     # 64 random bits
+
+
+# ================================================================== publishing: frozen versions
+def opened(shipped, **kw: Any) -> Pipe:
+    pipe = Pipe(shipped, **kw)
+    pipe.feed(*fixture_events("NX-LIN-001"))
+    return pipe
+
+
+FIXTURE_MATCH = 1806.0          # NX-LIN-001 fixture: the match at 10:30:06.000Z is 1806 s after NOW
+
+
+def advance(pipe: Pipe, seconds: float) -> None:
+    """Advance the watermark with an unrelated event ``seconds`` after the fixture's match."""
+    pipe.feed(lin("process_start", f"tick{next(_ids)}", FIXTURE_MATCH + seconds, binary=CAT))
+
+
+def test_repeated_flush_returns_the_identical_frozen_version(shipped):
+    pipe = opened(shipped)
+    (first,) = pipe.builder.flush()
+    (again,) = pipe.builder.flush()
+    assert again is first and again.document == first.document
+    assert (first.version, first.status) == (1, "open") and isinstance(first.document, bytes)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        first.document = b"{}"                                             # type: ignore[misc]
+    doc = first.to_dict()
+    check(doc)
+    assert first.to_incident().incident_version == 1
+    assert first.fingerprint == hashlib.sha256(json.dumps(
+        {k: v for k, v in doc.items() if k not in ("incident_version", "updated_at_utc")},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def test_ack_makes_the_incident_clean_and_the_next_version_follows_it(shipped):
+    pipe = opened(shipped)
+    (v1,) = pipe.builder.flush()
+    pipe.builder.ack(v1)
+    assert pipe.builder.flush() == ()
+    advance(pipe, 120 + 5)                                                  # window + grace
+    (v2,) = pipe.builder.flush()
+    assert (v2.version, v2.status) == (2, "closed")
+    assert v2.to_dict()["updated_at_utc"] >= v1.to_dict()["updated_at_utc"]
+    assert {k: v for k, v in v2.to_dict().items() if k not in ("status", "incident_version", "updated_at_utc")} == \
+        {k: v for k, v in v1.to_dict().items() if k not in ("status", "incident_version", "updated_at_utc")}
+    pipe.builder.ack(v2)
+    assert pipe.builder.incident_ids() == () and pipe.builder.stats().incidents_released == 1
+
+
+def test_a_change_while_pending_never_alters_the_pending_version(shipped):
+    """The counterexample: v2 is frozen with content A, then B happens. v2 stays A; A+B becomes v3."""
+    pipe = opened(shipped)
+    (v1,) = pipe.builder.flush()
+    advance(pipe, 130)                                                      # B: the incident becomes due to close
+    (still,) = pipe.builder.flush()
+    assert still is v1 and still.status == "open"
+    pipe.builder.ack(v1)
+    (v2,) = pipe.builder.flush()
+    assert (v2.version, v2.status) == (2, "closed")
+    assert v2.document != v1.document
+
+
+def test_closing_while_pending_keeps_the_pending_version_and_the_state(shipped):
+    pipe = opened(shipped)
+    (v1,) = pipe.builder.flush()
+    advance(pipe, 500)
+    assert pipe.builder.flush() == (v1,)
+    assert pipe.builder.incident_ids() == (v1.incident_id,)
+    pipe.builder.ack(v1)                                                     # an open version: not released
+    assert pipe.builder.incident_ids() == (v1.incident_id,)
+    (v2,) = pipe.builder.flush()
+    pipe.builder.ack(v2)
+    assert pipe.builder.incident_ids() == ()
+
+
+def test_invalid_acknowledgements_change_nothing(shipped):
+    pipe = opened(shipped)
+    (v1,) = pipe.builder.flush()
+    forged = [dataclasses.replace(v1, document=v1.document + b" "), dataclasses.replace(v1, version=2),
+              dataclasses.replace(v1, fingerprint="0" * 64), dataclasses.replace(v1, status="closed"),
+              dataclasses.replace(v1, incident_id=f"{LIN}:INC-OTHER")]
+    for bad in forged:
+        with pytest.raises(IncidentBuilderError):
+            pipe.builder.ack(bad)
+    with pytest.raises(TypeError):
+        pipe.builder.ack(v1.to_dict())                                      # type: ignore[arg-type]
+    assert pipe.builder.flush() == (v1,) and pipe.builder.stats().acks_rejected == len(forged)
+    assert pipe.builder.stats().versions_acked == 0
+    pipe.builder.ack(v1)
+    pipe.builder.ack(v1)                                                     # duplicate: a no-op
+    assert pipe.builder.stats().acks_duplicate == 1 and pipe.builder.stats().versions_acked == 1
+    with pytest.raises(IncidentBuilderError):
+        pipe.builder.ack(dataclasses.replace(v1, version=2))                 # nothing is pending
+    advance(pipe, 200)
+    (v2,) = pipe.builder.flush()
+    with pytest.raises(IncidentBuilderError):
+        pipe.builder.ack(dataclasses.replace(v2, version=1))                 # an old number with new bytes
+    pipe.builder.ack(v2)
+    with pytest.raises(IncidentBuilderError, match="released"):
+        pipe.builder.ack(v2)
+
+
+class FlakyStore:
+    """A test double for A5: one document per (id, version) forever; can fail before or after writing."""
+
+    def __init__(self) -> None:
+        self.rows: dict[tuple[str, int], bytes] = {}
+        self.fail: list[str] = []            # "before" or "after", consumed one per commit
+
+    def commit(self, pending: PendingVersion) -> None:
+        mode = self.fail.pop(0) if self.fail else None
+        if mode == "before":
+            raise OSError("disk full")
+        key = (pending.incident_id, pending.version)
+        if key in self.rows and self.rows[key] != pending.document:
+            raise AssertionError(f"two different documents for {key}")
+        self.rows[key] = pending.document
+        if mode == "after":
+            raise OSError("written, then the connection dropped")
+
+
+def test_ambiguous_persistence_failure_is_retried_with_the_same_bytes(shipped):
+    pipe = opened(shipped)
+    store = FlakyStore()
+    store.fail = ["after", "before"]
+    (v1,) = pipe.builder.flush()
+    for _ in range(2):
+        with pytest.raises(OSError):
+            store.commit(v1)
+        assert pipe.builder.flush() == (v1,)                                 # no ack: retried unchanged
+    store.commit(v1)
+    pipe.builder.ack(v1)
+    assert store.rows == {(v1.incident_id, 1): v1.document}
+
+
+def test_randomized_schedules_never_publish_two_documents_under_one_version(shipped):
+    for seed in range(40):
+        rng = random.Random(seed)
+        pipe = Pipe(shipped, WIN, limits=IncidentLimits(max_incidents=8, close_grace_seconds=1), strict=False)
+        store = FlakyStore()
+        t = 0.0
+        for _ in range(120):
+            action = rng.random()
+            if action < 0.35:
+                t += rng.choice([0.5, 5, 30, 70])
+                name = f"p{next(_ids)}"
+                binary = "C:\\Lab\\bin\\x.exe" if rng.random() < 0.6 else CMD
+                pipe.feed(win("process_start", name, t, binary=binary))
+            else:
+                for pending in pipe.builder.flush():
+                    store.fail = [rng.choice(["before", "after", None, None])]
+                    try:
+                        store.commit(pending)
+                    except OSError:
+                        continue
+                    pipe.builder.ack(pending)
+        t += 1000
+        pipe.feed(win("process_start", "end", t, binary=CMD))
+        for _ in range(4):
+            for pending in pipe.builder.flush():
+                store.fail = []
+                store.commit(pending)
+                pipe.builder.ack(pending)
+        assert pipe.builder.incident_ids() == ()
+        versions: dict[str, list[int]] = {}
+        for (incident_id, version), document in store.rows.items():
+            versions.setdefault(incident_id, []).append(version)
+            check(json.loads(document))
+        for incident_id, numbers in versions.items():
+            assert sorted(numbers) == list(range(1, len(numbers) + 1)), (seed, incident_id)
+            last = json.loads(store.rows[(incident_id, max(numbers))])
+            assert last["status"] == "closed"
+        stats = pipe.builder.stats()
+        assert stats.incidents_created == stats.incidents_released == len(versions)
+
+
+# ================================================================== exceptions, time and determinism
+def test_a_failed_build_in_process_leaves_the_builder_unchanged(shipped, monkeypatch):
+    pipe = Pipe(shipped)
+    events = fixture_events("NX-LIN-001")
+    pipe.feed(*events[:-1])
+    pipe.graph.apply(events[-1])
+    result = pipe.engine.evaluate(pipe.graph, events[-1])
+    monkeypatch.setattr(incident_module, "validate_against_schema", lambda name, doc: ["boom"])
+    with pytest.raises(IncidentBuilderError, match="boom"):
+        pipe.builder.process(pipe.graph, events[-1], result)
+    assert pipe.builder.incident_ids() == () and pipe.builder.stats() == BuilderStats()
+    assert pipe.builder._newest == datetime(2026, 11, 15, 10, 30, 5, 900000, tzinfo=timezone.utc)
+    monkeypatch.undo()
+    pipe.builder.process(pipe.graph, events[-1], result)
+    assert len(pipe.builder.incident_ids()) == 1
+
+
+def test_a_model_violation_raises_the_builder_error_with_its_cause_and_changes_nothing(shipped, monkeypatch):
+    """Review L1: a body the Pydantic model rejects (here an impossible local_response status) used to escape as a
+    raw ValidationError."""
+    pipe = Pipe(shipped)
+    events = fixture_events("NX-LIN-001")
+    pipe.feed(*events[:-1])
+    pipe.graph.apply(events[-1])
+    result = pipe.engine.evaluate(pipe.graph, events[-1])
+    monkeypatch.setattr(IncidentBuilder, "_local_response",
+                        staticmethod(lambda match: {"action": "none", "status": "pending"}))
+    before = (pipe.builder.stats(), pipe.builder._newest)
+    with pytest.raises(IncidentBuilderError, match="Incident model") as raised:
+        pipe.builder.process(pipe.graph, events[-1], result)
+    assert isinstance(raised.value.__cause__, ValidationError)
+    assert pipe.builder.incident_ids() == () and (pipe.builder.stats(), pipe.builder._newest) == before
+
+
+def test_a_model_violation_at_flush_is_a_counted_build_error(shipped):
+    pipe = opened(shipped)
+    (incident_id,) = pipe.builder.incident_ids()
+    state = pipe.builder._incidents[incident_id]
+    state.body = {**state.body, "severity": "catastrophic"}                 # white box: a corrupted body
+    with pytest.raises(IncidentBuilderError, match="could not be frozen"):
+        pipe.builder.flush()
+    assert pipe.builder.stats().build_errors == 1 and pipe.builder.state_sizes()["pending_versions"] == 0
+
+
+def test_a_strict_flush_failure_chains_the_first_error_and_isolates_it(shipped):
+    pipe = Pipe(shipped, WIN)
+    pipe.feed(win("process_start", "bad", 0, binary="C:\\Lab\\bin\\a.exe"),
+              win("process_start", "good", 1, binary="C:\\Lab\\bin\\b.exe"))
+    bad_id, good_id = pipe.builder.incident_ids()
+    state = pipe.builder._incidents[bad_id]
+    healthy_body = state.body
+    state.body = {**healthy_body, "severity": "catastrophic"}               # white box: a corrupted body
+    seen = []
+    for attempt in (1, 2):
+        with pytest.raises(IncidentFlushError, match="could not be frozen") as raised:
+            pipe.builder.flush()
+        cause = raised.value.__cause__
+        assert isinstance(cause, IncidentBuilderError) and "Incident model" in str(cause)
+        assert isinstance(cause.__cause__, ValidationError)
+        assert raised.value.failed == (bad_id,) and pipe.builder.stats().build_errors == attempt
+        (healthy,) = raised.value.pending                                   # the healthy version is reachable
+        assert healthy.incident_id == good_id
+        seen.append(healthy)
+    assert seen[0] is seen[1] and seen[0].document == seen[1].document     # byte-identical on every attempt
+    assert pipe.builder.stats().versions_frozen == 1
+    state.body = healthy_body
+    first, second = pipe.builder.flush()
+    assert second is seen[0] and (first.incident_id, first.version) == (bad_id, 1)
+
+
+def test_healthy_versions_from_a_partial_flush_failure_can_be_acknowledged(shipped):
+    store = FlakyStore()
+    pipe = Pipe(shipped, WIN, limits=IncidentLimits(close_grace_seconds=0))
+    pipe.feed(win("process_start", "bad", 0, binary="C:\\Lab\\bin\\a.exe"),
+              win("process_start", "good", 1, binary="C:\\Lab\\bin\\b.exe"))
+    bad_id, good_id = pipe.builder.incident_ids()
+    state = pipe.builder._incidents[bad_id]
+    healthy_body = state.body
+    state.body = {**healthy_body, "severity": "catastrophic"}
+    for _ in range(3):                                                      # the caller A5/A8 must implement
+        try:
+            available = pipe.builder.flush()
+        except IncidentFlushError as error:
+            available = error.pending
+        for pending in available:
+            store.commit(pending)
+            pipe.builder.ack(pending)
+        pipe.feed(win("process_start", f"tick{next(_ids)}", 100, binary=CMD))
+    assert [k for k in store.rows] == [(good_id, 1), (good_id, 2)]          # the healthy one published and closed
+    assert pipe.builder.incident_ids() == (bad_id,)                         # released; the failing one retained
+    lenient = Pipe(shipped, WIN, strict=False)
+    lenient.feed(win("process_start", "bad", 0, binary="C:\\Lab\\bin\\a.exe"),
+                 win("process_start", "good", 1, binary="C:\\Lab\\bin\\b.exe"))
+    lenient_bad = lenient.builder.incident_ids()[0]
+    lenient.builder._incidents[lenient_bad].body = {**healthy_body, "severity": "catastrophic"}
+    (only,) = lenient.builder.flush()
+    assert only.incident_id != lenient_bad and lenient.builder.stats().build_errors == 1
+
+
+# ---------------------------------------------------------------- serialization-safe admission
+SURROGATE = "\udcff"                                         # a lone surrogate: valid Python str, not valid Unicode text
+
+
+def snapshot(*events: HostEvent) -> list[dict[str, Any]]:
+    return [e.model_dump(mode="python") for e in events]
+
+
+def lab_start(name: str, t: float = 0, **fields: Any) -> HostEvent:
+    return win("process_start", name, t, binary=fields.pop("binary", "C:\\Lab\\bin\\x.exe"), **fields)
+
+
+def refused(pipe: Pipe, event: HostEvent, kind: str = "_Unserializable") -> IncidentBuilderError:
+    """Apply and evaluate ``event``, then check that ``process()`` refuses it without changing anything."""
+    pipe.graph.apply(event)
+    result = pipe.engine.evaluate(pipe.graph, event)
+    assert result.matches
+    before = (pipe.builder.incident_ids(), pipe.builder.stats(), pipe.builder._newest, snapshot(event),
+              len(pipe.graph), len(pipe.graph.events))
+    message = "cannot be published faithfully" if kind == "_Unserializable" else "cannot be represented"
+    with pytest.raises(IncidentBuilderError, match=message) as raised:
+        pipe.builder.process(pipe.graph, event, result)
+    after = (pipe.builder.incident_ids(), pipe.builder.stats(), pipe.builder._newest, snapshot(event),
+             len(pipe.graph), len(pipe.graph.events))
+    assert after == before                                                  # builder, event and graph untouched
+    assert type(raised.value.__cause__).__name__ == kind
+    return raised.value
+
+
+def test_a_lone_surrogate_in_a_matched_command_line_is_refused_atomically(shipped):
+    """The publishing-halt counterexample: it used to be admitted, then failed at every flush."""
+    pipe = Pipe(shipped, WIN)
+    error = refused(pipe, lab_start("x", command_line="x.exe " + SURROGATE))
+    assert isinstance(error.__cause__.__cause__, UnicodeEncodeError)
+    pipe.feed(lab_start("y", 1))
+    (only,) = pipe.builder.flush()                                          # publishing carries on
+    check(only.to_dict())
+
+
+def test_a_refused_match_takes_no_capacity_and_healthy_matches_continue(shipped, caplog):
+    pipe = Pipe(shipped, WIN, strict=False, limits=IncidentLimits(max_incidents=1))
+    with caplog.at_level("ERROR", logger="nexus_endpoint_core.incident"):
+        pipe.feed(lab_start("x", command_line="x.exe " + SURROGATE))
+    assert pipe.builder.incident_ids() == () and pipe.builder.stats().matches_unserializable == 1
+    assert any("rejected and not published" in r.getMessage() for r in caplog.records)
+    pipe.feed(lab_start("y", 1))                                            # the only slot is still free
+    assert len(pipe.builder.incident_ids()) == 1 and pipe.builder.stats().matches_dropped_capacity == 0
+
+
+def test_a_lone_surrogate_in_contextual_evidence_refuses_the_incident(shipped):
+    """Not a bound event: a file the lab binary wrote before connecting out (NX-LIN-003 context)."""
+    pipe = Pipe(shipped)
+    pipe.feed(lin("process_start", "bin", 0, binary=LAB_BIN),
+              lin("file_access", "bin", 0.5, binary=LAB_BIN, file={"path": "/tmp/" + SURROGATE, "operation": "write"}))
+    refused(pipe, lin("network_connect", "bin", 1, binary=LAB_BIN))
+
+
+@pytest.mark.parametrize("attributes", [{"k": {"nested": SURROGATE}}, {"k": ["ok", SURROGATE]},
+                                        {"k": {SURROGATE: 1}}, {SURROGATE: "v"}],
+                         ids=["nested value", "list item", "nested key", "top-level key"])
+def test_invalid_unicode_in_attributes_refuses_the_incident(shipped, attributes):
+    refused(Pipe(shipped, WIN), lab_start("x", attributes={"sensor": "sysmon", **attributes}))
+
+
+@pytest.mark.parametrize("field", ["event_id", "process_instance_id", "binary", "user", "parent_process_instance_id"])
+def test_invalid_unicode_in_identity_or_reference_fields_refuses_the_incident(shipped, field):
+    values = {"event_id": f"{WIN}:evt-{SURROGATE}", "process_instance_id": f"{WIN}:x{SURROGATE}",
+              "binary": f"C:\\Lab\\bin\\x{SURROGATE}.exe", "user": f"lab{SURROGATE}",
+              "parent_process_instance_id": f"{WIN}:p{SURROGATE}"}
+    # host_event.schema.json gives event ids a pattern that the HostEvent model does not enforce: a contract violation
+    kind = "_Unrepresentable" if field == "event_id" else "_Unserializable"
+    refused(Pipe(shipped, WIN), lab_start("x", **{field: values[field]}), kind)
+
+
+def test_a_schema_invalid_evidence_event_is_a_counted_rejection_in_lenient_mode(shipped):
+    pipe = Pipe(shipped, WIN, strict=False)
+    pipe.feed(lab_start("x", event_id=f"{WIN}:not-an-event-id"))           # the HostEvent model accepts it
+    assert pipe.builder.incident_ids() == () and pipe.builder.stats().matches_unrepresentable == 1
+    pipe.feed(lab_start("y", 1))
+    assert len(pipe.builder.incident_ids()) == 1
+
+
+def test_invalid_unicode_in_a_connection_event_id_is_a_rejection_not_a_crash(shipped):
+    pipe = Pipe(shipped)
+    pipe.feed(lin("process_start", "bin", 0, binary=LAB_BIN))
+    error = refused(pipe, lin("network_connect", "bin", 1, binary=LAB_BIN, event_id=f"{LIN}:evt-{SURROGATE}"))
+    assert "not valid Unicode text" in str(error.__cause__)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), {"a"}, (1, 2), b"ab", b"\xff", {1: "one"}],
+                         ids=["nan", "infinity", "set", "tuple", "bytes", "invalid bytes", "int key"])
+def test_values_json_cannot_represent_exactly_are_refused_not_rewritten(shipped, value):
+    """The JSON dump would silently publish null, a list, a string or a string key instead."""
+    refused(Pipe(shipped, WIN), lab_start("x", attributes={"x": value}))
+
+
+def test_valid_non_ascii_text_is_published_unchanged(shipped):
+    arabic, astral = "تشغيل الملف", "😀 𝒳 \U0010fffd"
+    pipe = Pipe(shipped)
+    start = lin("process_start", "bin", 0, binary=LAB_BIN, command_line=f"{LAB_BIN} --name {arabic} {astral}",
+                user="مستخدم", attributes={"sensor": "tetragon", "note": astral, arabic: [astral]})
+    write = lin("file_access", "bin", 0.5, binary=LAB_BIN, file={"path": f"/tmp/{arabic}/{astral}", "operation": "write"})
+    net = lin("network_connect", "bin", 1, binary=LAB_BIN)
+    pipe.feed(start, write, net)
+    (pending,) = pipe.builder.flush()
+    doc = pending.to_dict()
+    check(doc)
+    published = {item["event_id"]: item["event"] for item in doc["evidence"]}
+    for event in (start, write, net):
+        assert published[event.event_id] == event.model_dump(mode="python", exclude_none=True)
+    assert arabic.encode("utf-8") in pending.document and astral.encode("utf-8") in pending.document   # not escaped
+    assert doc["process_nodes"][0]["command_line"] == start.command_line
+    assert any(r["to"] == f"file:/tmp/{arabic}/{astral}" for r in doc["relationships"])
+
+
+def test_lenient_mode_keeps_the_healthy_match_of_a_mixed_result(shipped):
+    pipe = Pipe(shipped, strict=False)
+    net, result = two_match_result(pipe)
+    good, bad = result.matches
+    tainted = bad.events["read"].model_copy(update={"attributes": {"x": SURROGATE}})
+    bad = dataclasses.replace(bad, events={**bad.events, "read": tainted})
+    pipe.builder.process(pipe.graph, net, EngineResult(matches=(bad, good)))
+    assert len(pipe.builder.incident_ids()) == 1 and pipe.builder.stats().matches_unserializable == 1
+    (pending,) = pipe.builder.flush()
+    assert pending.to_dict()["rule_matches"][0]["bindings"] == dict(good.bindings)
+    strict = Pipe(shipped)
+    net, result = two_match_result(strict)
+    good, bad = result.matches
+    bad = dataclasses.replace(bad, events={**bad.events, "read": bad.events["read"].model_copy(
+        update={"attributes": {"x": SURROGATE}})})
+    with pytest.raises(IncidentBuilderError, match="cannot be published faithfully"):
+        strict.builder.process(strict.graph, net, EngineResult(matches=(good, bad)))
+    assert strict.builder.incident_ids() == ()
+
+
+def test_admitted_state_is_not_aliased_to_the_source_event_or_graph(shipped):
+    pipe = Pipe(shipped)
+    start = lin("process_start", "bin", 0, binary=LAB_BIN, attributes={"sensor": "tetragon", "tags": ["a"]})
+    pipe.feed(start, lin("network_connect", "bin", 1, binary=LAB_BIN))
+    expected = start.model_dump(mode="python", exclude_none=True)
+    start.attributes["tags"].append("changed later")                       # an adapter reusing its objects
+    start.attributes["new"] = 1
+    pipe.graph.get(f"{LIN}:bin").command_line = "rewritten"
+    (pending,) = pipe.builder.flush()
+    doc = pending.to_dict()
+    assert next(i["event"] for i in doc["evidence"] if i["event_id"] == start.event_id) == expected
+    assert doc["process_nodes"][0].get("command_line") != "rewritten"
+
+
+def test_a_preparation_time_model_violation_raises_the_builder_error_with_its_cause(shipped):
+    """A contract sub-model rejects graph data while the incident is being prepared (white box: a corrupted node)."""
+    pipe = Pipe(shipped)
+    events = fixture_events("NX-LIN-001")
+    pipe.feed(*events[:-1])
+    pipe.graph.apply(events[-1])
+    result = pipe.engine.evaluate(pipe.graph, events[-1])
+    pipe.graph.get(f"{LIN}:exec-bash01").command_line = 123                 # type: ignore[assignment]
+    before = (pipe.builder.stats(), pipe.builder._newest)
+    with pytest.raises(IncidentBuilderError, match="NX-LIN-001 violates the contract models") as raised:
+        pipe.builder.process(pipe.graph, events[-1], result)
+    assert isinstance(raised.value.__cause__, ValidationError)
+    assert pipe.builder.incident_ids() == () and (pipe.builder.stats(), pipe.builder._newest) == before
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["event-time", "idle-clock"])
+def test_an_incident_already_due_at_its_first_flush_is_a_closed_version_1(shipped, live):
+    now = [datetime(2026, 11, 15, 10, 30, 6, tzinfo=timezone.utc)]
+    pipe = opened(shipped, **({"clock": lambda: now[0]} if live else {}))
+    if live:
+        now[0] += timedelta(seconds=600)                                    # quiet host: only the clock moved
+    else:
+        advance(pipe, 600)                                                  # replay: a much later event
+    (only,) = pipe.builder.flush()
+    assert (only.version, only.status) == (1, "closed")
+    check(only.to_dict())
+    assert pipe.builder.flush() == (only,)
+    pipe.builder.ack(only)
+    assert pipe.builder.incident_ids() == () and pipe.builder.flush() == ()
+    assert pipe.builder.stats().versions_frozen == 1 and pipe.builder.stats().incidents_released == 1
+
+
+def test_process_can_be_retried_with_the_held_result_but_the_engine_will_not_report_it_again(shipped):
+    """The integration boundary: builder atomicity is not pipeline atomicity."""
+    pipe = Pipe(shipped, WIN, limits=IncidentLimits(max_incidents=1, close_grace_seconds=0))
+    pipe.feed(win("process_start", "a", 0, binary="C:\\Lab\\bin\\a.exe"),
+              win("process_start", "tick", 61, binary=CMD))
+    (closed,) = pipe.builder.flush()                                        # due, waiting for its acknowledgement
+    assert closed.status == "closed"
+    event = win("process_start", "b", 100, binary="C:\\Lab\\bin\\b.exe")
+    pipe.graph.apply(event)
+    result = pipe.engine.evaluate(pipe.graph, event)
+    with pytest.raises(IncidentBuilderError, match="max_incidents=1"):
+        pipe.builder.process(pipe.graph, event, result)
+    again = pipe.engine.evaluate(pipe.graph, event)
+    assert again.disposition == "duplicate" and again.matches == ()         # the engine will not report it again
+    pipe.builder.ack(closed)                                                # removes the cause
+    pipe.builder.process(pipe.graph, event, result)                         # the held result still works
+    assert len(pipe.builder.incident_ids()) == 1 and pipe.builder.stats().incidents_created == 2
+
+
+def unordered_lab_rule(tmp_path):
+    """NX-LIN-003 without order or lineage: the connecting process need not descend from the root."""
+    data = yaml.safe_load((RULES / "NX-LIN-003.yaml").read_text(encoding="utf-8"))
+    data["ordered"] = False
+    del data["steps"][1]["lineage"]
+    data.pop("response")
+    path = tmp_path / "NX-LIN-003.yaml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return load_rule(path)
+
+
+@pytest.mark.parametrize("parent", [None, "gone"])
+def test_parent_gaps_of_a_bound_process_that_is_not_the_root(tmp_path, parent):
+    """The connecting process is bound but has no observed parent: no parent id at all, or one naming a process the
+    graph only knows as a placeholder. Either is on the matched path, so confidence is medium."""
+    pipe = Pipe([unordered_lab_rule(tmp_path)])
+    pipe.feed(lin("process_start", "bin", 0, binary=LAB_BIN),
+              lin("network_connect", "other", 1, parent=parent, binary=CURL))
+    doc = pipe.only_document()
+    check(doc)
+    assert doc["root_process_instance_id"] == f"{LIN}:bin"
+    assert {n["process_instance_id"]: n["role"] for n in doc["process_nodes"]} == {
+        f"{LIN}:bin": "root", f"{LIN}:other": "matched"}
+    gap = next(g for g in doc["gaps"] if g["code"] == "PARENT_NOT_OBSERVED")
+    if parent is None:
+        assert gap == {"code": "PARENT_NOT_OBSERVED", "message": f"the parent of {LIN}:other was not observed",
+                       "related": [f"{LIN}:other"]}
+    else:
+        assert gap["related"] == [f"{LIN}:gone", f"{LIN}:other"] and "placeholder" in gap["message"]
+    assert doc["confidence"] == "medium"
+    assert not [r for r in doc["relationships"] if r["type"] == "PARENT_OF"]
+
+
+def test_missing_parent_of_a_bound_process_that_is_not_the_root(tmp_path):
+    graph = ProcessGraph(max_nodes=3, auto_gc_interval=0)
+    pipe = Pipe([unordered_lab_rule(tmp_path)], graph=graph)
+    pipe.feed(lin("process_start", "bin", 0, binary=LAB_BIN), lin("process_start", "p", 0.1, binary=BASH),
+              lin("process_start", "other", 0.2, parent="p", binary=CURL), lin("process_exit", "p", 0.3, binary=BASH),
+              lin("process_start", "filler", 0.4, binary=CAT))
+    graph.gc()
+    assert graph.get(f"{LIN}:p") is None and graph.get(f"{LIN}:other") is not None
+    pipe.feed(lin("network_connect", "other", 1, parent="p", binary=CURL))
+    doc = pipe.only_document()
+    check(doc)
+    gap = next(g for g in doc["gaps"] if g["code"] == "PARENT_NOT_OBSERVED")
+    assert gap["related"] == [f"{LIN}:p", f"{LIN}:other"] and "not in the process graph" in gap["message"]
+    assert doc["confidence"] == "medium"
+
+
+def test_a_failed_freeze_is_counted_and_retried(shipped, monkeypatch):
+    pipe = opened(shipped)
+    real = incident_module.validate_against_schema
+    monkeypatch.setattr(incident_module, "validate_against_schema", lambda name, doc: ["boom"])
+    with pytest.raises(IncidentBuilderError, match="could not be frozen"):
+        pipe.builder.flush()
+    assert pipe.builder.state_sizes()["pending_versions"] == 0 and pipe.builder.stats().build_errors == 1
+    monkeypatch.setattr(incident_module, "validate_against_schema", real)
+    (v1,) = pipe.builder.flush()
+    assert v1.version == 1
+
+    lenient = opened(shipped, strict=False)
+    monkeypatch.setattr(incident_module, "validate_against_schema", lambda name, doc: ["boom"])
+    assert lenient.builder.flush() == ()
+    assert lenient.builder.stats().build_errors == 1
+
+
+def test_live_clock_caps_a_future_dated_watermark(shipped):
+    """close_at = 10:32:06, grace 5 s. A future-dated event cannot close the incident before the clock gets there."""
+    now = [datetime(2026, 11, 15, 10, 30, 6, tzinfo=timezone.utc)]
+    pipe = opened(shipped, clock=lambda: now[0])
+    (v1,) = pipe.builder.flush()
+    pipe.builder.ack(v1)
+    advance(pipe, 3600)
+    assert pipe.builder.flush() == ()
+    now[0] = datetime(2026, 11, 15, 10, 32, 10, 999000, tzinfo=timezone.utc)
+    assert pipe.builder.flush() == ()
+    now[0] += timedelta(milliseconds=1)
+    assert pipe.builder.flush()[0].status == "closed"
+
+
+def test_live_idle_fallback_closes_on_a_quiet_host(shipped):
+    """No event after the match: the watermark stays at 10:30:06, so only the clock (close_at + 60 s) closes it."""
+    now = [datetime(2026, 11, 15, 10, 30, 6, tzinfo=timezone.utc)]
+    pipe = opened(shipped, clock=lambda: now[0])
+    (v1,) = pipe.builder.flush()
+    pipe.builder.ack(v1)
+    now[0] = datetime(2026, 11, 15, 10, 33, 5, 999000, tzinfo=timezone.utc)
+    assert pipe.builder.flush() == ()
+    now[0] += timedelta(milliseconds=1)
+    (v2,) = pipe.builder.flush()
+    assert v2.status == "closed" and v2.to_dict()["updated_at_utc"] == "2026-11-15T10:30:06.000Z"
+
+
+def test_closing_decided_while_pending_survives_a_clock_step_back(shipped):
+    """The incident becomes due while v1 is pending; then the live clock steps back. v2 is still the closed version."""
+    now = [datetime(2026, 11, 15, 10, 30, 6, tzinfo=timezone.utc)]
+    pipe = opened(shipped, clock=lambda: now[0])
+    (v1,) = pipe.builder.flush()
+    now[0] = datetime(2026, 11, 15, 10, 40, 0, tzinfo=timezone.utc)
+    assert pipe.builder.flush() == (v1,)                                     # due now, but v1 is frozen
+    now[0] = datetime(2026, 11, 15, 10, 30, 7, tzinfo=timezone.utc)          # NTP step back
+    pipe.builder.ack(v1)
+    (v2,) = pipe.builder.flush()
+    assert (v2.version, v2.status) == (2, "closed")
+
+
+def test_unchanged_content_is_never_republished(shipped):
+    """White box: A4b will mark incidents dirty without always changing them (a repeat already present). Then no
+    version may be frozen."""
+    pipe = opened(shipped)
+    (v1,) = pipe.builder.flush()
+    pipe.builder.ack(v1)
+    pipe.builder._incidents[v1.incident_id].dirty = True
+    assert pipe.builder.flush() == () and pipe.builder.stats().versions_frozen == 1
+
+
+def test_replay_closes_on_event_time_only(shipped):
+    pipe = opened(shipped)
+    (v1,) = pipe.builder.flush()
+    pipe.builder.ack(v1)
+    advance(pipe, 124.999)
+    assert pipe.builder.flush() == ()
+    advance(pipe, 125)
+    assert pipe.builder.flush()[0].status == "closed"
+
+
+def test_identical_input_gives_identical_bytes(shipped):
+    documents = []
+    for _ in range(2):
+        pipe = Pipe(shipped)
+        pipe.feed(lin("process_start", "login", -1, binary="/usr/lib/systemd/systemd"))
+        pipe.feed(*fixture_events("NX-LIN-001"))
+        documents.append([p.document for p in pipe.builder.flush()])
+    assert documents[0] == documents[1] and len(documents[0]) == 1
+
+
+def test_the_builder_is_not_exported_by_the_package():
+    import nexus_endpoint_core
+    assert not hasattr(nexus_endpoint_core, "IncidentBuilder")
+    assert "A4a" in incident_module.__doc__ and "do not wire it into a live agent" in incident_module.__doc__
