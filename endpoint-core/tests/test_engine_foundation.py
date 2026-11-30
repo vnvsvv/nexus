@@ -31,7 +31,7 @@ FIX = ROOT / "contracts" / "fixtures"
 LOG = "nexus_endpoint_core.engine"
 NOW = datetime(2026, 11, 15, 10, 0, 0, tzinfo=timezone.utc)
 _ids = itertools.count(1)
-EMPTY_STATE = {"seen_events": 0, "suppression_entries": 0, "candidate_events": 0}
+EMPTY_STATE = {"seen_events": 0, "suppression_entries": 0, "candidate_events": 0, "threshold_keys": 0, "threshold_value_records": 0, "threshold_witnesses": 0}
 
 
 # ------------------------------------------------------------------ builders
@@ -145,7 +145,7 @@ def test_rule_order_and_container_do_not_change_the_result(shipped):
 
 def test_state_bounds_count_items_for_the_enabled_rules(shipped):
     bounds = RuleEngine(shipped).state_bounds()
-    assert dict(bounds) == {"candidate_events": 9 * 128, "threshold_keys": 1024, "threshold_value_records": 1024 * 128,
+    assert dict(bounds) == {"candidate_events": 9 * 128, "threshold_keys": 256, "threshold_value_records": 256 * 32, "threshold_witnesses": 256 * 32 * 5,
                             "suppression_entries": 4096, "seen_event_ids": 50_000}
     only_single = RuleEngine([shipped.get("NX-WIN-002")]).state_bounds()
     assert only_single["candidate_events"] == 0 and only_single["threshold_keys"] == 0 and only_single["threshold_value_records"] == 0
