@@ -1739,3 +1739,97 @@ def test_an_omitted_link_outside_the_matched_path_leaves_confidence_high(shipped
     check(doc)
     assert ("bash", "helper") not in parent_edges(doc) and len(parent_gaps(doc, "bash", "helper")) == 1
     assert doc["confidence"] == "high"
+
+
+# ================================================================== stored identity resolution after eviction
+# The graph keeps ``node.identity_resolution`` when it saw a process start with a fallback identity, also after that
+# start event left its cache. The Linux adapter never produces this for a start (exec events are native, procFS starts
+# are placeholders, and a fallback only attributes kprobe events); the Windows adapter is only specified. The inputs
+# below are valid synthetic HostEvents, used to keep the builder consistent with what the graph still knows.
+FALLBACK = {"identity_resolution": "pid_start_time"}
+
+
+def idi_gaps(doc: dict[str, Any], name: str) -> list[dict[str, Any]]:
+    return [g for g in doc["gaps"] if g["code"] == "IDENTITY_INFERRED" and f"{LIN}:{name}" in g["related"]]
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_a_parent_with_a_stored_fallback_identity_keeps_its_gap_and_cap_when_its_start_left_the_cache(shipped, cached):
+    helper = lin("process_start", "helper", -1, binary=BASH, attributes=FALLBACK)
+    events = l1()
+    events[0] = lin("process_start", "py", 0, parent="helper", binary=PY)
+    pipe = Pipe(shipped, graph=ProcessGraph(max_events=100 if cached else 6))
+    pipe.feed(helper, *events)
+    assert (pipe.graph.events.get(helper.event_id) is not None) == cached
+    doc = pipe.only_document()
+    check(doc)
+    assert doc["root_process_instance_id"] == f"{LIN}:helper" and not doc["process_nodes"][0]["placeholder"]
+    edge = parent_edges(doc)[("helper", "py")]
+    assert edge["basis"] == "inferred" and "'pid_start_time'" in edge["note"]
+    assert len(idi_gaps(doc, "helper")) == 1                       # one gap, whether or not the event is included
+    assert doc["confidence"] == "medium"
+
+
+def test_an_off_path_child_with_a_stored_fallback_identity_caps_the_incident(shipped):
+    """helper's start (fallback identity) was the oldest event and left the cache; a native file event names curl."""
+    start = lin("process_start", "helper", 3.5, parent="curl", binary=CAT, attributes=FALLBACK)
+    activity = lin("file_access", "helper", 3.6, parent="curl", binary=CAT, file={"path": "/tmp/h", "operation": "write"})
+    events = l1()
+    pipe = Pipe(shipped, graph=ProcessGraph(max_events=6))
+    pipe.feed(start, *events[:5], activity, events[5])
+    assert pipe.graph.events.get(start.event_id) is None
+    doc = pipe.only_document()
+    check(doc)
+    assert next(n for n in doc["process_nodes"] if n["process_instance_id"] == f"{LIN}:helper")["role"] == "context"
+    assert len(idi_gaps(doc, "helper")) == 1
+    (written,) = [r for r in doc["relationships"] if r["type"] == "ACCESSED_FILE" and r["from"] == f"{LIN}:helper"]
+    assert written["basis"] == "inferred" and "'pid_start_time'" in written["note"]
+    assert doc["confidence"] == "medium"
+
+
+def test_activity_of_a_process_with_a_stored_fallback_identity_is_inferred(shipped):
+    """cat is bound by its file event (native); its start, which carried the fallback identity, left the cache."""
+    events = l1()
+    events[2] = lin("process_start", "cat", 2, parent="bash", binary=CAT, attributes=FALLBACK)
+    pipe = Pipe(shipped, graph=ProcessGraph(max_events=3))
+    pipe.feed(*events)
+    assert pipe.graph.events.get(events[2].event_id) is None
+    doc = pipe.only_document()
+    check(doc)
+    (read,) = [r for r in doc["relationships"] if r["type"] == "ACCESSED_FILE"]
+    assert read["basis"] == "inferred" and "'pid_start_time'" in read["note"]
+    assert len(idi_gaps(doc, "cat")) == 1
+    link = parent_edges(doc)[("bash", "cat")]          # also inferred: the start is gone; the note says both doubts
+    assert link["basis"] == "inferred" and "'pid_start_time'" in link["note"] and "start is not included" in link["note"]
+    assert [r["basis"] for r in doc["relationships"] if r["type"] == "CONNECTED_TO"] == ["observed"]   # curl is native
+
+
+def test_a_native_process_with_a_fallback_event_gets_no_duplicate_gap(shipped):
+    """The included event already carries the doubt; the stored value adds nothing."""
+    events = l1(net={"identity_resolution": "pid_start_time"})
+    pipe = Pipe(shipped)
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    assert len(idi_gaps(doc, "curl")) == 1 and "stored" not in idi_gaps(doc, "curl")[0]["message"]
+
+
+def test_truncation_can_lower_confidence_by_removing_the_evidence_of_a_path_link(shipped, tmp_path):
+    """Truncation never lowers confidence by itself, but the bound events fill the incident here: the start of mid, a
+    process on the path between the root and the scanner, is dropped, so its link is omitted on the matched path."""
+    rule = yaml.safe_load((RULES / "NX-LIN-002.yaml").read_text(encoding="utf-8"))
+    rule["threshold"].update(min_distinct=199, window_seconds=60)
+    path = tmp_path / "NX-LIN-002.yaml"
+    path.write_text(yaml.safe_dump(rule, sort_keys=False), encoding="utf-8")
+    head = [lin("process_start", "sh", 0, binary=BASH), lin("process_start", "mid", 0.2, parent="sh", binary="/usr/bin/make"),
+            lin("process_start", "scan", 0.4, parent="mid", binary=PY)]
+    ports = [lin("network_connect", "scan", 1 + 0.01 * i, parent="mid", binary=PY,
+                 network={"src_port": 30000 + i, "dst_port": 1000 + i}) for i in range(199)]
+    pipe = Pipe([load_rule(path)], engine_limits=EngineLimits(max_values_per_key=200))
+    pipe.feed(*head, *ports)
+    doc = pipe.only_document()
+    check(doc)
+    assert len(doc["evidence"]) == MAX_EVIDENCE and "EVIDENCE_TRUNCATED" in gap_codes(doc)
+    assert ("sh", "mid") not in parent_edges(doc) and len(parent_gaps(doc, "sh", "mid")) == 1
+    scan_link = parent_edges(doc)[("mid", "scan")]                          # the bound events still name mid ...
+    assert scan_link["basis"] == "inferred" and "process start is not included" in scan_link["note"]   # ... not its start
+    assert doc["confidence"] == "medium"

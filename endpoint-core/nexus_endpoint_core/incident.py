@@ -86,8 +86,11 @@ Gaps and confidence
       ancestry reported by the sensor (endpoint-core README, "Unresolved ancestry"), and for every omitted
       ``PARENT_OF`` link, link resting on a non-start event, or contradicted link. A reason whose parent is now
       established is an ``OTHER`` historical note.
-    * ``IDENTITY_INFERRED`` for every included event whose identity was not resolved natively and every included
-      placeholder process.
+    * ``IDENTITY_INFERRED`` for every included event whose identity was not resolved natively, every included
+      placeholder process, and every included process whose start the graph saw with a non-native identity when that
+      start event is not itself included (the graph keeps the value after the event leaves its cache). The stored value
+      also makes the process's parent and activity edges ``inferred``. The Linux adapter does not produce such a start
+      (exec events are native, procFS starts are placeholders); the Windows adapter is only specified.
     * ``FILE_READ_NOT_OBSERVABLE_ON_WINDOWS`` on Windows only when file evidence is included.
     * ``EVIDENCE_TRUNCATED`` also when the bound events of a threshold match cover fewer values than its
       ``distinct_count`` (the engine's ``max_threshold_bindings`` cut witnesses of counted values), compared with the
@@ -103,8 +106,10 @@ Gaps and confidence
       identity (docs/07 section 2.8, anywhere in the incident), or when a missing, placeholder, omitted, contradicted
       or non-start-supported parent concerns the root, a bound process or a path between them (the root's OWN parent
       is outside that path and only adds a gap); otherwise ``high``. No A4a condition yields ``low`` (its definition is
-      an open cross-component decision). Truncation never lowers confidence: what was observed is complete, and the
-      gap says what is not shown.
+      an open cross-component decision). Truncation does not lower confidence by itself: what was observed is complete,
+      and the gap says what is not shown. It can do so indirectly: when it removes the event that supported a link on
+      the matched path (for example the start of a process between the root and a bound process), that link is
+      omitted or inferred, which is path ancestry doubt.
 
 Integration boundaries (for the caller: A5, A8)
     * Atomicity is the BUILDER's only. When ``process()`` runs, ``graph.apply`` and ``engine.evaluate`` have already
@@ -368,6 +373,13 @@ def _inferred_resolution(event: HostEvent) -> str | None:
     """The identity resolution when it is not native (same test as the engine's ``identity_inferred_event_ids``)."""
     resolution = event.attributes.get("identity_resolution")
     return resolution if isinstance(resolution, str) and resolution != "native" else None
+
+
+def _stored_resolution(node: GraphNode) -> str | None:
+    """The identity resolution the graph recorded when it saw the process start, when it was not native. It outlives
+    the start event, which can leave the graph's cache and the incident. A placeholder is reported separately."""
+    resolution = node.identity_resolution
+    return resolution if isinstance(resolution, str) and resolution != "native" and not node.placeholder else None
 
 
 def _connection_id(event_id: str) -> str:
@@ -764,6 +776,12 @@ class IncidentBuilder:
             if nodes[pid].placeholder:
                 gaps.add("IDENTITY_INFERRED", f"process {pid} is a placeholder: its start was not observed", [pid],
                          on_path=True)
+            elif (stored := _stored_resolution(nodes[pid])) is not None and not any(
+                    _inferred_resolution(e) is not None for e in by_process.get(pid, [])):
+                # The event that carried the doubt is not included (evicted, or never needed as evidence); the graph
+                # still knows it, so the incident must not look cleaner than what was observed.
+                gaps.add("IDENTITY_INFERRED", f"process {pid} was identified by {stored!r}, not natively (recorded "
+                         "when its start was observed; that event is not included)", [pid], on_path=True)
         file_events = [e.event_id for e in chosen if e.event_type == "file_access"]
         if self.os == "windows" and file_events:
             gaps.add("FILE_READ_NOT_OBSERVABLE_ON_WINDOWS",
@@ -962,15 +980,15 @@ class IncidentBuilder:
                 doubts.append(f"the child's process start {start}; its {support.event_type} event names the parent")
                 gaps.add("PARENT_NOT_OBSERVED", f"the process start of {pid} {start}: its link to {parent_id} rests on "
                          f"a {support.event_type} event", [parent_id, pid], on_path=pid in path)
-            resolution = _inferred_resolution(support)
+            resolution = _inferred_resolution(support) or _stored_resolution(node)
             if resolution is not None:
                 doubts.append(f"the child's identity was resolved by {resolution!r}, not natively")
             if node.placeholder:
                 doubts.append("the child is a placeholder: its start was not observed")
             if parent.placeholder:
                 doubts.append("the parent is a placeholder: its start was not observed")
-            elif parent.identity_resolution not in (None, "native"):
-                doubts.append(f"the parent's identity was resolved by {parent.identity_resolution!r}, not natively")
+            elif (parent_resolution := _stored_resolution(parent)) is not None:
+                doubts.append(f"the parent's identity was resolved by {parent_resolution!r}, not natively")
             other_parents = sorted({e.parent_process_instance_id for e in events} - {None, parent_id})
             parent_pid = None if parent.placeholder or parent.pid <= 0 else parent.pid
             other_ppids = sorted({e.ppid for e in events if e.ppid is not None and parent_pid is not None} - {parent_pid})
@@ -993,7 +1011,7 @@ class IncidentBuilder:
                 kind, target = "RESOLVED", f"dns:{event.dns.query}"
             else:
                 continue
-            resolution = _inferred_resolution(event)
+            resolution = _inferred_resolution(event) or _stored_resolution(nodes[event.process_instance_id])
             # Missing identity metadata counts as native only for a process the graph saw starting.
             note = (f"the process identity was resolved by {resolution!r}, not natively" if resolution is not None else
                     "the process is a placeholder: its start was not observed"

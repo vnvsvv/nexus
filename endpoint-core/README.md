@@ -776,14 +776,17 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
   is the match time (the latest bound event); `updated_at_utc` never decreases.
 * **Gaps:** `PARENT_NOT_OBSERVED` (a root with no parent identity or with a placeholder or missing parent, a missing
   or placeholder parent on the path, [unresolved ancestry](#unresolved-ancestry-requirement-for-a4), an omitted
-  `PARENT_OF` link), `IDENTITY_INFERRED` (non-native identities and
-  placeholder processes), `FILE_READ_NOT_OBSERVABLE_ON_WINDOWS` (Windows, only when file evidence is included),
+  `PARENT_OF` link), `IDENTITY_INFERRED` (non-native identities, placeholder processes, and a process whose start the
+  graph saw with a non-native identity when that start event is not included; the stored value also makes its parent and
+  activity edges `inferred`), `FILE_READ_NOT_OBSERVABLE_ON_WINDOWS` (Windows, only when file evidence is included),
   `EVIDENCE_TRUNCATED`, `PROCESS_SET_TRUNCATED`, and `OTHER` for historical ancestry notes and omitted connections.
 * **Confidence:** `medium` when any process in the incident is a placeholder or any included event has a non-native
   identity (`docs/07` §2.8 applies to the whole incident), or when a missing, placeholder, omitted, contradicted or
   non-start-supported parent concerns the root, a bound process or the path between them; `high` otherwise. The root's
-  own unobserved parent only adds a gap. No A4a case yields `low` (its definition is an open cross-component decision),
-  and truncation never lowers confidence.
+  own unobserved parent only adds a gap. No A4a case yields `low` (its definition is an open cross-component decision).
+  Truncation does not lower confidence by itself, but it can indirectly: dropping the event that supported a link on the
+  matched path (for example the start of a process between the root and a bound process) leaves that link omitted or
+  `inferred`, which is path ancestry doubt.
 * **`local_response`:** `{action: none, status: not_requested}`, or, for a rule that requests a response,
   `{action: terminate_process, status: not_requested, target_process_instance_id, detail}` where `detail` says nothing
   was submitted or executed. A4a never reports `dry_run`, `executed`, `denied` or `failed`.
