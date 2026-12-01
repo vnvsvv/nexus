@@ -56,11 +56,15 @@ Evidence (one match)
       earliest and latest bound event.
     * Every evidence event's process is in ``process_nodes``; every relationship and connection cites at least one
       included event, and only included events (docs/07 section 2.8). A ``PARENT_OF`` edge needs an included event of
-      the child that names that parent and cites one (the child's own start, else the earliest such event); it is
-      ``observed`` when that event identified the child natively and the parent is not a placeholder, otherwise
-      ``inferred`` with a note. A parent link that no included event names (it is known only to the process graph, for
-      example from a seeded start) is omitted and reported as ``PARENT_NOT_OBSERVED``. The node's
-      ``parent_process_instance_id`` keeps the graph's value either way.
+      the child that names that parent and cites the strongest one: the child's process start, else the earliest
+      natively identified event, else the earliest one. It is ``observed`` only when the cited event is the child's
+      process start (docs/02 section 2) with a native identity, neither the child nor the parent is a placeholder, the
+      parent's identity is native, and no included event of the child names another parent or a parent PID other
+      than the parent's; otherwise ``inferred`` with a note. A link resting on a non-start event, or contradicted, also
+      gets a ``PARENT_NOT_OBSERVED`` gap. Missing identity metadata counts as native only for a process the graph saw
+      starting, so the activity edges of a placeholder process are ``inferred`` too. A parent link that no included event names (it is known only to the process graph, for example from a
+      seeded start) is omitted and reported as ``PARENT_NOT_OBSERVED``. The node's ``parent_process_instance_id`` keeps
+      the graph's value either way.
     * ``CONNECTED_TO`` is created for outbound connections only (which side of an inbound connection is local is an
       open question, O1). Every included ``network_connect`` event gives one connection whose id is derived from the
       event id, so it is stable and unique; a connection whose addresses do not parse is omitted with a gap.
@@ -80,8 +84,8 @@ Gaps and confidence
     * ``PARENT_NOT_OBSERVED`` for a root without a parent identity (whatever its parent PID, including 0) or with a
       placeholder or missing parent, for a missing or placeholder parent of a bound or path process, for unresolved
       ancestry reported by the sensor (endpoint-core README, "Unresolved ancestry"), and for every omitted
-      ``PARENT_OF`` link. A reason whose parent is now established is an ``OTHER`` historical note. An omitted link
-      alone does not change the confidence.
+      ``PARENT_OF`` link, link resting on a non-start event, or contradicted link. A reason whose parent is now
+      established is an ``OTHER`` historical note.
     * ``IDENTITY_INFERRED`` for every included event whose identity was not resolved natively and every included
       placeholder process.
     * ``FILE_READ_NOT_OBSERVABLE_ON_WINDOWS`` on Windows only when file evidence is included.
@@ -90,16 +94,17 @@ Gaps and confidence
       engine's own canonicalization. Reaching the cap exactly, or a cut that only removed a second witness of an
       already witnessed value, is not reported; neither is anything the engine lost before counting (visible only in
       ``EngineStats``).
-    * Parent provenance (integration concern, M3): any included event of the child that names the parent can support
-      an ``observed`` edge (subject to the conditions above). That is right for Tetragon, which reports the parent on
-      every event; an adapter that fills
-      ``parent_process_instance_id`` from its own tables (for example on Sysmon events that carry no parent) would make
-      such edges look observed. Adapters must leave it unset, or mark the identity as non-native, when the sensor did
-      not report it.
-    * Confidence: ``medium`` when a placeholder, a missing parent or an inferred identity concerns the root, a bound
-      process or a path between them (the root's OWN parent is outside that path and only adds a gap); otherwise
-      ``high``. No A4a condition yields ``low``. Truncation never lowers confidence: what was observed is complete,
-      and the gap says what is not shown.
+    * Parent provenance (integration concern, M3): only the child's process start supports an ``observed`` edge; a
+      non-start event that names the parent supports an ``inferred`` one. An adapter that fills
+      ``parent_process_instance_id`` from its own tables on events whose sensor record carries no parent (for example
+      Sysmon events other than EID 1) would still make such inferred links look sensor-stated: adapters must leave it
+      unset when the sensor did not report it.
+    * Confidence: ``medium`` when any process in the incident is a placeholder or any included event has a non-native
+      identity (docs/07 section 2.8, anywhere in the incident), or when a missing, placeholder, omitted, contradicted
+      or non-start-supported parent concerns the root, a bound process or a path between them (the root's OWN parent
+      is outside that path and only adds a gap); otherwise ``high``. No A4a condition yields ``low`` (its definition is
+      an open cross-component decision). Truncation never lowers confidence: what was observed is complete, and the
+      gap says what is not shown.
 
 Integration boundaries (for the caller: A5, A8)
     * Atomicity is the BUILDER's only. When ``process()`` runs, ``graph.apply`` and ``engine.evaluate`` have already
@@ -746,18 +751,19 @@ class IncidentBuilder:
         gaps = _Gaps()
         connections, omitted = self._connections(chosen, gaps)
         self._ancestry_gaps(graph, match, order, nodes, path_set, bound, gaps)
-        relationships = self._relationships(order, nodes, chosen, by_process, gaps)
+        relationships = self._relationships(order, nodes, chosen, by_process, path_set, gaps)
+        # A placeholder or fallback identity anywhere in the incident caps confidence at medium (docs/07 section 2.8,
+        # docs/02 section 1), not only on the matched path.
         for event in chosen:
             resolution = _inferred_resolution(event)
             if resolution is not None:
                 gaps.add("IDENTITY_INFERRED",
                          f"the process of event {event.event_id} was identified by {resolution!r}, not natively",
-                         [event.event_id, event.process_instance_id],
-                         on_path=event.event_id in matched_ids or event.process_instance_id in path_set)
+                         [event.event_id, event.process_instance_id], on_path=True)
         for pid in order:
             if nodes[pid].placeholder:
                 gaps.add("IDENTITY_INFERRED", f"process {pid} is a placeholder: its start was not observed", [pid],
-                         on_path=pid in path_set)
+                         on_path=True)
         file_events = [e.event_id for e in chosen if e.event_type == "file_access"]
         if self.os == "windows" and file_events:
             gaps.add("FILE_READ_NOT_OBSERVABLE_ON_WINDOWS",
@@ -927,9 +933,11 @@ class IncidentBuilder:
 
     @staticmethod
     def _relationships(order: list[str], nodes: Mapping[str, GraphNode], chosen: list[HostEvent],
-                       by_process: Mapping[str, list[HostEvent]], gaps: _Gaps) -> list[dict[str, Any]]:
+                       by_process: Mapping[str, list[HostEvent]], path: set[str], gaps: _Gaps) -> list[dict[str, Any]]:
         """Every edge cites at least one included event (docs/07 section 2.8); a parent link that none states is
-        omitted and reported as a gap."""
+        omitted and reported as a gap. A PARENT_OF link is observed only when the child's own included process_start
+        names the parent (docs/02 section 2), both identities are trustworthy, and no included event of the child
+        contradicts it. Ancestry doubt about a process on the matched path lowers confidence."""
         included = set(order)
         out: list[dict[str, Any]] = []
         for pid in order:
@@ -937,21 +945,40 @@ class IncidentBuilder:
             parent_id = node.parent_process_instance_id
             if parent_id is None or parent_id not in included:
                 continue
-            # included events of the child (seeded starts are never included), its own start first
-            candidates = [e for e in by_process.get(pid, []) if e.parent_process_instance_id == parent_id]
-            own_start = [e for e in candidates if e.event_id == node.start_event_id]
-            support = (own_start or candidates or [None])[0]
-            if support is None:
+            parent = nodes[parent_id]
+            events = by_process.get(pid, [])     # included events of the child; seeded starts are never included
+            candidates = [e for e in events if e.parent_process_instance_id == parent_id]
+            if not candidates:
                 gaps.add("PARENT_NOT_OBSERVED", f"the PARENT_OF link {parent_id} -> {pid} is omitted: no included event "
                          "of the child names this parent (its parent_process_instance_id comes from the process graph)",
-                         [parent_id, pid])
+                         [parent_id, pid], on_path=pid in path)
                 continue
+            # The strongest statement: the child's start, then a natively identified event, earliest first.
+            support = min(candidates, key=lambda e: (e.event_type != "process_start", _inferred_resolution(e) is not None))
             doubts = []
+            if support.event_type != "process_start":
+                start = ("does not name this parent" if any(e.event_type == "process_start" for e in events)
+                         else "is not included")
+                doubts.append(f"the child's process start {start}; its {support.event_type} event names the parent")
+                gaps.add("PARENT_NOT_OBSERVED", f"the process start of {pid} {start}: its link to {parent_id} rests on "
+                         f"a {support.event_type} event", [parent_id, pid], on_path=pid in path)
             resolution = _inferred_resolution(support)
             if resolution is not None:
                 doubts.append(f"the child's identity was resolved by {resolution!r}, not natively")
-            if nodes[parent_id].placeholder:
+            if node.placeholder:
+                doubts.append("the child is a placeholder: its start was not observed")
+            if parent.placeholder:
                 doubts.append("the parent is a placeholder: its start was not observed")
+            elif parent.identity_resolution not in (None, "native"):
+                doubts.append(f"the parent's identity was resolved by {parent.identity_resolution!r}, not natively")
+            other_parents = sorted({e.parent_process_instance_id for e in events} - {None, parent_id})
+            parent_pid = None if parent.placeholder or parent.pid <= 0 else parent.pid
+            other_ppids = sorted({e.ppid for e in events if e.ppid is not None and parent_pid is not None} - {parent_pid})
+            if other_parents or other_ppids:
+                said = ", ".join([*other_parents, *(f"parent PID {p}" for p in other_ppids)])
+                doubts.append(f"included events of the child disagree about its parent ({said})")
+                gaps.add("PARENT_NOT_OBSERVED", f"included events of {pid} disagree about its parent: {parent_id} "
+                         f"(pid {parent.pid}) and {said}", [parent_id, pid, *other_parents], on_path=pid in path)
             out.append(Relationship(**{"type": "PARENT_OF", "from": parent_id, "to": pid,
                                        "basis": "inferred" if doubts else "observed",
                                        "evidence_event_ids": [support.event_id], "note": "; ".join(doubts) or None})
@@ -967,13 +994,17 @@ class IncidentBuilder:
             else:
                 continue
             resolution = _inferred_resolution(event)
-            basis = "observed" if resolution is None else "inferred"
+            # Missing identity metadata counts as native only for a process the graph saw starting.
+            note = (f"the process identity was resolved by {resolution!r}, not natively" if resolution is not None else
+                    "the process is a placeholder: its start was not observed"
+                    if nodes[event.process_instance_id].placeholder else None)
+            basis = "observed" if note is None else "inferred"
             key = (kind, event.process_instance_id, target, basis)
             if key not in grouped:
                 grouped[key] = {"type": kind, "from": event.process_instance_id, "to": target, "basis": basis,
                                 "evidence_event_ids": []}
-                if resolution is not None:
-                    grouped[key]["note"] = f"the process identity was resolved by {resolution!r}, not natively"
+                if note is not None:
+                    grouped[key]["note"] = note
             grouped[key]["evidence_event_ids"].append(event.event_id)
         for item in grouped.values():
             out.append(Relationship(**item).model_dump(mode="json", by_alias=True, exclude_none=True))

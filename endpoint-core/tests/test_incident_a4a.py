@@ -441,7 +441,7 @@ def test_placeholder_on_the_lineage_path_lowers_confidence(shipped):
     ids = [n["process_instance_id"] for n in doc["process_nodes"]]
     assert f"{LIN}:mid" in ids
     assert {(r["from"], r["to"], r["basis"]) for r in doc["relationships"] if r["type"] == "PARENT_OF"} >= {
-        (f"{LIN}:py", f"{LIN}:mid", "observed"), (f"{LIN}:mid", f"{LIN}:bash", "inferred")}   # mid is a placeholder
+        (f"{LIN}:py", f"{LIN}:mid", "inferred"), (f"{LIN}:mid", f"{LIN}:bash", "inferred")}   # mid is a placeholder
     assert ("IDENTITY_INFERRED", [f"{LIN}:mid"]) in [(g["code"], g["related"]) for g in doc["gaps"]]
     assert any(g["code"] == "PARENT_NOT_OBSERVED" and g["related"] == [f"{LIN}:mid", f"{LIN}:bash"] for g in doc["gaps"])
     assert doc["confidence"] == "medium"
@@ -485,7 +485,12 @@ def test_unresolved_ancestry_later_established_is_a_historical_note(shipped):
     check(doc)
     assert doc["root_process_instance_id"] == f"{LIN}:login"
     assert any(g["code"] == "OTHER" and "conflicting_sensor_parent" in g["message"] for g in doc["gaps"])
-    assert not any(g["code"] == "PARENT_NOT_OBSERVED" and f"{LIN}:bin" in g["related"] for g in doc["gaps"])
+    # The parent is not reported as missing or unresolved (README, "Unresolved ancestry", last row). The one ancestry
+    # gap left says only that the link rests on a non-start event, because bin's start names no parent.
+    (gap,) = [g for g in doc["gaps"] if g["code"] == "PARENT_NOT_OBSERVED" and f"{LIN}:bin" in g["related"]]
+    assert gap["message"] == (f"the process start of {LIN}:bin does not name this parent: its link to {LIN}:login rests "
+                              "on a network_connect event")
+    assert parent_edges(doc)[("login", "bin")]["basis"] == "inferred"
 
 
 def test_inferred_identity_of_a_bound_event(shipped):
@@ -1541,7 +1546,7 @@ def test_a_link_from_a_seeded_placeholder_parent_is_inferred_and_keeps_its_evide
     pipe.feed(*events)
     doc = pipe.only_document()
     edge = parent_edges(doc)[("mid", "bash")]
-    assert edge["basis"] == "inferred" and "placeholder" in edge["note"]
+    assert edge["basis"] == "inferred" and "the parent is a placeholder: its start was not observed" in edge["note"]
     assert edge["evidence_event_ids"] == [events[2].event_id]          # bash's own start, which names the parent
     assert len(parent_gaps(doc, "mid", "bash")) == 1
     assert ("IDENTITY_INFERRED", [f"{LIN}:mid"]) in [(g["code"], g["related"]) for g in doc["gaps"]]
@@ -1589,11 +1594,12 @@ def test_a_link_without_an_included_supporting_event_is_omitted_with_a_gap(shipp
     assert [r["type"] for r in doc["relationships"] if r["from"] == f"{LIN}:cat"] == ["ACCESSED_FILE"]
     node = next(n for n in doc["process_nodes"] if n["process_instance_id"] == f"{LIN}:cat")
     assert node["parent_process_instance_id"] == f"{LIN}:bash"          # the graph's claim is kept (see the README)
-    assert doc["confidence"] == "high"          # an omitted link alone does not change the confidence policy
+    assert doc["confidence"] == "medium"        # cat is bound: its omitted link is ancestry doubt on the matched path
 
 
-def test_another_included_event_naming_the_parent_still_supports_the_link(shipped):
-    """cat's start left the cache, but its file event names the parent: that event supports the link."""
+def test_a_link_named_only_by_a_non_start_event_is_inferred_with_a_gap(shipped):
+    """cat's start left the cache, but its file event names the parent. docs/02 section 2 derives PARENT_OF from the
+    child's process_start, so that event supports an inferred link only, and the missing start is a gap."""
     graph = ProcessGraph(max_events=3)
     events = l1()
     pipe = Pipe(shipped, graph=graph)
@@ -1602,5 +1608,134 @@ def test_another_included_event_naming_the_parent_still_supports_the_link(shippe
     doc = pipe.only_document()
     check(doc)
     edge = parent_edges(doc)[("bash", "cat")]
-    assert edge["evidence_event_ids"] == [events[3].event_id] and edge["basis"] == "observed"
-    assert parent_gaps(doc, "bash", "cat") == []
+    assert edge["evidence_event_ids"] == [events[3].event_id] and edge["basis"] == "inferred"
+    assert "process start is not included" in edge["note"]
+    (gap,) = parent_gaps(doc, "bash", "cat")
+    assert "process start of" in gap["message"] and "file_access" in gap["message"]
+    assert doc["confidence"] == "medium"        # cat is bound
+
+
+# ================================================================== confidence cap and relationship basis
+def l1_with_helper(*helper: HostEvent) -> list[HostEvent]:
+    """L1 plus events of 'helper', a child of curl outside the matched path (a context descendant)."""
+    events = l1()
+    return [*events[:5], *helper, events[5]]
+
+
+@pytest.mark.parametrize("kind", ["fallback event", "placeholder process"])
+def test_identity_doubt_anywhere_in_the_incident_caps_confidence_at_medium(shipped, kind):
+    """docs/07 section 2.8 and docs/02 section 1: any placeholder or fallback identity in the incident means at most
+    medium, also outside the matched path."""
+    if kind == "fallback event":
+        helper = [lin("process_start", "helper", 3.5, parent="curl", binary=CAT),
+                  lin("file_access", "helper", 3.6, parent="curl", binary=CAT,
+                      attributes={"identity_resolution": "pid_start_time"})]
+    else:
+        helper = [lin("file_access", "helper", 3.6, parent="curl", binary=CAT)]        # its start was never seen
+    pipe = Pipe(shipped)
+    pipe.feed(*l1_with_helper(*helper))
+    doc = pipe.only_document()
+    check(doc)
+    nodes = {n["process_instance_id"]: n for n in doc["process_nodes"]}
+    assert nodes[f"{LIN}:helper"]["role"] == "context"
+    assert any(g["code"] == "IDENTITY_INFERRED" and f"{LIN}:helper" in g["related"] for g in doc["gaps"])
+    assert doc["confidence"] == "medium"
+
+
+def test_the_roots_own_unobserved_parent_still_leaves_confidence_high(shipped):
+    """The root's parent is context, not part of the detection: a gap only (unchanged policy)."""
+    pipe = Pipe(shipped)
+    pipe.feed(*fixture_events("NX-LIN-001"))
+    doc = pipe.only_document()
+    assert gap_codes(doc) == ["PARENT_NOT_OBSERVED"] and doc["confidence"] == "high"
+
+
+def test_a_link_to_a_placeholder_child_is_inferred(shipped):
+    """scan's start was never seen: its events name the parent but carry no identity metadata. Missing metadata is not
+    proof of a native identity when the graph never observed the process start."""
+    pipe = Pipe(shipped, strict=False)
+    pipe.feed(lin("process_start", "sh", 0, binary=BASH), *scan(1, 15))
+    doc = pipe.only_document()
+    check(doc)
+    edge = parent_edges(doc)[("sh", "scan")]
+    assert edge["basis"] == "inferred" and "child is a placeholder" in edge["note"]
+    assert len(parent_gaps(doc, "sh", "scan")) == 1
+    activity = [r for r in doc["relationships"] if r["type"] == "CONNECTED_TO"]
+    assert len(activity) == 15 and {(r["basis"], r["note"]) for r in activity} == {
+        ("inferred", "the process is a placeholder: its start was not observed")}
+    assert doc["confidence"] == "medium"
+
+
+def test_a_parent_with_a_fallback_identity_gives_an_inferred_link(shipped):
+    pipe = Pipe(shipped)
+    events = l1_through(mid_start(identity_resolution="pid_start_time"))
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    edge = parent_edges(doc)[("mid", "bash")]
+    assert edge["basis"] == "inferred" and "parent's identity was resolved by 'pid_start_time'" in edge["note"]
+    assert edge["evidence_event_ids"] == [events[2].event_id]
+    assert doc["confidence"] == "medium"
+
+
+def test_absent_identity_metadata_on_an_observed_process_keeps_the_link_observed(shipped):
+    """The shipped fixture's events mostly carry no identity_resolution; their processes were observed starting."""
+    pipe = Pipe(shipped)
+    pipe.feed(*fixture_events("NX-LIN-001"))
+    doc = pipe.only_document()
+    assert {r["basis"] for r in doc["relationships"]} == {"observed"}
+
+
+def test_the_strongest_included_event_naming_the_parent_is_cited(shipped):
+    """cat's start left the cache. An earlier fallback event and a later native event both name the parent: the native
+    one is cited, and the link stays inferred because neither is the process start."""
+    graph = ProcessGraph(max_events=4)
+    events = l1()
+    events[3] = lin("file_access", "cat", 2.1, parent="bash", binary=CAT, attributes={"identity_resolution": "pid_start_time"},
+                    file={"path": "/lab/protected/confidential.txt", "operation": "read"})
+    native = lin("file_access", "cat", 2.2, parent="bash", binary=CAT, file={"path": "/tmp/x", "operation": "write"})
+    events.insert(4, native)
+    pipe = Pipe(shipped, graph=graph)
+    pipe.feed(*events)
+    assert graph.events.get(events[2].event_id) is None
+    doc = pipe.only_document()
+    check(doc)
+    edge = parent_edges(doc)[("bash", "cat")]
+    assert edge["evidence_event_ids"] == [native.event_id] and edge["basis"] == "inferred"
+    assert "pid_start_time" not in edge["note"]
+
+
+@pytest.mark.parametrize("conflict", ["parent id", "parent pid"])
+def test_conflicting_parent_observations_are_not_hidden(shipped, conflict):
+    """cat's start names bash; a later cat event names another parent, or a parent PID that is not bash's."""
+    events = l1()
+    if conflict == "parent id":
+        events[3] = lin("file_access", "cat", 2.1, parent="other", binary=CAT,
+                        file={"path": "/lab/protected/confidential.txt", "operation": "read"})
+    else:
+        events[3] = lin("file_access", "cat", 2.1, parent="bash", binary=CAT, ppid=9999,
+                        file={"path": "/lab/protected/confidential.txt", "operation": "read"})
+    pipe = Pipe(shipped)
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    edge = parent_edges(doc)[("bash", "cat")]
+    assert edge["basis"] == "inferred" and "disagree about its parent" in edge["note"]
+    assert edge["evidence_event_ids"] == [events[2].event_id]          # the start still names bash
+    assert any(g["code"] == "PARENT_NOT_OBSERVED" and "disagree" in g["message"] for g in doc["gaps"])
+    assert doc["confidence"] == "medium"
+
+
+def test_an_omitted_link_outside_the_matched_path_leaves_confidence_high(shipped):
+    """helper (a context child of bash) lost its start from the cache and no other event of it names a parent."""
+    graph = ProcessGraph(max_events=5)
+    events = l1()
+    helper_start = lin("process_start", "helper", 1.5, parent="bash", binary=CAT)
+    helper_file = lin("file_access", "helper", 3.5, binary=CAT, file={"path": "/tmp/h", "operation": "write"})
+    pipe = Pipe(shipped, graph=graph)
+    pipe.feed(*events[:2], helper_start, *events[2:5], helper_file, events[5])
+    assert graph.events.get(helper_start.event_id) is None and graph.events.get(events[2].event_id) is not None
+    doc = pipe.only_document()
+    check(doc)
+    assert ("bash", "helper") not in parent_edges(doc) and len(parent_gaps(doc, "bash", "helper")) == 1
+    assert doc["confidence"] == "high"

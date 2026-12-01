@@ -433,7 +433,7 @@ results do not report it. The incident builder **MUST** (A4a does this for fresh
    |---|---|
    | no `parent_process_instance_id` | the parent is currently missing: an evidence gap (the contract's `PARENT_NOT_OBSERVED` code fits), with the reason in its message |
    | a parent id whose node is gone, or is a placeholder | the parent is still not observed: the same gap |
-   | a parent node that is present and not a placeholder | the relationship was established and stands on its own evidence. Do not report that parent as missing; keep the reason as a historical note (the `OTHER` code fits) |
+   | a parent node that is present and not a placeholder | the relationship was established and stands on its own evidence. Do not report that parent as missing; keep the reason as a historical note (the `OTHER` code fits). If no included process start names that parent, the link is `inferred` and a separate gap says it rests on a non-start event (see "What it builds") |
 
    The field does not say whether the reason was reported before or after the parent link;
 4. never add or remove a parent relationship because of the reason, or treat the process identity as inferred because
@@ -751,18 +751,24 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
   ordered by (timestamp, arrival). Seeded placeholder starts are never evidence.
 * **Relationships:** `PARENT_OF` between included processes, `ACCESSED_FILE`, `CONNECTED_TO` (outbound only, until
   open question O1 is settled) and `RESOLVED`. Every edge cites at least one included event (`docs/07` §2.8).
-  A `PARENT_OF` edge needs an included event of the child that names that parent. It cites one: the child's own start
-  if that names the parent and is included, otherwise the earliest included event of the child that does. The edge is
-  `observed` when the cited event identified the child natively and the parent is not a placeholder, otherwise
-  `inferred` with a note (so an earlier non-native event keeps it `inferred` even if a later native one is included).
+  A `PARENT_OF` edge needs an included event of the child that names that parent, and cites the strongest one: the
+  child's process start, else the earliest natively identified event, else the earliest one. It is `observed` only
+  when all of these hold, otherwise `inferred` with a note:
+  * the cited event is the child's process start (`docs/02` §2) and identified the child natively;
+  * neither the child nor the parent is a placeholder, and the parent's own identity is native;
+  * no included event of the child names another parent, or a parent PID other than the parent node's PID.
+
+  A link resting on a non-start event (the start is not included, or names no parent) or contradicted by another event
+  also gets a `PARENT_NOT_OBSERVED` gap with `related: [parent, child, ...]`. Missing `identity_resolution` metadata
+  counts as native only for a process the graph saw starting, so `ACCESSED_FILE`, `CONNECTED_TO` and `RESOLVED` edges of
+  a placeholder process are `inferred` too.
   A parent link that no included event names (known only to the process graph: the naming event left the cache or the
   incident, or was a seeded start, which is never evidence) is **omitted** and reported as `PARENT_NOT_OBSERVED` with
   `related: [parent, child]`.
-  **Integration concern:** any included event of the child that names the parent can support an `observed` edge (subject
-  to the conditions above). That is right for
-  Tetragon, which reports the parent on every event. An adapter that fills `parent_process_instance_id` from its own
-  tables (for example on Sysmon events that carry no parent) must not do so, or must mark the identity as non-native;
-  otherwise such edges would look observed.
+  **Integration concern:** a non-start event that names the parent supports only an `inferred` link, but an adapter
+  that fills `parent_process_instance_id` from its own tables on events whose sensor record carries no parent (Sysmon
+  events other than EID 1) would still make that link look sensor-stated. Adapters must leave it unset when the sensor
+  did not report it.
 * **Connections:** one per included `network_connect` event, `connection_id = "conn-" + sha256(event_id)[:20]`, so it
   is stable across versions and unique. A connection whose addresses do not parse is omitted with an `OTHER` gap (the
   server would otherwise fail to store it).
@@ -773,9 +779,11 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
   `PARENT_OF` link), `IDENTITY_INFERRED` (non-native identities and
   placeholder processes), `FILE_READ_NOT_OBSERVABLE_ON_WINDOWS` (Windows, only when file evidence is included),
   `EVIDENCE_TRUNCATED`, `PROCESS_SET_TRUNCATED`, and `OTHER` for historical ancestry notes and omitted connections.
-* **Confidence:** `medium` when a placeholder, a missing parent or a non-native identity concerns the root, a bound
-  process or the path between them; `high` otherwise. The root's own unobserved parent only adds a gap. No A4a case
-  yields `low`, and truncation never lowers confidence.
+* **Confidence:** `medium` when any process in the incident is a placeholder or any included event has a non-native
+  identity (`docs/07` §2.8 applies to the whole incident), or when a missing, placeholder, omitted, contradicted or
+  non-start-supported parent concerns the root, a bound process or the path between them; `high` otherwise. The root's
+  own unobserved parent only adds a gap. No A4a case yields `low` (its definition is an open cross-component decision),
+  and truncation never lowers confidence.
 * **`local_response`:** `{action: none, status: not_requested}`, or, for a rule that requests a response,
   `{action: terminate_process, status: not_requested, target_process_instance_id, detail}` where `detail` says nothing
   was submitted or executed. A4a never reports `dry_run`, `executed`, `denied` or `failed`.
