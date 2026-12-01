@@ -749,10 +749,17 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
 * **Evidence:** every bound event (`matched`), then start/exit events of the root and bound processes, then those of
   the other included processes, then their file, network and DNS events inside the context window (`context`),
   ordered by (timestamp, arrival). Seeded placeholder starts are never evidence.
-* **Relationships:** `PARENT_OF` between included processes (`observed` only when an included event of the child names
-  that parent and the child's identity is native, otherwise `inferred` with a note), `ACCESSED_FILE`, `CONNECTED_TO`
-  (outbound only, until open question O1 is settled) and `RESOLVED`, each citing included evidence.
-  **Integration concern:** any included event that names the parent supports an `observed` edge. That is right for
+* **Relationships:** `PARENT_OF` between included processes, `ACCESSED_FILE`, `CONNECTED_TO` (outbound only, until
+  open question O1 is settled) and `RESOLVED`. Every edge cites at least one included event (`docs/07` §2.8).
+  A `PARENT_OF` edge needs an included event of the child that names that parent. It cites one: the child's own start
+  if that names the parent and is included, otherwise the earliest included event of the child that does. The edge is
+  `observed` when the cited event identified the child natively and the parent is not a placeholder, otherwise
+  `inferred` with a note (so an earlier non-native event keeps it `inferred` even if a later native one is included).
+  A parent link that no included event names (known only to the process graph: the naming event left the cache or the
+  incident, or was a seeded start, which is never evidence) is **omitted** and reported as `PARENT_NOT_OBSERVED` with
+  `related: [parent, child]`.
+  **Integration concern:** any included event of the child that names the parent can support an `observed` edge (subject
+  to the conditions above). That is right for
   Tetragon, which reports the parent on every event. An adapter that fills `parent_process_instance_id` from its own
   tables (for example on Sysmon events that carry no parent) must not do so, or must mark the identity as non-native;
   otherwise such edges would look observed.
@@ -761,8 +768,9 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
   server would otherwise fail to store it).
 * **Metadata:** `title` is the rule title; `severity` and `technique_ids` come from the rule only; `detected_at_utc`
   is the match time (the latest bound event); `updated_at_utc` never decreases.
-* **Gaps:** `PARENT_NOT_OBSERVED` (the root's placeholder or missing parent, a missing or placeholder parent on the
-  path, [unresolved ancestry](#unresolved-ancestry-requirement-for-a4)), `IDENTITY_INFERRED` (non-native identities and
+* **Gaps:** `PARENT_NOT_OBSERVED` (a root with no parent identity or with a placeholder or missing parent, a missing
+  or placeholder parent on the path, [unresolved ancestry](#unresolved-ancestry-requirement-for-a4), an omitted
+  `PARENT_OF` link), `IDENTITY_INFERRED` (non-native identities and
   placeholder processes), `FILE_READ_NOT_OBSERVABLE_ON_WINDOWS` (Windows, only when file evidence is included),
   `EVIDENCE_TRUNCATED`, `PROCESS_SET_TRUNCATED`, and `OTHER` for historical ancestry notes and omitted connections.
 * **Confidence:** `medium` when a placeholder, a missing parent or a non-native identity concerns the root, a bound
@@ -887,6 +895,17 @@ almost all of it the same validation; the encoding and faithfulness checks added
 run-to-run noise. Whole-agent memory must still be measured in A8.
 
 ### Known limitations of A4a
+* **No process is treated as known to have no parent.** Neither the contract nor the Linux adapter has a field that
+  says so, and the meaning of parent PID 0 from a sensor is not established. A root without a parent identity is
+  always reported as `PARENT_NOT_OBSERVED`, so a genuinely parentless process (for example PID 1) gets the gap too.
+  The gap message says the ancestry is unknown and does not assert that a parent existed, although the code's name
+  (the contract's only ancestry code) can be read that way.
+* **`parent_process_instance_id` can state more than the relationships do.** A process node keeps the process graph's
+  parent id even when its `PARENT_OF` link is omitted for lack of evidence, and the root can have been chosen through
+  such a link. The contract does not say what the field asserts or give it a basis; consumers must read the
+  `PARENT_NOT_OBSERVED` gap and the relationships. Needs a contract decision.
+* A parent link is supported only by the incident's own evidence. A cached event outside the context window is not
+  added to support it.
 * A match whose document cannot be published faithfully is refused, not repaired, and its detection is lost to the
   pipeline (see Integration boundaries).
 * An incident whose build fails at every `flush()` (not expected after admission) keeps its capacity slot.
