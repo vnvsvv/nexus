@@ -115,11 +115,6 @@ def run_supported(run: Run, evidence: Evidence) -> bool:
                     continue
                 if event.pid != expected.pid or event.binary not in expected.binaries:
                     continue
-                if expected.parent_pid is not None and event.ppid not in (
-                    None,
-                    expected.parent_pid,
-                ):
-                    continue
                 lo, hi = manifest.bounds(expected)
                 moment = utc(event.timestamp_utc)
                 lead = timedelta()
@@ -138,6 +133,10 @@ def run_supported(run: Run, evidence: Evidence) -> bool:
                     and timing(run, expected, start, None, [event]) == "supported"
                 ):
                     anchors.append((index, event))
+        # Three distinct, uniquely timed bindings can associate a run even
+        # when the incident's claims about their relationships are wrong.
+        if len({index for index, _ in anchors}) >= 3:
+            return True
         for child, event in anchors:
             parent_pid = run.processes[child].parent_pid
             if parent_pid is None or event.ppid not in (None, parent_pid):
@@ -265,14 +264,6 @@ def match_processes(run: Run, evidence: Evidence) -> list[dict[str, Any]]:
                 classification="AMBIGUOUS",
                 reason="Candidate identity cannot be assigned uniquely to one observation.",
             )
-        elif run.processes[index].parent_pid is not None and candidates[0][2] - {
-            run.processes[index].parent_pid
-        }:
-            row.update(
-                classification="UNVERIFIABLE",
-                reason_code="MANIFEST_ANCESTRY_CONFLICT",
-                reason="Reported parent PID contradicts the manifest observation.",
-            )
         elif (
             evidence.parent_lifetime_conflicts.get(ids[0], set())
             - disputed_parent_clocks
@@ -298,6 +289,9 @@ def match_processes(run: Run, evidence: Evidence) -> list[dict[str, Any]]:
                 process_instance_id=ids[0],
                 reason="Unique PID and exact executable with compatible positive timing.",
             )
+            expected_ppid = run.processes[index].parent_pid
+            if expected_ppid is not None and candidates[0][2] - {expected_ppid}:
+                row["parent_pid_conflict"] = True
         results.append(row)
     return results
 
@@ -327,7 +321,7 @@ def verdict(classification: str, reason: str, steps: list[int]) -> dict[str, Any
 
 
 def compare_parent(
-    edge: Relationship, run: Run, reverse: dict[str, int]
+    edge: Relationship, run: Run, reverse: dict[str, int], evidence: Evidence
 ) -> dict[str, Any]:
     parent, child = reverse.get(edge.from_), reverse.get(edge.to)
     if child is None:
@@ -335,6 +329,21 @@ def compare_parent(
             UNVERIFIABLE, "Child process was not independently identified.", []
         )
     expected = run.processes[child].parent_pid
+    if expected is not None and parent is None:
+        # An external parent's PID can be established by the child's native
+        # start observation naming that exact instance. A bare edge ID cannot.
+        observed_ppids = {
+            ev.ppid
+            for ev in evidence.by_process.get(edge.to, [])
+            if ev.event_type == "process_start"
+            and not inferred_identity(ev)
+            and ev.parent_process_instance_id == edge.from_
+            and ev.ppid is not None
+        }
+        if len(observed_ppids) == 1 and expected not in observed_ppids:
+            return verdict(
+                INCORRECT, "The reported parent has the wrong observed PID.", [child]
+            )
     if parent is None or expected is None:
         return verdict(
             UNVERIFIABLE,
@@ -571,7 +580,7 @@ def compare_edges(
             continue
         owner = reverse.get(edge.from_)
         if edge.type == "PARENT_OF":
-            result = compare_parent(edge, run, reverse)
+            result = compare_parent(edge, run, reverse, evidence)
         elif owner is None:
             result = verdict(
                 UNVERIFIABLE, "Source process was not independently identified.", []
@@ -742,6 +751,7 @@ def evaluate(
     source: dict[str, str],
     provenance: str,
 ) -> dict[str, Any]:
+    rule_steps()
     evidence_by_identity = {
         (key, version.incident.incident_version): Evidence(version.incident)
         for key, versions in groups.items()

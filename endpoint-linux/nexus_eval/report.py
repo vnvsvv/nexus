@@ -116,7 +116,7 @@ def render_summary(report: dict[str, Any]) -> str:
                 )
             elif process.get("parent_pid_conflict"):
                 details.append(
-                    f"- Process step {process['manifest_step']} — process-start PPID disagrees with the manifest."
+                    f"- Process step {process['manifest_step']} — Reported parent PID disagrees with the manifest."
                 )
         for edge in run["relationships"]:
             if edge["classification"] != "VERIFIED_CORRECT":

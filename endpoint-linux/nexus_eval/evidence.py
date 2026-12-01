@@ -19,7 +19,7 @@ from nexus_contracts import (
     Relationship,
 )
 
-from .inputs import address, utc
+from .inputs import InputError, InputIO, address, utc
 
 NETWORK_FIELDS = ("protocol", "direction", "src_ip", "src_port", "dst_ip", "dst_port")
 IDENTITY_GAP = "IDENTITY_INFERRED"
@@ -77,9 +77,11 @@ RULE_DIRECTORY = Path(__file__).resolve().parents[2] / "contracts/rules"
 @cache
 def _rule_steps(directory: Path) -> dict[tuple[str, str], dict[str, Step]]:
     try:
-        rules = load_rules(directory)
-    except (OSError, ValueError):
-        return {}
+        rules = load_rules(directory, strict=True)
+    except OSError as exc:
+        raise InputIO(f"RULE_METADATA_UNAVAILABLE: {directory}: {exc}") from exc
+    except ValueError as exc:
+        raise InputError(f"RULE_METADATA_INVALID: {directory}: {exc}") from exc
     return {
         (rule.id, rule.version): {step.name: step for step in rule.steps}
         for rule in rules

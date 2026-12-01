@@ -303,7 +303,8 @@ def test_invalid_input_never_produces_reports(
     if change == "bad_json":
         incident = '{"secret payload":'
     elif change == "duplicate_key":
-        incident = '{"key": 1, "key": 2}'
+        # With last-key-wins parsing this would be a valid canonical incident.
+        incident = '{"endpoint_id": "duplicate", ' + json.dumps(incident)[1:]
     elif change == "incident":
         incident["evidence"][3]["event"].pop("file")
     elif change == "same_version":
@@ -663,7 +664,9 @@ def test_audit_regression(case, tmp_path, incident, manifest):
     if case == "context":
         assert r["association"] == "UNASSOCIATED"
     elif case == "ppid":
-        assert r["root"]["classification"] == "UNVERIFIABLE"
+        assert r["root"]["classification"] == "CORRECT"
+        assert r["process_recall"]["numerator"] == 4
+        assert r["processes"][0]["parent_pid_conflict"]
     elif case == "scope":
         assert r["process_recall"]["numerator"] == 0
     elif case == "duplicate":
@@ -868,16 +871,21 @@ def test_binding_predicates(tmp_path, incident, manifest):
     assert "RULE_PREDICATE_MISMATCH" in {f["code"] for f in audit["findings"]}
 
 
-def test_unavailable_rule_directory(tmp_path, incident, manifest, monkeypatch):
+@pytest.mark.parametrize("broken,code", [(False, 3), (True, 2)])
+def test_unavailable_rule_metadata(
+    tmp_path, incident, manifest, monkeypatch, capsys, broken, code
+):
     from nexus_eval import evidence
 
-    monkeypatch.setattr(evidence, "RULE_DIRECTORY", tmp_path / "absent", raising=False)
-    assert run(tmp_path, incident, manifest)["status"] == "UNASSOCIATED"
-    report = json.loads((tmp_path / "report.json").read_text())
-    assert any(
-        f["code"] == "RULE_STEP_UNVERIFIABLE"
-        for f in report["other_incident_audits"][0]["evidence_integrity"]["findings"]
-    )
+    directory = tmp_path / "rules"
+    if broken:
+        directory.mkdir()
+        (directory / "NX-LIN-001.yaml").write_text("[invalid")
+    monkeypatch.setattr(evidence, "RULE_DIRECTORY", directory)
+    run(tmp_path, incident, manifest, expected_exit=code)
+    assert (
+        "RULE_METADATA_INVALID" if broken else "RULE_METADATA_UNAVAILABLE"
+    ) in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("case", ["wait", "exit", "open"])
@@ -939,7 +947,9 @@ def test_manifest_parent_conflict_through_native_link(tmp_path, incident, manife
         item["event"].pop("ppid", None)
     manifest["steps"][2]["parent_pid"] = 9000
     r = run(tmp_path, incident, manifest)
-    assert r["process_recall"]["numerator"] == 3
+    assert r["process_recall"]["numerator"] == 4
+    assert r["processes"][2]["parent_pid_conflict"]
+    assert r["relationships"][1]["classification"] == "VERIFIED_INCORRECT"
 
 
 def test_native_sibling_binding_anchors(tmp_path, incident, manifest):
@@ -990,13 +1000,12 @@ def test_root_node_parent_against_manifest(tmp_path, incident, manifest, case):
             incident["process_nodes"].append(parent | {"pid": 1800})
 
     result = run(tmp_path, incident, manifest)
-    if case == "contradictory":
-        assert result["process_recall"]["numerator"] == 3
-        assert result["root"]["classification"] == "UNVERIFIABLE"
-        assert result["expected_edge_coverage"]["numerator"] == 4
-    else:
-        assert result["process_recall"]["numerator"] == 4
-        assert result["root"]["classification"] == "CORRECT"
+    assert result["process_recall"]["numerator"] == 4
+    assert result["root"]["classification"] == "CORRECT"
+    assert result["expected_edge_coverage"]["numerator"] == 5
+    assert result["processes"][0].get("parent_pid_conflict", False) == (
+        case == "contradictory"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1259,3 +1268,83 @@ def test_event_only_network_against_native_exit(tmp_path, incident, manifest, ex
         in {f["code"] for f in audit["findings"]}
     ) == earlier_exit
     assert (4 in audit["passed_relationship_indices"]) == (not earlier_exit)
+
+
+@pytest.mark.parametrize(
+    "child_index,edge_index", [(1, 0), (3, 2)], ids=["M10b-bash", "M10c-curl"]
+)
+def test_self_consistent_wrong_parent_is_scored(
+    tmp_path, incident, manifest, child_index, edge_index
+):
+    nodes = incident["process_nodes"]
+    root = nodes[0]
+    child = nodes[child_index]
+    if child_index == 1:
+        parent_id = root["parent_process_instance_id"]
+        parent_pid = manifest["steps"][0]["parent_pid"]
+    else:
+        parent_id = root["process_instance_id"]
+        parent_pid = root["pid"]
+    child["parent_process_instance_id"] = parent_id
+    for item in incident["evidence"]:
+        event = item["event"]
+        if event["process_instance_id"] == child["process_instance_id"]:
+            event.update(parent_process_instance_id=parent_id, ppid=parent_pid)
+    incident["relationships"][edge_index]["from"] = parent_id
+    result = run(tmp_path, incident, manifest)
+
+    assert result["status"] == "EVALUATED"
+    assert result["process_recall"]["value"] == 1
+    assert result["root"]["classification"] == "CORRECT"
+    assert result["edge_precision"]["value"] == 0.8
+    assert result["expected_edge_coverage"]["value"] == 0.8
+    assert result["relationships"][edge_index]["classification"] == "VERIFIED_INCORRECT"
+    assert result["relationships"][-1]["classification"] == "VERIFIED_CORRECT"
+
+
+def test_parent_edge_rejects_different_lifetime_of_expected_pid(
+    tmp_path, incident, manifest
+):
+    old_shell = incident["process_nodes"][1] | {
+        "process_instance_id": "linux-vm-01:old-shell",
+        "start_time_utc": "2026-11-15T10:30:01.400Z",
+        "end_time_utc": "2026-11-15T10:30:01.700Z",
+        "role": "context",
+    }
+    incident["process_nodes"].append(old_shell)
+    manifest["steps"].append(
+        manifest["steps"][1]
+        | {
+            "start_utc": old_shell["start_time_utc"],
+            "end_utc": old_shell["end_time_utc"],
+        }
+    )
+    incident["relationships"][1]["from"] = old_shell["process_instance_id"]
+    result = run(tmp_path, incident, manifest)
+    assert result["process_recall"]["value"] == 1
+    edge = result["relationships"][1]
+    assert edge["classification"] == "VERIFIED_INCORRECT"
+    assert "different lifetime" in edge["reason"]
+
+
+def test_parent_edge_citation_requires_start_and_does_not_prove_observed_basis(
+    tmp_path, incident, manifest
+):
+    incident["relationships"][1]["evidence_event_ids"] = [
+        incident["evidence"][3]["event_id"]
+    ]
+    result = run(tmp_path, incident, manifest)
+    findings = {
+        f["code"]
+        for f in result["evidence_integrity"]["findings"]
+        if f["location"] == "relationships/1"
+    }
+    assert {"IRRELEVANT_RELATIONSHIP_EVIDENCE", "OVERSTATED_EDGE_BASIS"} <= findings
+
+
+def test_placeholder_node_requires_its_own_gap(tmp_path, incident, manifest):
+    incident["process_nodes"][2]["placeholder"] = True
+    result = run(tmp_path, incident, manifest)
+    assert ("MISSING_UNCERTAINTY_GAP", "process_nodes/2") in {
+        (f["code"], f["location"]) for f in result["evidence_integrity"]["findings"]
+    }

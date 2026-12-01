@@ -73,14 +73,17 @@ before either file is replaced. Each replacement is atomic for its own file.
 A failure during the second replacement can leave the first report updated.
 Put the report files at distinct paths. Outputs can replace previous reports.
 
+Missing or unreadable rule metadata produces a rule-metadata I/O diagnostic.
+Malformed metadata produces a configuration diagnostic. Neither case writes reports.
+
 ### Run and process association
 
 1. Establish the same Linux endpoint and at least two distinct manifest executions with exact PID and executable
    matches to separate identities bound in the same versioned rule match. Each bound
-   event must have the declared step type, compatible PPID and run-local timing.
-   Two uniquely identified bound executions must have a parent-child link or a common
-   verified parent. Numeric PPIDs and native parent-instance IDs can corroborate
-   the link. A supplied conflicting PPID disqualifies the anchor.
+   event must satisfy the declared step checks and run-local timing.
+   Two uniquely identified bound executions can associate through a parent-child
+   link or a common verified parent. Three distinct, uniquely timed bindings in
+   the same rule match can associate even when the parent claims disagree.
    The L1 inputs have no shared acquisition run ID. A lone context node cannot associate a run.
    Compare observation times against activity, even when the incident was
    constructed much later. A process with an explicit observation time may
@@ -96,8 +99,9 @@ Put the report files at distinct paths. Outputs can replace previous reports.
 3. Match canonical nodes by PID, exact Linux executable path or explicit
    `invoked_binary` alias, and compatible node or event timing. Use the
    process-start event's PPID to distinguish candidates when available. Missing
-   PPID can leave a competitor unresolved. An explicit PPID conflict makes identity
-   and root verification unresolved. A unique, usable in-incident parent node
+   PPID can leave a competitor unresolved. For an otherwise verified process,
+   a PPID disagreement is reported separately from identity and root correctness.
+   A unique, usable in-incident parent node
    also supplies a reported parent PID through the node's parent-instance ID.
    An absent or nonunique parent reference supplies no PID. A resolved parent
    instance must be alive at the child's known start. A known boundary is
