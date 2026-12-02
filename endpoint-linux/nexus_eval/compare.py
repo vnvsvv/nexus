@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from nexus_contracts import HostEvent, ProcessNode, Relationship
+from nexus_contracts.models import RuleMatch
 
 from .evidence import (
     NETWORK_FIELDS,
@@ -16,7 +17,15 @@ from .evidence import (
     rule_steps,
     target_tuple,
 )
-from .inputs import Connection, File, Process, Run, Version, utc
+from .inputs import (
+    SINGLE_PROCESS_SCENARIOS,
+    Connection,
+    File,
+    Process,
+    Run,
+    Version,
+    utc,
+)
 
 CORRECT = "VERIFIED_CORRECT"
 INCORRECT = "VERIFIED_INCORRECT"
@@ -87,9 +96,17 @@ def run_supported(run: Run, evidence: Evidence) -> bool:
     if incident.os != "linux" or manifest.endpoint_id != incident.endpoint_id:
         return False
     assignments = {
-        row["manifest_step"]: row.get("process_instance_id")
+        row["manifest_step"]: row["process_instance_id"]
         for row in match_processes(run, evidence)
+        if row["classification"] == "VERIFIED"
     }
+    scenario_rule = SINGLE_PROCESS_SCENARIOS.get(manifest.scenario)
+    if scenario_rule is not None:
+        return any(
+            single_process_run_supported(run, evidence, assignments, rule)
+            for rule in incident.rule_matches
+            if rule.rule_id == scenario_rule
+        )
     for rule in incident.rule_matches:
         anchors = []
         steps = rule_steps().get((rule.rule_id, rule.rule_version), {})
@@ -111,7 +128,7 @@ def run_supported(run: Run, evidence: Evidence) -> bool:
             ):
                 continue
             for index, expected in run.processes.items():
-                if assignments[index] != event.process_instance_id:
+                if assignments.get(index) != event.process_instance_id:
                     continue
                 if event.pid != expected.pid or event.binary not in expected.binaries:
                     continue
@@ -160,7 +177,7 @@ def run_supported(run: Run, evidence: Evidence) -> bool:
                 parents = run.parent_observations(child)
                 if len(parents) != 1 or parents != run.parent_observations(other):
                     continue
-                shared = assignments[parents[0]]
+                shared = assignments.get(parents[0])
                 if (
                     not shared
                     or event.parent_process_instance_id not in (None, shared)
@@ -177,6 +194,66 @@ def run_supported(run: Run, evidence: Evidence) -> bool:
     return False
 
 
+def single_process_run_supported(
+    run: Run, evidence: Evidence, assignments: dict[int, str], rule: RuleMatch
+) -> bool:
+    witnesses, _ = evidence.single_process_witnesses(rule)
+    if not witnesses:
+        return False
+    owner = next(
+        (
+            index
+            for index, identity in assignments.items()
+            if identity == witnesses[0].process_instance_id
+        ),
+        None,
+    )
+    if owner is None:
+        return False
+    process = run.processes[owner]
+    lo, hi = run.manifest.bounds(process)
+    earliest_start = utc(process.start_utc) if process.start_utc else None
+    if process.observed_at_utc:
+        lo = utc(process.observed_at_utc)
+    end = wait_end(process)
+    if end is not None:
+        hi = min(hi, end)
+    corroborated: dict[int, int] = {}
+    for event in witnesses:
+        moment = utc(event.timestamp_utc)
+        if event.event_type == "process_start":
+            if (
+                inferred_identity(event)
+                or moment > lo
+                or (earliest_start is not None and moment < earliest_start)
+            ):
+                return False
+            continue
+        if not lo <= moment <= hi:
+            return False
+        if inferred_identity(event) or event.network is None:
+            continue
+        observed = network_tuple(event.network)
+        candidates = [
+            index
+            for index in timed_steps(run, owner, Connection, [moment])
+            if None not in observed.values()
+            and all(
+                getattr(run.manifest.steps[index], field) == value
+                and value not in (0, "0.0.0.0", "::")
+                for field, value in observed.items()
+            )
+        ]
+        if len(candidates) == 1:
+            index = candidates[0]
+            corroborated[index] = event.network.dst_port
+    if run.manifest.scenario == "L2":
+        return bool(corroborated)
+    # A threshold proof is necessary, but one coincidental tuple is not enough
+    # to link it to this run. Require distinct independently observed ports.
+    return len(set(corroborated.values())) >= 2
+
+
 def match_processes(run: Run, evidence: Evidence) -> list[dict[str, Any]]:
     nodes = evidence.incident.process_nodes
     id_counts = Counter(node.process_instance_id for node in nodes)
@@ -184,17 +261,25 @@ def match_processes(run: Run, evidence: Evidence) -> list[dict[str, Any]]:
     time_conflicts: dict[int, list[str]] = defaultdict(list)
     late_observed_starts: dict[int, str] = {}
     for index, expected in run.processes.items():
+        binaries = run.manifest.observed_binaries(expected)
         for node in nodes:
             identity = node.process_instance_id
             if (
                 not evidence.local_id(identity)
                 or node.pid != expected.pid
-                or node.binary not in expected.binaries
+                or node.binary not in binaries
             ):
                 continue
             events = evidence.by_process.get(identity, [])
             start, end = process_times(node, events)
             support = timing(run, expected, start, end, events)
+            if (
+                run.manifest.scenario in SINGLE_PROCESS_SCENARIOS
+                and expected.start_utc
+                and start is not None
+                and start < utc(expected.start_utc)
+            ):
+                support = "conflict"
             if support == "conflict":
                 time_conflicts[index].append(identity)
                 if (
@@ -317,7 +402,11 @@ def root_result(
     if expected is None:
         return result | {
             "classification": "UNVERIFIABLE",
-            "reason": "No uniquely verified process for the manifest root.",
+            "reason": (
+                "The independent manifest does not establish an expected incident root."
+                if run.manifest.root_pid is None
+                else "No uniquely verified process for the manifest root."
+            ),
         }
     return result | {
         "classification": "CORRECT" if actual == expected else "INCORRECT",
@@ -395,6 +484,14 @@ def timed_steps(
         for index, linked in run.activity_owners.items()
         if linked == owner
         and isinstance(run.manifest.steps[index], kind)
+        and (
+            kind is not Connection
+            or run.manifest.scenario not in SINGLE_PROCESS_SCENARIOS
+            or (
+                run.manifest.steps[index].start_utc is not None
+                and run.manifest.steps[index].end_utc is not None
+            )
+        )
         and all(
             run.manifest.bounds(run.manifest.steps[index])[0]
             <= time
@@ -756,6 +853,24 @@ def process_ref(run: Run, index: int) -> dict[str, Any]:
     return result
 
 
+def manifest_observation_gaps(run: Run) -> list[dict[str, Any]]:
+    gaps = []
+    for index, step in enumerate(run.manifest.steps):
+        fields = (
+            (*NETWORK_FIELDS, "start_utc", "end_utc")
+            if isinstance(step, Connection)
+            else ("binary",) if isinstance(step, Process) else ()
+        )
+        missing = [
+            field
+            for field in fields
+            if getattr(step, field) in (None, 0, "0.0.0.0", "::")
+        ]
+        if missing:
+            gaps.append({"manifest_step": index, "missing_fields": missing})
+    return gaps
+
+
 def evaluate(
     runs: list[Run],
     groups: dict[str, list[Version]],
@@ -815,6 +930,21 @@ def evaluate(
                 for key in candidates
             ],
         }
+        if manifest.scenario in SINGLE_PROCESS_SCENARIOS:
+            row["manifest_network"] = {
+                "planned_targets": len(manifest.planned_targets),
+                "attempt_outcomes": dict(
+                    sorted(
+                        Counter(
+                            attempt.outcome for attempt in manifest.attempts
+                        ).items()
+                    )
+                ),
+                "socket_observations": sum(
+                    isinstance(step, Connection) for step in manifest.steps
+                ),
+            }
+            row["manifest_observation_gaps"] = manifest_observation_gaps(run)
         processes, edges, matched = [], [], {}
         if selected:
             evidence = evidence_by_identity[selected]

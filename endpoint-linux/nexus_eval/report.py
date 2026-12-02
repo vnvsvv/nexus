@@ -80,6 +80,19 @@ def render_summary(report: dict[str, Any]) -> str:
             lines.append(
                 f"Incident **{inline(incident['incident_id'])}** version {incident['version']}, input indices {incident['input_indices']}."
             )
+        if "manifest_network" in run:
+            network = run["manifest_network"]
+            outcomes = (
+                ", ".join(
+                    f"{count} {outcome}"
+                    for outcome, count in network["attempt_outcomes"].items()
+                )
+                or "none recorded"
+            )
+            lines.append(
+                f"Manifest network activity — {network['planned_targets']} planned targets, "
+                f"{network['socket_observations']} socket observations. Attempt outcomes — {outcomes}."
+            )
         if run["diagnostics"]:
             lines += ["", f"Diagnostics — {', '.join(run['diagnostics'])}."]
         if run["status"] == "AMBIGUOUS_INCIDENT":
@@ -104,6 +117,11 @@ def render_summary(report: dict[str, Any]) -> str:
             f"- Duplicate relationship {index} was excluded from precision."
             for index in run["duplicate_relationship_indices"]
         ]
+        for gap in run.get("manifest_observation_gaps", []):
+            fields = ", ".join(gap["missing_fields"])
+            details.append(
+                f"- Manifest step {gap['manifest_step']} lacks observed {fields}."
+            )
         for process in run["processes"]:
             if process["classification"] != "VERIFIED":
                 candidates = ", ".join(
@@ -169,6 +187,11 @@ def audit_lines(audit: dict[str, Any]) -> list[str]:
     lines = [
         f"{valid}/{count} relationships had valid, relevant references. The audit found {len(findings)} evidence-integrity issues. Full rule-match semantics remain unverified."
     ]
+    for match in audit.get("published_rule_witnesses", []):
+        lines.append(
+            f"Published witnesses for {inline(match['rule_id'])} v{inline(match['rule_version'])} "
+            f"at rule match {match['rule_match_index']} — {match['status']}. {match['detail']}"
+        )
     if findings:
         lines.append("")
         for finding in findings:

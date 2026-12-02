@@ -1,4 +1,4 @@
-# NEXUS M7 offline reconstruction evaluation
+# NEXUS offline reconstruction evaluation
 
 Compare canonical endpoint incidents with independently recorded Linux scenario
 manifests. The comparison and the evidence audit both run on local files.
@@ -40,14 +40,29 @@ Keep the reports with their original inputs when archiving a comparison.
   as timezone-aware calendar date-times.
 - `--manifests` takes one file or a directory of immediate `*.json` manifest
   files sorted by filename. Keep reports and unrelated JSON outside that directory.
-  Manifests use the format emitted by the [L1 scenario writer](../../lab/scenarios/l1_stage_and_send.py).
-  Required fields are `scenario`, `endpoint_id`, `start_utc`, `end_utc`,
-  `root_pid`, `root_binary`, `target`, and `steps`. Times in this input are UTC
-  with milliseconds and `Z`. Steps describe processes, file observations or
-  socket observations. An activity must belong to a unique process observation
+  Required fields are `scenario`, `endpoint_id`, `start_utc`, `end_utc`, and
+  `steps`. Times in this input are UTC with milliseconds and `Z`. Steps describe
+  processes, file observations or socket observations. An activity must belong to a unique process observation
   by PID and available bounds. Reused PIDs can appear in disjoint process
   windows. Overlapping executions of one PID, duplicate observations,
   contradictory root declarations and impossible time bounds are input errors.
+- The [L1 writer](../../lab/scenarios/l1_stage_and_send.py) supplies the legacy
+  fields `root_pid`, `root_binary`, and `target`. L2/L3 accept those fields and
+  may omit the root pair when the expected incident root is unknown. The
+  workload's process step still records its PID and the independently observed
+  executable when available. The process observation timestamp establishes that
+  it was running at that time. Independently known start, end and wait facts
+  can narrow the bounds. The run window alone does not establish the process's
+  exact exit time.
+- L2/L3 keep the endpoint plan in `planned_targets` and put attempted connects
+  in `attempts` with PID, target, bounds and outcome (`established`, `refused`,
+  `timeout`, `error`, or `unknown`). An established attempt can point to the
+  zero-based `connection_step` for its observed socket. That step must be unique
+  to the attempt and agree on PID and bounds. Unknown socket fields are omitted.
+  Positive scoring uses socket observations in `steps`. Plans and attempts alone
+  do not create expected edges. Missing socket data can leave a recognized
+  observation uncovered. L2/L3 require explicit socket observation bounds for a
+  verified match.
 - The JSON report identifies inputs by filename and SHA-256. Every run result
   names its incident version and zero-based input index when a unique incident
   is selected. `manifest_step` and `manifest_steps` refer to zero-based indices
@@ -78,7 +93,7 @@ Malformed metadata produces a configuration diagnostic. Neither case writes repo
 
 ### Run and process association
 
-1. Establish the same Linux endpoint and at least two distinct manifest executions with exact PID and executable
+1. For L1, establish the same Linux endpoint and at least two distinct manifest executions with exact PID and executable
    matches to separate identities bound in the same versioned rule match. Each bound
    event must satisfy the declared step checks and run-local timing.
    Two uniquely identified bound executions can associate through a parent-child
@@ -113,6 +128,26 @@ Malformed metadata produces a configuration diagnostic. Neither case writes repo
    ancestry contradiction.
    Foreign endpoint namespaces receive no local identity credit. Placeholder nodes, unanchored candidates, and
    identities that could satisfy multiple observations receive no recall credit.
+
+For L2/L3, require the scenario's canonical rule ID and version and a usable
+published witness set. The matching workload is a unique process execution
+verified by PID, exact observed executable, and time. A script name does not
+substitute for the OS executable. L2 needs an ordered native start and native
+connect on that instance, with the connect matching one independent full socket
+tuple in its recorded window. L3 requires its network witnesses inside the run
+and process observation bounds, with at least two distinct destination ports
+corroborated by unambiguous native event-to-socket matches. Association needs
+two corroborated ports. Witness verification applies the full canonical
+threshold. Witnesses with usable inferred identity can participate in the
+published proof subject to confidence/gap checks. They cannot provide native
+association anchors.
+
+Core can select an ancestor above the bound workload as the incident root.
+L2/L3 writers observe their own process and omit the expected root pair. This
+yields an unverifiable root while allowing independent process and socket
+credit. A launcher that independently establishes the expected incident root
+can provide the pair and its process observation. The team still needs to agree
+which ancestors to observe and score in the live lab.
 
 ### Metrics and uncertainty
 
@@ -167,6 +202,16 @@ links appear in a separate list so missing edges remain visible even when
 reported-edge precision is 100%.
 
 ### Evidence integrity
+
+The L2/L3 audit reports a separate verdict on published rule witnesses. It
+checks applicable rule metadata, usable matched references, event predicates,
+process scope and lifetime, and window and match timing. For NX-LIN-002 it also
+checks one destination group and the required number of distinct ports.
+Replayed evidence can contribute at most once per bound event ID. Multiple
+events for one port count as one distinct value. Full rule execution and
+acquisition provenance remain unverified. A valid L3 witness set can support
+detection while expected-edge coverage still shows later sockets missing from
+the first A4a incident.
 
 An ancestry observation is definitive only when it is attributed natively
 and the incident identifies its process as a non-placeholder node.
