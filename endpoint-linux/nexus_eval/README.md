@@ -168,6 +168,13 @@ reported-edge precision is 100%.
 
 ### Evidence integrity
 
+An ancestry observation is definitive only when it is attributed natively
+and the incident identifies its process as a non-placeholder node.
+Missing event identity metadata can be compatible with native attribution on
+a resolved node. It does not establish native identity on a placeholder.
+A cited event of a placeholder can still support an inferred edge that names
+the exact parent, subject to the usual reference and gap checks.
+
 The audit checks every reported relationship including `RESOLVED`. It verifies
 that references resolve uniquely, embedded IDs and endpoint scope agree,
 and events support the relationship type, process and target. Network

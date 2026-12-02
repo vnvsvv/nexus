@@ -360,12 +360,13 @@ class Evidence:
                     "Incompatible native lifetime observations.",
                     identity,
                 )
+            ancestry = [ev for ev in observed if self.definitive_ancestry(ev)]
             parents = {
                 ev.parent_process_instance_id
-                for ev in observed
+                for ev in ancestry
                 if ev.parent_process_instance_id
             }
-            ppids = {ev.ppid for ev in observed if ev.ppid is not None and ev.ppid > 0}
+            ppids = {ev.ppid for ev in ancestry if ev.ppid is not None and ev.ppid > 0}
             if node.parent_process_instance_id:
                 parents.add(node.parent_process_instance_id)
             ppids.update(
@@ -397,7 +398,7 @@ class Evidence:
             parent_ids = {
                 event.parent_process_instance_id
                 for event in self.by_process.get(identity, [])
-                if not inferred_identity(event)
+                if self.definitive_ancestry(event)
             }
             parent_ids.add(self.nodes[identity].parent_process_instance_id)
             for parent_id in sorted(parent_ids - {None}):
@@ -452,6 +453,13 @@ class Evidence:
         ):
             return item.event
         return None
+
+    def definitive_ancestry(self, event: HostEvent) -> bool:
+        """Combine event attribution with the incident's process identity."""
+        node = self.nodes.get(event.process_instance_id)
+        return (
+            node is not None and not node.placeholder and not inferred_identity(event)
+        )
 
     def parent_support(self, edge: Relationship, event: HostEvent) -> bool:
         if (
@@ -647,7 +655,7 @@ class Evidence:
         unresolved_parent = edge.type == "PARENT_OF" and (
             bool(missing)
             or not any(
-                ev.event_type == "process_start" and not inferred_identity(ev)
+                ev.event_type == "process_start" and self.definitive_ancestry(ev)
                 for ev in events
             )
         )
@@ -734,7 +742,7 @@ class Evidence:
         node = self.nodes.get(parent)
         pid = node.pid if node and not node.placeholder and node.pid > 0 else None
         return any(
-            not inferred_identity(event)
+            self.definitive_ancestry(event)
             and (
                 event.parent_process_instance_id not in (None, parent)
                 or pid is not None
@@ -759,7 +767,7 @@ class Evidence:
         if event is None or ancestor is None:
             return unknown
         child, target = event.process_instance_id, ancestor.process_instance_id
-        native = not inferred_identity(event) and not inferred_identity(ancestor)
+        native = self.definitive_ancestry(event) and self.definitive_ancestry(ancestor)
         same = child == target
         if lineage.relation == "same":
             return None if same else mismatch if native else unknown
@@ -787,7 +795,7 @@ class Evidence:
             if parent == target:
                 return None
             native_path &= any(
-                ev.parent_process_instance_id == parent and not inferred_identity(ev)
+                ev.parent_process_instance_id == parent and self.definitive_ancestry(ev)
                 for ev in self.by_process.get(current, [])
             )
             path.add(parent)
@@ -805,7 +813,7 @@ class Evidence:
         root = identity == self.incident.root_process_instance_id
         for event in events:
             parent_id = event.parent_process_instance_id
-            if not parent_id or (root and inferred_identity(event)):
+            if not parent_id or (root and not self.definitive_ancestry(event)):
                 continue
             parent = self.nodes.get(parent_id)
             if parent is not None:
@@ -862,7 +870,8 @@ class Evidence:
             starts = [
                 event
                 for event in self.by_process.get(identity, [])
-                if event.event_type == "process_start" and not inferred_identity(event)
+                if event.event_type == "process_start"
+                and self.definitive_ancestry(event)
             ]
             events = self.by_process.get(identity, [])
             if not self.parent_identity_established(identity, events):

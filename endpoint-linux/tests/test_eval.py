@@ -1855,3 +1855,118 @@ def test_native_child_of_contradiction_survives_unpublished_edge(
         and f.get("reference") == incident["rule_matches"][0]["bindings"]["read"]
         for f in findings
     )
+
+
+@pytest.mark.parametrize(
+    "case,confidence,lineage,conflict",
+    [
+        ("placeholder_disagreement", "medium", None, False),
+        ("placeholder_consistent", "medium", None, False),
+        ("native_disagreement", "low", "RULE_LINEAGE_MISMATCH", True),
+        ("fallback_disagreement", "medium", None, False),
+        ("placeholder_fabricated_parent", "medium", "RULE_LINEAGE_UNVERIFIABLE", False),
+        ("placeholder_missing_edge", "medium", "RULE_LINEAGE_UNVERIFIABLE", False),
+        ("placeholder_high", "high", None, False),
+        ("placeholder_observed_edge", "medium", "RULE_LINEAGE_UNVERIFIABLE", False),
+    ],
+)
+def test_a4a_child_ancestry_attribution_controls(
+    incident, case, confidence, lineage, conflict
+):
+    from nexus_eval.evidence import Evidence
+
+    from nexus_contracts import Incident
+
+    child = incident["process_nodes"][2]
+    edge = incident["relationships"][1]
+    file_edge = incident["relationships"][3]
+    read = incident["evidence"][3]["event"]
+    parent = read["parent_process_instance_id"]
+    child_id = child["process_instance_id"]
+    placeholder = case.startswith("placeholder")
+    if placeholder:
+        child["placeholder"] = True
+        child.pop("start_time_utc")
+        child.pop("end_time_utc")
+        incident["evidence"] = [
+            item
+            for item in incident["evidence"]
+            if item["event"]["process_instance_id"] != child_id
+            or item["event_id"] == read["event_id"]
+        ]
+        edge.update(basis="inferred", evidence_event_ids=[read["event_id"]])
+        file_edge["basis"] = "inferred"
+    extra = deepcopy(read)
+    extra.pop("file")
+    extra["event_id"] = "linux-vm-01:evt-000000000abc"
+    extra.update(
+        event_type="dns_query",
+        dns={"query": "lab.local"},
+        timestamp_utc="2026-11-15T10:30:02.042Z",
+        parent_process_instance_id=(
+            parent if case == "placeholder_consistent" else "linux-vm-01:other"
+        ),
+    )
+    extra.pop("ppid", None)
+    if case == "fallback_disagreement":
+        extra["attributes"]["identity_resolution"] = "pid_start_time"
+    incident["evidence"].append(
+        {"event_id": extra["event_id"], "event": extra, "role": "context"}
+    )
+    incident["relationships"].append(
+        {
+            "type": "RESOLVED",
+            "from": child_id,
+            "to": "dns:lab.local",
+            "basis": (
+                "inferred"
+                if placeholder or case == "fallback_disagreement"
+                else "observed"
+            ),
+            "evidence_event_ids": [extra["event_id"]],
+        }
+    )
+    incident["gaps"].append(
+        {
+            "code": "PARENT_NOT_OBSERVED",
+            "message": "Parent attribution uncertain.",
+            "related": [child_id, parent],
+        }
+    )
+    if placeholder or case == "fallback_disagreement":
+        incident["gaps"].append(
+            {
+                "code": "IDENTITY_INFERRED",
+                "message": "Child identity uncertain.",
+                "related": [child_id],
+            }
+        )
+    if case == "fallback_disagreement":
+        edge["basis"] = "inferred"
+    if case == "placeholder_fabricated_parent":
+        edge["from"] = incident["root_process_instance_id"]
+    if case == "placeholder_missing_edge":
+        incident["relationships"].remove(edge)
+    if case == "placeholder_observed_edge":
+        edge["basis"] = "observed"
+    incident["confidence"] = confidence
+
+    audit = Evidence(Incident.model_validate(incident)).audit()
+    findings = audit["findings"]
+    codes = {f["code"] for f in findings}
+    lineage_codes = {
+        f["code"] for f in findings if f["code"].startswith("RULE_LINEAGE_")
+    }
+    assert lineage_codes == ({lineage} if lineage else set())
+    assert ("PROCESS_ANCESTRY_CONFLICT" in codes) == conflict
+    if confidence == "high" or (lineage and confidence != "low"):
+        assert "OVERSTATED_CONFIDENCE" in codes
+    else:
+        assert "OVERSTATED_CONFIDENCE" not in codes
+    if case in (
+        "placeholder_disagreement",
+        "placeholder_consistent",
+        "fallback_disagreement",
+    ):
+        assert audit["status"] == "PASS"
+        assert 1 in audit["passed_relationship_indices"]

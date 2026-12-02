@@ -207,14 +207,17 @@ def match_processes(run: Run, evidence: Evidence) -> list[dict[str, Any]]:
             ppids = {
                 ev.ppid
                 for ev in events
-                if ev.ppid is not None and ev.ppid > 0 and not inferred_identity(ev)
+                if ev.ppid is not None
+                and ev.ppid > 0
+                and evidence.definitive_ancestry(ev)
             }
             parent_ids = {
                 event.parent_process_instance_id
                 for event in events
-                if not inferred_identity(event)
+                if evidence.definitive_ancestry(event)
             }
-            parent_ids.add(node.parent_process_instance_id)
+            if not node.placeholder:
+                parent_ids.add(node.parent_process_instance_id)
             for parent_id in parent_ids:
                 parent = evidence.nodes.get(parent_id)
                 if (
@@ -343,7 +346,7 @@ def compare_parent(
             ev.ppid
             for ev in evidence.by_process.get(edge.to, [])
             if ev.event_type == "process_start"
-            and not inferred_identity(ev)
+            and evidence.definitive_ancestry(ev)
             and ev.parent_process_instance_id == edge.from_
             and ev.ppid is not None
             and ev.ppid > 0
