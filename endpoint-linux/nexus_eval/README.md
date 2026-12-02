@@ -186,16 +186,18 @@ snapshot supplies no native start time. A recorded wait bounds termination from
 above, while an ordinary window end alone supplies no such bound.
 
 A trustworthy child start that names the exact parent supports an observed
-parent edge. A native Linux non-start event naming that parent supports an
-inferred edge with a gap. Numeric PPID alone does not establish a parent
+parent edge. A Linux non-start event naming that parent supports an inferred
+edge with an ancestry gap. A usable PID/start-time fallback citation also needs
+an identity-inference gap. Numeric PPID alone does not establish a parent
 instance. Non-positive PPIDs represent unknown values.
 
 Placeholder or fallback identity anywhere in the incident caps confidence at
 medium. Missing or contradicted required parent lineage caps it at low. Other
-ancestry gaps on the matched path can cap it at medium. The root's own unknown
-or unpublished parent requires a `PARENT_NOT_OBSERVED` gap without a confidence
-penalty by itself. The historical L1 fixture omits this gap, so the audit
-reports it while the reconstruction scores retain their original meaning.
+ancestry gaps on the matched path can cap it at medium. An unknown or
+placeholder root parent requires a `PARENT_NOT_OBSERVED` gap without a
+confidence penalty by itself. A native event can name a root parent outside the
+incident. Equal usable process-instance IDs satisfy `same` even with
+PID/start-time fallback, which retains the identity gap and confidence cap.
 
 Evidence findings and reconstruction verdicts answer different questions.
 Reconstruction compares reported claims with the independent manifest.

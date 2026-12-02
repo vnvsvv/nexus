@@ -165,6 +165,7 @@ class Evidence:
         self.incident = incident
         self.findings: list[dict[str, str]] = []
         self.nodes: dict[str, ProcessNode] = {}
+        self.ambiguous_node_ids: set[str] = set()
         self.items: dict[str, EvidenceItem] = {}
         self.by_process: dict[str, list[HostEvent]] = defaultdict(list)
         self.conflicted_processes: set[str] = set()
@@ -201,6 +202,7 @@ class Evidence:
             if len(entries) == 1:
                 self.nodes[identity] = entries[0]
             else:
+                self.ambiguous_node_ids.add(identity)
                 self.add(
                     "DUPLICATE_PROCESS_INSTANCE_ID",
                     "process_nodes",
@@ -460,7 +462,13 @@ class Evidence:
         if event.event_type != "process_start" and (
             self.incident.os != "linux"
             or edge.basis != "inferred"
-            or inferred_identity(event)
+            or (
+                inferred_identity(event)
+                and not (
+                    event.attributes.get("identity_resolution") == "pid_start_time"
+                    and event.attributes.get("placeholder") is not True
+                )
+            )
         ):
             return False
         parent = self.nodes.get(edge.from_)
@@ -569,17 +577,19 @@ class Evidence:
 
     def require_gap(
         self, codes: tuple[str, ...], related: set[str], location: str
-    ) -> None:
-        if not any(
+    ) -> bool:
+        present = any(
             gap.code in codes
             and (not gap.related or not related.isdisjoint(gap.related))
             for gap in self.incident.gaps
-        ):
+        )
+        if not present:
             self.add(
                 "MISSING_UNCERTAINTY_GAP",
                 location,
                 f"Expected a relevant {' or '.join(codes)} gap.",
             )
+        return present
 
     def audit_edge(self, index: int, edge: Relationship) -> tuple[bool, bool]:
         location = f"relationships/{index}"
@@ -594,7 +604,11 @@ class Evidence:
             {edge.from_, edge.to} if edge.type == "PARENT_OF" else {edge.from_}
         )
         if process_ids & self.conflicted_processes or (
-            edge.type == "PARENT_OF" and edge.to in self.parent_lifetime_conflicts
+            edge.type == "PARENT_OF"
+            and (
+                edge.to in self.parent_lifetime_conflicts
+                or self.parent_lifetime_conflict(edge.to, edge.from_)
+            )
         ):
             self.add(
                 "RELATIONSHIP_IDENTITY_CONFLICT",
@@ -638,7 +652,19 @@ class Evidence:
             )
         )
         related = process_ids | set(edge.evidence_event_ids)
-        if identity_inferred:
+        fallback_refs = [
+            ev
+            for ev in events
+            if edge.type == "PARENT_OF"
+            and ev.event_type != "process_start"
+            and ev.attributes.get("identity_resolution") == "pid_start_time"
+        ]
+        fallback_documented = True
+        for event in fallback_refs:
+            fallback_documented &= self.require_gap(
+                (IDENTITY_GAP,), {event.event_id, event.process_instance_id}, location
+            )
+        if identity_inferred and not fallback_refs:
             self.require_gap(
                 (
                     (IDENTITY_GAP, PARENT_GAP)
@@ -648,8 +674,10 @@ class Evidence:
                 related,
                 location,
             )
-        if unresolved_parent:
-            self.require_gap((PARENT_GAP,), related, location)
+        if unresolved_parent or fallback_refs:
+            parent_gap = self.require_gap((PARENT_GAP,), related, location)
+            if fallback_refs:
+                fallback_documented &= parent_gap
         if edge.basis == "inferred" and not (identity_inferred or unresolved_parent):
             codes = (
                 (PARENT_GAP, IDENTITY_GAP)
@@ -674,10 +702,33 @@ class Evidence:
                     location,
                     "Edge contradicts the child node's ancestry.",
                 )
-        ancestry_backed = valid_refs and (
-            edge.basis == "inferred" or not (identity_inferred or unresolved_parent)
+        ancestry_backed = (
+            valid_refs
+            and fallback_documented
+            and (
+                edge.basis == "inferred" or not (identity_inferred or unresolved_parent)
+            )
         )
         return valid_refs, ancestry_backed
+
+    def parent_lifetime_conflict(self, child: str, parent: str) -> bool:
+        child_node, parent_node = self.nodes.get(child), self.nodes.get(parent)
+        if (
+            child_node is None
+            or parent_node is None
+            or child_node.placeholder
+            or parent_node.placeholder
+            or {child, parent} & self.conflicted_processes
+        ):
+            return False
+        child_start, _ = process_times(child_node, self.by_process.get(child, []))
+        parent_start, parent_end = process_times(
+            parent_node, self.by_process.get(parent, [])
+        )
+        return child_start is not None and (
+            (parent_start is not None and child_start < parent_start)
+            or (parent_end is not None and child_start > parent_end)
+        )
 
     def parent_contradicted(self, child: str, parent: str) -> bool:
         node = self.nodes.get(parent)
@@ -711,7 +762,7 @@ class Evidence:
         native = not inferred_identity(event) and not inferred_identity(ancestor)
         same = child == target
         if lineage.relation == "same":
-            return None if same and native else mismatch if native else unknown
+            return None if same else mismatch if native else unknown
         if same:
             return None if lineage.include_self else mismatch if native else unknown
         if lineage.relation == "child_of" and self.parent_contradicted(child, target):
@@ -745,6 +796,28 @@ class Evidence:
         # A complete native path reaching the depth limit without the target
         # disproves the bounded claim. An incomplete chain leaves it unproven.
         return mismatch if native_path and depth else unknown
+
+    def parent_identity_established(
+        self, identity: str, events: list[HostEvent]
+    ) -> bool:
+        if identity in self.conflicted_processes:
+            return False
+        root = identity == self.incident.root_process_instance_id
+        for event in events:
+            parent_id = event.parent_process_instance_id
+            if not parent_id or (root and inferred_identity(event)):
+                continue
+            parent = self.nodes.get(parent_id)
+            if parent is not None:
+                if (
+                    not parent.placeholder
+                    and parent_id not in self.conflicted_processes
+                ):
+                    return True
+            elif root and parent_id not in self.ambiguous_node_ids:
+                # The incident may omit a parent that the sensor observed.
+                return True
+        return False
 
     def audit(self) -> dict[str, object]:
         incident = self.incident
@@ -792,11 +865,7 @@ class Evidence:
                 if event.event_type == "process_start" and not inferred_identity(event)
             ]
             events = self.by_process.get(identity, [])
-            if not any(
-                event.parent_process_instance_id in self.nodes
-                and not self.nodes[event.parent_process_instance_id].placeholder
-                for event in events
-            ):
+            if not self.parent_identity_established(identity, events):
                 uncertain_ancestry.add(identity)
                 self.require_gap(
                     (PARENT_GAP,),
