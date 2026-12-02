@@ -3,6 +3,9 @@
 Roadmap: R3. Implemented so far (R3a): bearer auth, POST /incidents (upsert),
 POST /endpoints/{endpoint_id}/heartbeat, GET /incidents/{incident_id}
 (ServerIncidentView assembled from the tables), GET /incidents (IncidentSummary list).
+R3c: browser sessions for the dashboard (server/auth.py): /auth/login, /auth/logout,
+/auth/session, cookie authentication on /api/v1 as an alternative to the dashboard
+bearer token, CSRF + Origin checks, roles, security headers, optional /ui static files.
 TODO (R3b): commands, response, /endpoints, /network/*, /ti/hashes,
 /stream (SSE), /stats, /export/correlations, /health.
 
@@ -13,7 +16,8 @@ Boundaries (see server/README.md, "Processes"):
 - Response requests: validates and authorizes them, stores them in response_commands,
   and returns. It never executes a gateway command itself.
 
-Run: uvicorn --factory server.api:create_app (needs NEXUS_DB_URL, NEXUS_DASHBOARD_TOKEN).
+Run: uvicorn --factory server.api:create_app (needs NEXUS_DB_URL; see server/README.md
+for HTTPS and the session settings).
 Route handlers are plain `def`: FastAPI runs them in its I/O thread pool, which is only
 used for the blocking database calls.
 """
@@ -25,18 +29,19 @@ import hmac
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import Body, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from pydantic import ValidationError
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import Engine, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from nexus_contracts import Heartbeat, Incident, validate_against_schema
-from server import db
+from server import auth, db
 from server.config import Settings, load_settings
 
 log = logging.getLogger("nexus.api")
@@ -58,10 +63,21 @@ class ApiError(Exception):
         self.details = details or []
 
 
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
 @dataclass(frozen=True)
 class Principal:
-    kind: str  # "endpoint" or "dashboard"
+    kind: str  # "endpoint", "dashboard" (shared bearer token) or "analyst" (session)
     endpoint_id: str | None = None
+    session: auth.SessionInfo | None = None
+
+
+class LoginRequest(BaseModel):
+    """Body of POST /auth/login. Server-only, not a contract object."""
+
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=auth.MAX_PASSWORD_LEN)
 
 
 def hash_token(token: str) -> str:
@@ -93,6 +109,43 @@ def _validate(schema: str, model: type, body: Any) -> Any:
 def authenticate(
     request: Request, authorization: Annotated[str, Header()] = ""
 ) -> Principal:
+    """Bearer header first (the contract, unchanged), else the session cookie.
+
+    A request that carries an Authorization header never falls back to the cookie.
+    Cookie requests that change state must pass the CSRF + Origin check.
+    """
+    if authorization:
+        return _bearer(request, authorization)
+    cookie = request.cookies.get(auth.COOKIE_NAME)
+    if not cookie:
+        raise ApiError(401, "missing or invalid token")
+    settings: Settings = request.app.state.settings
+    engine: Engine = request.app.state.engine
+    with engine.begin() as conn:
+        session = auth.lookup_session(
+            conn, cookie, _now(), timedelta(minutes=settings.session_idle_minutes)
+        )
+    if session is None:
+        raise ApiError(401, "missing or invalid token")
+    if request.method not in SAFE_METHODS:
+        _require_csrf(request, settings, session)
+    return Principal("analyst", session=session)
+
+
+def _require_csrf(
+    request: Request, settings: Settings, session: auth.SessionInfo
+) -> None:
+    if not auth.csrf_ok(
+        session.csrf_token, request.headers.get(auth.CSRF_HEADER)
+    ) or not auth.origin_allowed(
+        request.headers.get("origin"),
+        request.headers.get("referer"),
+        settings.allowed_origins,
+    ):
+        raise ApiError(403, "csrf check failed")
+
+
+def _bearer(request: Request, authorization: str) -> Principal:
     settings: Settings = request.app.state.settings
     engine: Engine = request.app.state.engine
     scheme, _, token = authorization.partition(" ")
@@ -114,6 +167,78 @@ def authenticate(
 
 
 Auth = Annotated[Principal, Depends(authenticate)]
+
+
+def require_reader(principal: Principal) -> None:
+    """Dashboard reads: the shared dashboard token or any logged-in analyst."""
+    if principal.kind not in ("dashboard", "analyst"):
+        raise ApiError(401, "dashboard token required")
+
+
+def require_responder(principal: Principal) -> None:
+    """Pin and response actions (R5/R8): dashboard token or a 'responder' analyst."""
+    require_reader(principal)
+    if principal.kind == "analyst" and (
+        principal.session is None or principal.session.role != "responder"
+    ):
+        raise ApiError(403, "forbidden")
+
+
+def requested_by(principal: Principal) -> str:
+    """ResponseCommand.requested_by for a manual action ('user:<name>' per schema)."""
+    if principal.kind == "analyst" and principal.session is not None:
+        return f"user:{principal.session.username}"
+    return "user:dashboard-token"
+
+
+def _session_body(session: auth.SessionInfo) -> dict[str, Any]:
+    return {
+        "username": session.username,
+        "role": session.role,
+        "csrf_token": session.csrf_token,
+        "expires_utc": db.iso_utc(session.expires_utc),
+    }
+
+
+class SecurityHeaders:
+    """Plain ASGI middleware (keeps streaming responses such as SSE intact)."""
+
+    BASE = (
+        (b"x-content-type-options", b"nosniff"),
+        (b"referrer-policy", b"no-referrer"),
+        (b"x-frame-options", b"DENY"),
+        (
+            b"content-security-policy",
+            (
+                b"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                b"form-action 'self'"
+            ),
+        ),
+    )
+
+    def __init__(self, app: Any, hsts: bool) -> None:
+        self.app = app
+        self.hsts = hsts
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path: str = scope["path"]
+        no_store = path.startswith((PREFIX, "/auth"))
+
+        async def _send(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.extend(self.BASE)
+                if self.hsts:
+                    headers.append((b"strict-transport-security", b"max-age=31536000"))
+                if no_store:
+                    headers.append((b"cache-control", b"no-store"))
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, _send)
 
 
 def create_app(
@@ -145,9 +270,64 @@ def create_app(
         if principal.kind != "endpoint" or principal.endpoint_id != endpoint_id:
             raise ApiError(401, "token is not valid for this endpoint")
 
-    def require_dashboard(principal: Principal) -> None:
-        if principal.kind != "dashboard":
-            raise ApiError(401, "dashboard token required")
+    app.add_middleware(SecurityHeaders, hsts=settings.tls_enabled)
+    lifetime = timedelta(hours=settings.session_max_hours)
+
+    # ---------- browser session layer (R3c, outside the /api/v1 contract) ----------
+    @app.post("/auth/login")
+    def login(request: Request, body: JsonBody) -> JSONResponse:
+        if not auth.origin_allowed(
+            request.headers.get("origin"),
+            request.headers.get("referer"),
+            settings.allowed_origins,
+        ):
+            raise ApiError(403, "csrf check failed")
+        try:
+            creds = LoginRequest.model_validate(body)
+        except ValidationError as exc:
+            raise ApiError(
+                400, "bad request", ["username and password required"]
+            ) from exc
+        with engine.begin() as conn:
+            result = auth.login(conn, creds.username, creds.password, _now(), lifetime)
+        user = creds.username.strip().lower()
+        if result is None:
+            log.warning("login failed", extra={"fields": {"analyst": user}})
+            raise ApiError(401, "invalid credentials")
+        token, session = result
+        log.info("login", extra={"fields": {"analyst": session.username}})
+        response = JSONResponse(content=_session_body(session))
+        response.set_cookie(
+            auth.COOKIE_NAME,
+            token,
+            max_age=int(lifetime.total_seconds()),
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="strict",
+        )
+        return response
+
+    @app.post("/auth/logout")
+    def logout(request: Request, principal: Auth) -> Response:
+        if principal.kind != "analyst" or principal.session is None:
+            raise ApiError(401, "missing or invalid token")
+        with engine.begin() as conn:
+            auth.revoke_session(conn, request.cookies[auth.COOKIE_NAME], _now())
+        log.info("logout", extra={"fields": {"analyst": principal.session.username}})
+        response = Response(status_code=204)
+        response.delete_cookie(
+            auth.COOKIE_NAME, path="/", secure=True, httponly=True, samesite="strict"
+        )
+        return response
+
+    @app.get("/auth/session")
+    def current_session(principal: Auth) -> dict[str, Any]:
+        if principal.kind != "analyst" or principal.session is None:
+            raise ApiError(401, "missing or invalid token")
+        return _session_body(principal.session)
+
+    _mount_dashboard(app, settings.dashboard_dist)
 
     @app.post(f"{PREFIX}/incidents")
     def upsert_incident(body: JsonBody, principal: Auth) -> dict[str, Any]:
@@ -219,7 +399,7 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=500)] = 50,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> dict[str, Any]:
-        require_dashboard(principal)
+        require_reader(principal)
         t = db.incidents
         where = []
         if status is not None:
@@ -255,7 +435,7 @@ def create_app(
 
     @app.get(f"{PREFIX}/incidents/{{incident_id}}")
     def get_incident(incident_id: str, principal: Auth) -> JSONResponse:
-        require_dashboard(principal)
+        require_reader(principal)
         with engine.connect() as conn:
             view = assemble_view(conn, incident_id)
         if view is None:
@@ -263,6 +443,28 @@ def create_app(
         return JSONResponse(content=view)
 
     return app
+
+
+def _mount_dashboard(app: FastAPI, dist: str | None) -> None:
+    """Serve the built SPA at /ui (same origin as /api/v1), with history fallback:
+    an unknown path without a file extension gets index.html."""
+    if not dist or not Path(dist).is_dir():
+        return
+    root = Path(dist).resolve()
+    index = root / "index.html"
+
+    @app.get("/ui", include_in_schema=False)
+    def ui_root() -> RedirectResponse:
+        return RedirectResponse("/ui/", status_code=308)
+
+    @app.get("/ui/{path:path}", include_in_schema=False)
+    def ui_file(path: str) -> Response:
+        target = (root / path).resolve()
+        if target.is_relative_to(root) and target.is_file():
+            return FileResponse(target)
+        if "." not in Path(path).name and index.is_file():
+            return FileResponse(index)
+        raise ApiError(404, "not found")
 
 
 def _store_incident(engine: Engine, document: dict[str, Any], inc: Incident) -> str:
