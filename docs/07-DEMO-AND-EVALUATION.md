@@ -51,7 +51,8 @@ Principle: every number comes from a script and a manifest, never from eyeballin
 
 ### 2.8 Evidence integrity (the originality claim, measured)
 - 100 % of relationship edges carry ≥ 1 evidence_event_id that exists in `evidence[]` (automated check).
-- Every incident with a placeholder or fallback identity carries `IDENTITY_INFERRED`/`PARENT_NOT_OBSERVED` and `confidence ≤ medium` (automated check).
+- Every incident with a placeholder or fallback identity carries `IDENTITY_INFERRED`/`PARENT_NOT_OBSERVED` and `confidence ≤ medium` (automated check). "In the incident" means a placeholder process in `process_nodes` or an evidence event with a non-native `identity_resolution`, anywhere, not only on the matched path. A root's own unobserved parent needs the gap but does not lower confidence by itself; `low` follows `docs/02` §4.7 and is also within the bound.
+- Evidence-backed parent chains are verified independently from the published `relationships` and the rule definition, never from a node's `parent_process_instance_id`: a link without supporting evidence is unverifiable, a link contradicted by included evidence is flagged. Edge precision must be read together with expected-edge coverage and the unverifiable counts, because omitting an unsupported edge can raise precision.
 - Every Windows incident with file evidence carries `FILE_READ_NOT_OBSERVABLE_ON_WINDOWS`.
 
 ## 3. Report table templates

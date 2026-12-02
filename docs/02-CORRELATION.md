@@ -25,6 +25,7 @@ Rules:
 - `process_exit` closes a node (`end_time`); closed nodes are retained for `retention_seconds` (600) so late events (flows, exits of children) still attach.
 - Unknown parent → create a **placeholder node** (`binary: "<unknown>"`, `placeholder: true`) and record a `gap` ("parent process not observed; agent started after it").
 - Windows, sensor-filtered starts: on the laptop dev profile Sysmon logs EID 1 only for lab-related processes, so EID 3/11/22/26 can name a ProcessGuid that has no node. The adapter creates a placeholder node for it (`binary` from `Image`, `identity_resolution="placeholder"`); the incident gets `PARENT_NOT_OBSERVED`/`IDENTITY_INFERRED` and confidence at most `medium`. A `process_exit` for an unknown `process_instance_id` is ignored.
+- A parent PID of 0 (or any non-positive `ppid`) means **unknown**: it is neither proof that a process has no parent nor a contradictory observation. A root with no parent identity always gets `PARENT_NOT_OBSERVED`.
 - Agent start: Tetragon reports pre-existing processes with `flags: procFS`; Sysmon does not. The Windows adapter seeds the graph from `psutil.process_iter()` with `placeholder: true` so parents of later events resolve (basis `inferred`).
 
 ## 2. Endpoint graph
@@ -61,7 +62,7 @@ class ProcessGraph:
 ```
 
 Edge semantics (all `observed` unless stated):
-- `PARENT_OF(parent → child)` from `process_start.parent_process_instance_id`.
+- `PARENT_OF(parent → child)` from `process_start.parent_process_instance_id`. It is `observed` only when the child's own included `process_start` names the parent, both identities are native (neither is a placeholder or a fallback) and no included event of the child names another parent. A native non-start event of the child that names the parent supports an `inferred` edge (with a gap), never an `observed` one. A parent link no included event names is omitted with a gap, and the node's `parent_process_instance_id` may still hold the graph's value, which alone does not verify a lineage.
 - `ACCESSED_FILE(process → file)` from `file_access`.
 - `CONNECTED_TO(process → remote endpoint)` from `network_connect`.
 - `RESOLVED(process → domain)` from `dns_query`.
@@ -94,7 +95,11 @@ Input: `RuleMatch{rule, bindings: {step: event_id}, root: process_instance_id}`.
 4. **Relationships** from §2 for the process set; each carries `evidence_event_ids` and `basis`.
 5. **Connections** = one entry per `network_connect` event in evidence (5-tuple, direction, `first_seen_utc`, `process_instance_id`, `evidence_event_ids`).
 6. **technique_ids** = union of `rule.technique_ids` for all matched rules (never guessed per event).
-7. **severity** = max over matched rules; **confidence** = `high` if all steps observed with `basis: observed`, `medium` if any `inferred` identity resolution/placeholder is on the path, `low` if a `gap` affects a matched step.
+7. **severity** = max over matched rules; **confidence**, decided in this order, `low` first:
+   - `low`: a lineage the rule requires (`child_of`, `descendant_of`) cannot be established from the published `PARENT_OF` relationships, because a link on the path from the bound process to the `of` process is omitted (no included event names the parent) or contradicted by an included event of the child. The engine verified the lineage on its graph, so this is a valid detection the incident cannot prove, not an invalid one. Not decided yet, and therefore not emitted: whether identity doubt on a bound event directly affects a matched step (a `same` lineage, a threshold's counting process).
+   - `medium`: any placeholder process or non-native identity anywhere in the incident (`docs/07` §2.8), or an omitted, contradicted, placeholder or non-start-supported parent link on the matched path (the root, the bound processes and the chains between them).
+   - `high`: otherwise. The root's own unobserved parent (a placeholder, a missing node, or no parent identity) needs a `PARENT_NOT_OBSERVED` gap but does not lower confidence by itself.
+   - Threshold witness truncation reports `EVIDENCE_TRUNCATED` without lowering confidence: the engine keeps at least `min_distinct` witnesses. A match that binds fewer cannot prove its threshold and is refused, never published at a lower confidence. Single and threshold rules have no lineage, so they are never `low` under this rule.
 8. **gaps** = structured list (`code`, `message`), e.g., `PARENT_NOT_OBSERVED`, `FILE_READ_NOT_OBSERVABLE_ON_WINDOWS`, `EVIDENCE_TRUNCATED`, `IDENTITY_INFERRED`.
 9. **local_response** = `{action, status, dry_run, result_ref}` if the rule declared a response.
 10. Serialize → validate against `incident.schema.json` → SQLite → outbox.
