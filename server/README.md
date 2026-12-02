@@ -64,8 +64,15 @@ The DB tests run only if the database name in `NEXUS_TEST_DB_URL` contains `test
 
 `test_api.py` posts `incident_linux_l1.json` and `heartbeat_example.json`, and rebuilds `server_incident_view_linux_l1.json` from table rows, then checks the result equals the fixture (except `enrichment`, TODO R7) and validates against `server_incident_view.schema.json` and the Pydantic model.
 
+`test_registry.py` feeds synthetic `conntrack -E -o timestamp,extended` lines (TCP NEW/DESTROY of scenario L1, UDP, ICMP, IPv6, garbage) through the parser, checks each row validates as `GatewayConnection`, that NEW + DESTROY of L1 rebuild `gateway_connection_example.json` (except the id and `flow_ids`), and, with a test DB, the insert, NOTIFY, close, replay idempotency and port reuse.
+
+Replay your own conntrack lines into the database without a lab:
+```bash
+NEXUS_DB_URL=... python -m server.registry --conntrack-file lines.txt
+```
+
 ## Run against mock server
 TODO (R3+).
 
 ## Run in the lab
-TODO (R9).
+TODO (R9). Registry only, on the gateway: `NEXUS_DB_URL=... python -m server.registry` (needs `CAP_NET_ADMIN` for `conntrack -E`; runs `conntrack` with a fixed argument list and restarts it when it exits).
