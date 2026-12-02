@@ -780,13 +780,27 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
   graph saw with a non-native identity when that start event is not included; the stored value also makes its parent and
   activity edges `inferred`), `FILE_READ_NOT_OBSERVABLE_ON_WINDOWS` (Windows, only when file evidence is included),
   `EVIDENCE_TRUNCATED`, `PROCESS_SET_TRUNCATED`, and `OTHER` for historical ancestry notes and omitted connections.
-* **Confidence:** `medium` when any process in the incident is a placeholder or any included event has a non-native
-  identity (`docs/07` §2.8 applies to the whole incident), or when a missing, placeholder, omitted, contradicted or
-  non-start-supported parent concerns the root, a bound process or the path between them; `high` otherwise. The root's
-  own unobserved parent only adds a gap. No A4a case yields `low` (its definition is an open cross-component decision).
-  Truncation does not lower confidence by itself, but it can indirectly: dropping the event that supported a link on the
-  matched path (for example the start of a process between the root and a bound process) leaves that link omitted or
-  `inferred`, which is path ancestry doubt.
+* **Confidence** (agreed with the M7 owner; decided in this order):
+
+  | Level | Condition |
+  |---|---|
+  | `low` | A lineage the rule **requires** cannot be established from the published `PARENT_OF` relationships. This covers a sequence step with `child_of` or `descendant_of`: following published links upward from the bound process of the step does not reach the process of its `of` step within the allowed generations, because a link is **omitted** (no included event names the parent) or **contradicted** (an included event of the child names another parent or a different positive parent PID). |
+  | `medium` | Any placeholder process or non-native identity **anywhere** in the incident (`docs/07` §2.8), or an omitted, contradicted, placeholder or non-start-supported parent link on the matched path (the root, the bound processes and the chains between them). |
+  | `high` | Otherwise. The root's own unobserved parent (placeholder, missing node, or no parent identity) needs its gap but does not lower confidence by itself. |
+
+  * An inferred but evidence-backed link does **not** break a required lineage (that is `medium`). `same` lineages,
+    single rules and threshold rules never give `low`. The check uses only the published incident and the rule
+    definition, so M7 can repeat it without the graph. The engine verified the lineage on its graph: `low` marks a
+    valid detection the incident cannot prove, not an invalid one.
+  * Threshold witness truncation reports `EVIDENCE_TRUNCATED` and does not lower confidence: the engine keeps at least
+    `min_distinct` witnesses. A match that binds fewer cannot prove its threshold and is refused as unrepresentable.
+  * Truncation can indirectly lower confidence: dropping the event that supported a link on the matched path leaves it
+    omitted or `inferred`, and `low` if the rule requires it.
+  * **Deferred, not emitted:** whether identity doubt on a bound event that directly decides a `same` lineage or a
+    threshold's counting process should be `low`. Today it is `medium`.
+  * **Parent PID:** only a positive `ppid` observes anything. 0 means unknown (the graph's own marker; nothing in the
+    adapters or contracts says a sensor's 0 means "no parent") and a negative value is not a PID: neither contradicts a
+    parent. A conflicting parent instance id, or a different positive PID, does.
 * **`local_response`:** `{action: none, status: not_requested}`, or, for a rule that requests a response,
   `{action: terminate_process, status: not_requested, target_process_instance_id, detail}` where `detail` says nothing
   was submitted or executed. A4a never reports `dry_run`, `executed`, `denied` or `failed`.
@@ -913,8 +927,9 @@ run-to-run noise. Whole-agent memory must still be measured in A8.
   (the contract's only ancestry code) can be read that way.
 * **`parent_process_instance_id` can state more than the relationships do.** A process node keeps the process graph's
   parent id even when its `PARENT_OF` link is omitted for lack of evidence, and the root can have been chosen through
-  such a link. The contract does not say what the field asserts or give it a basis; consumers must read the
-  `PARENT_NOT_OBSERVED` gap and the relationships. Needs a contract decision.
+  such a link. The contract does not say what the field asserts or give it a basis. Agreed reading: the field alone
+  never verifies a lineage; consumers (M7 included) verify lineage from the published `relationships`, and a link
+  without supporting evidence is unverifiable. Whether the contract should give the field a basis is still open.
 * A parent link is supported only by the incident's own evidence. A cached event outside the context window is not
   added to support it.
 * A match whose document cannot be published faithfully is refused, not repaired, and its detection is lost to the

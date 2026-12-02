@@ -1550,7 +1550,8 @@ def test_a_link_from_a_seeded_placeholder_parent_is_inferred_and_keeps_its_evide
     assert edge["evidence_event_ids"] == [events[2].event_id]          # bash's own start, which names the parent
     assert len(parent_gaps(doc, "mid", "bash")) == 1
     assert ("IDENTITY_INFERRED", [f"{LIN}:mid"]) in [(g["code"], g["related"]) for g in doc["gaps"]]
-    assert doc["confidence"] == "medium"
+    # py -> mid has no evidence (seeded start only), so the shell's required descent from the interpreter is unproven
+    assert ("py", "mid") not in parent_edges(doc) and doc["confidence"] == "low"
     check(doc)
 
 
@@ -1594,7 +1595,7 @@ def test_a_link_without_an_included_supporting_event_is_omitted_with_a_gap(shipp
     assert [r["type"] for r in doc["relationships"] if r["from"] == f"{LIN}:cat"] == ["ACCESSED_FILE"]
     node = next(n for n in doc["process_nodes"] if n["process_instance_id"] == f"{LIN}:cat")
     assert node["parent_process_instance_id"] == f"{LIN}:bash"          # the graph's claim is kept (see the README)
-    assert doc["confidence"] == "medium"        # cat is bound: its omitted link is ancestry doubt on the matched path
+    assert doc["confidence"] == "low"           # the read step must descend from the shell: required lineage unproven
 
 
 def test_a_link_named_only_by_a_non_start_event_is_inferred_with_a_gap(shipped):
@@ -1723,7 +1724,245 @@ def test_conflicting_parent_observations_are_not_hidden(shipped, conflict):
     assert edge["basis"] == "inferred" and "disagree about its parent" in edge["note"]
     assert edge["evidence_event_ids"] == [events[2].event_id]          # the start still names bash
     assert any(g["code"] == "PARENT_NOT_OBSERVED" and "disagree" in g["message"] for g in doc["gaps"])
+    assert doc["confidence"] == "low"           # the read step must descend from the shell: the link is disputed
+
+
+def cat_read(**extra: Any) -> HostEvent:
+    return lin("file_access", "cat", 2.1, binary=CAT, file={"path": "/lab/protected/confidential.txt", "operation": "read"},
+               **{"parent": "bash", **extra})
+
+
+@pytest.mark.parametrize("ppid", [None, 0, -1])
+def test_an_unknown_parent_pid_is_not_a_contradiction(shipped, ppid):
+    """Parent PID 0 means unknown here (the graph's own marker, and no source establishes that it means no parent), a
+    negative value is not a PID, and a missing one says nothing: none of them contradicts the parent id of the start."""
+    events = l1()
+    events[3] = cat_read() if ppid is None else cat_read(ppid=ppid)
+    pipe = Pipe(shipped)
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    edge = parent_edges(doc)[("bash", "cat")]
+    assert edge["basis"] == "observed" and edge["evidence_event_ids"] == [events[2].event_id]
+    assert not any("disagree" in g["message"] for g in doc["gaps"])
+    assert doc["confidence"] == "high"
+
+
+def test_a_parent_pid_equal_to_the_parents_is_not_a_contradiction(shipped):
+    events = l1()
+    bash_pid = events[1].pid
+    events[3] = cat_read(ppid=bash_pid)
+    pipe = Pipe(shipped)
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    assert parent_edges(doc)[("bash", "cat")]["basis"] == "observed"
+    assert not any("disagree" in g["message"] for g in doc["gaps"])
+
+
+@pytest.mark.parametrize("ppid", [None, 0, 9999])
+def test_a_conflicting_parent_instance_is_a_contradiction_whatever_the_parent_pid(shipped, ppid):
+    events = l1()
+    events[3] = cat_read(parent="other") if ppid is None else cat_read(parent="other", ppid=ppid)
+    pipe = Pipe(shipped)
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    edge = parent_edges(doc)[("bash", "cat")]
+    assert edge["basis"] == "inferred" and "disagree about its parent" in edge["note"]
+    assert any(g["code"] == "PARENT_NOT_OBSERVED" and "disagree" in g["message"] for g in doc["gaps"])
+
+
+def test_the_roots_own_unknown_ancestry_gap_is_unchanged_by_the_pid_rule(shipped):
+    for ppid in (None, 0, 4321):
+        extra = {} if ppid is None else {"ppid": ppid}
+        pipe = Pipe(shipped)
+        pipe.feed(lin("process_start", "bin", 0, binary=LAB_BIN, **extra), lin("network_connect", "bin", 1, binary=LAB_BIN, **extra))
+        (gap,) = pipe.only_document()["gaps"]
+        assert gap["code"] == "PARENT_NOT_OBSERVED" and "is unknown" in gap["message"]
+
+
+# ================================================================== required rule lineage and low confidence
+def test_a_required_lineage_link_without_evidence_is_low(shipped):
+    """The read step must descend from the shell (docs: NX-LIN-001). cat's start left the cache and no other cat event
+    names a parent, so the published relationships cannot establish bash -> cat."""
+    graph = ProcessGraph(max_events=3)
+    events = l1()
+    events[3] = cat_read(parent=None)
+    pipe = Pipe(shipped, graph=graph)
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    assert ("bash", "cat") not in parent_edges(doc)
+    (gap,) = [g for g in doc["gaps"] if "required lineage" in g["message"]]
+    assert gap["code"] == "PARENT_NOT_OBSERVED" and gap["related"] == [f"{LIN}:cat", f"{LIN}:bash"]
+    assert "step read" in gap["message"] and "descendant_of shell" in gap["message"]
+    assert doc["confidence"] == "low"
+
+
+def test_a_required_lineage_through_a_seeded_parent_without_a_link_is_low(shipped):
+    """shell must descend from interp within 2 generations: py -> mid -> bash. mid is known only from its seeded start,
+    so py -> mid has no evidence, and the chain cannot be established although the engine followed the graph."""
+    pipe = Pipe(shipped)
+    pipe.feed(*l1_through(mid_start(**SEEDED)))
+    doc = pipe.only_document()
+    check(doc)
+    assert ("py", "mid") not in parent_edges(doc) and parent_edges(doc)[("mid", "bash")]["basis"] == "inferred"
+    (gap,) = [g for g in doc["gaps"] if "required lineage" in g["message"]]
+    assert gap["related"] == [f"{LIN}:bash", f"{LIN}:py"] and "step shell" in gap["message"]
+    assert doc["confidence"] == "low"
+
+
+def test_a_contradicted_required_lineage_link_is_low(shipped):
+    events = l1()
+    events[3] = cat_read(parent="other")
+    pipe = Pipe(shipped)
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    assert parent_edges(doc)[("bash", "cat")]["basis"] == "inferred"
+    assert any("required lineage" in g["message"] for g in doc["gaps"])
+    assert doc["confidence"] == "low"
+
+
+def child_of_rule(tmp_path) -> Any:
+    """NX-LIN-001 with the shell required to be a direct child of the interpreter (one generation)."""
+    data = yaml.safe_load((RULES / "NX-LIN-001.yaml").read_text(encoding="utf-8"))
+    data["steps"][1]["lineage"] = {"relation": "child_of", "of": "interp"}
+    path = tmp_path / "NX-LIN-001.yaml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return load_rule(path)
+
+
+@pytest.mark.parametrize("contradicted", [False, True])
+def test_a_child_of_lineage_needs_its_one_published_link(shipped, tmp_path, contradicted):
+    events = l1()
+    if contradicted:       # a later bash event names another parent: the py -> bash link is disputed
+        events.insert(2, lin("dns_query", "bash", 1.5, parent="other", binary=BASH, dns={"query": "lab.local"}))
+    pipe = Pipe([child_of_rule(tmp_path)])
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    assert doc["rule_matches"][0]["rule_id"] == "NX-LIN-001"
+    assert (parent_edges(doc)[("py", "bash")]["basis"] == "inferred") == contradicted
+    assert any("required lineage of step shell (child_of interp)" in g["message"] for g in doc["gaps"]) == contradicted
+    assert doc["confidence"] == ("low" if contradicted else "high")
+
+
+def test_a_step_bound_to_the_ancestor_itself_needs_no_link(shipped):
+    """The read step is descendant_of the shell with include_self: bash may read the canary itself."""
+    events = [lin("process_start", "py", 0, parent="login", binary=PY), lin("process_start", "bash", 1, parent="py", binary=BASH),
+              lin("file_access", "bash", 1.5, parent="py", binary=BASH, file={"path": "/lab/protected/confidential.txt", "operation": "read"}),
+              lin("process_start", "curl", 3, parent="bash", binary=CURL), lin("network_connect", "curl", 4, parent="bash", binary=CURL)]
+    pipe = Pipe(shipped)
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    assert doc["rule_matches"][0]["rule_id"] == "NX-LIN-001" and doc["rule_matches"][0]["bindings"]["read"] == events[2].event_id
+    assert not any("required lineage" in g["message"] for g in doc["gaps"]) and doc["confidence"] == "high"
+
+
+def test_an_evidence_backed_required_lineage_with_inferred_links_is_medium_not_low(shipped):
+    """cat's start left the cache; a native file event names bash. The link is inferred (not from a start) but it is
+    evidence-backed, so the lineage is established with doubt: medium, and no lineage gap."""
+    pipe = Pipe(shipped, graph=ProcessGraph(max_events=3))
+    pipe.feed(*l1())
+    doc = pipe.only_document()
+    check(doc)
+    assert parent_edges(doc)[("bash", "cat")]["basis"] == "inferred"
+    assert not any("required lineage" in g["message"] for g in doc["gaps"])
     assert doc["confidence"] == "medium"
+
+
+def test_a_lineage_that_rests_on_a_placeholder_link_is_established_with_doubt(shipped):
+    """mid is a placeholder created from its own event, which names py: py -> mid is inferred but present."""
+    hidden = lin("dns_query", "mid", 0.5, parent="py", binary="<unknown>", dns={"query": "lab.local"})
+    pipe = Pipe(shipped)
+    pipe.feed(*l1_through(hidden))
+    doc = pipe.only_document()
+    assert {k: v["basis"] for k, v in parent_edges(doc).items() if k[1] in ("mid", "bash")} == {
+        ("py", "mid"): "inferred", ("mid", "bash"): "inferred"}
+    assert doc["confidence"] == "medium"
+
+
+def test_an_identity_doubt_on_a_bound_step_or_a_same_lineage_is_medium_not_low(shipped):
+    """Deferred (README, open decisions): whether this should ever be low. Today only the lineage is audited."""
+    pipe = Pipe(shipped)
+    pipe.feed(lin("process_start", "login", -1, binary=SYSTEMD), lin("process_start", "bin", 0, parent="login", binary=LAB_BIN),
+              lin("network_connect", "bin", 1, parent="login", binary=LAB_BIN, attributes=FALLBACK))
+    doc = pipe.only_document()
+    assert doc["rule_matches"][0]["rule_id"] == "NX-LIN-003"
+    assert any(g["code"] == "IDENTITY_INFERRED" for g in doc["gaps"]) and doc["confidence"] == "medium"
+    pipe = Pipe(shipped)
+    pipe.feed(*l1(net=FALLBACK))
+    assert pipe.only_document()["confidence"] == "medium"
+
+
+def test_single_and_threshold_rules_have_no_lineage_to_lose(shipped):
+    pipe = Pipe(shipped, WIN)
+    pipe.feed(win("process_start", "lab", 1, parent="gone", binary="C:\\Lab\\bin\\lab-test.exe"))
+    doc = pipe.only_document()
+    assert doc["rule_matches"][0]["rule_id"] == "NX-WIN-002" and doc["confidence"] == "high"    # the root's own parent
+    pipe = Pipe(shipped, WIN)
+    pipe.feed(win("process_start", "lab", 1, parent="gone", binary="C:\\Lab\\bin\\lab-test.exe", attributes=FALLBACK))
+    doc = pipe.only_document()
+    assert doc["rule_matches"][0]["rule_id"] == "NX-WIN-002" and doc["confidence"] == "medium"   # incident-wide cap
+    pipe = Pipe(shipped, strict=False)
+    pipe.feed(lin("process_start", "sh", 0, binary=BASH), lin("process_start", "scan", 0.5, parent="sh", binary=PY), *scan(1, 15))
+    assert pipe.only_document()["confidence"] == "high"
+
+
+def threshold_chain(shipped, *, min_distinct: int, tmp_path=None, odd_parent: bool = False):
+    """sh -> mid -> scan, where scan connects to many ports (a threshold rule has no lineage to require)."""
+    rule, limits = shipped, None
+    if tmp_path is not None:
+        data = yaml.safe_load((RULES / "NX-LIN-002.yaml").read_text(encoding="utf-8"))
+        data["threshold"].update(min_distinct=min_distinct, window_seconds=60)
+        (tmp_path / "NX-LIN-002.yaml").write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        rule, limits = [load_rule(tmp_path / "NX-LIN-002.yaml")], EngineLimits(max_values_per_key=200)
+    head = [lin("process_start", "sh", 0, binary=BASH), lin("process_start", "mid", 0.2, parent="sh", binary="/usr/bin/make"),
+            lin("process_start", "scan", 0.4, parent="mid", binary=PY)]
+    ports = [lin("network_connect", "scan", 1 + 0.01 * i, parent="other" if odd_parent and i == 3 else "mid", binary=PY,
+                 network={"src_port": 30000 + i, "dst_port": 1000 + i}) for i in range(min_distinct)]
+    pipe = Pipe(rule, engine_limits=limits)
+    pipe.feed(*head, *ports)
+    doc = pipe.only_document()
+    check(doc)
+    assert doc["rule_matches"][0]["rule_id"] == "NX-LIN-002" and doc["root_process_instance_id"] == f"{LIN}:sh"
+    return doc
+
+
+def test_an_omitted_path_link_that_no_rule_requires_is_medium_not_low(shipped, tmp_path):
+    """198 bound witnesses leave room for the starts of sh and scan only: mid's start is dropped, so sh -> mid has no
+    evidence while mid -> scan (scan's start names mid) is observed. A threshold rule requires no lineage."""
+    doc = threshold_chain(shipped, min_distinct=198, tmp_path=tmp_path)
+    assert ("sh", "mid") not in parent_edges(doc) and parent_edges(doc)[("mid", "scan")]["basis"] == "observed"
+    assert "EVIDENCE_TRUNCATED" in gap_codes(doc) and len(parent_gaps(doc, "sh", "mid")) == 1
+    assert not any("required lineage" in g["message"] for g in doc["gaps"])
+    assert doc["confidence"] == "medium"
+
+
+def test_a_contradicted_path_link_that_no_rule_requires_is_medium_not_low(shipped):
+    doc = threshold_chain(shipped, min_distinct=15, odd_parent=True)
+    assert parent_edges(doc)[("mid", "scan")]["basis"] == "inferred"
+    assert any(g["code"] == "PARENT_NOT_OBSERVED" and "disagree" in g["message"] for g in doc["gaps"])
+    assert not any("required lineage" in g["message"] for g in doc["gaps"])
+    assert doc["confidence"] == "medium"
+
+
+def test_threshold_witnesses_below_the_minimum_are_an_invalid_detection(shipped):
+    """Truncation can cut witnesses, never below min_distinct (startup check). A match that binds fewer than the
+    minimum cannot prove its threshold: it is refused, not published with a lower confidence."""
+    pipe = Pipe(shipped)
+    events = [lin("process_start", "sh", 0, binary=BASH), lin("process_start", "scan", 0.5, parent="sh", binary=PY), *scan(1, 15)]
+    pipe.feed(*events[:-1])
+    pipe.graph.apply(events[-1])
+    result = pipe.engine.evaluate(pipe.graph, events[-1])
+    (match,) = result.matches
+    keep = [step for step in match.bindings if match.bindings[step] != match.trigger_event_id][:13] + [
+        next(step for step in match.bindings if match.bindings[step] == match.trigger_event_id)]
+    partial = dataclasses.replace(match, bindings={k: match.bindings[k] for k in keep}, events={k: match.events[k] for k in keep})
+    with pytest.raises(IncidentBuilderError, match="fewer than min_distinct"):
+        pipe.builder.process(pipe.graph, events[-1], EngineResult(matches=(partial,)))
+    assert pipe.builder.incident_ids() == ()
 
 
 def test_an_omitted_link_outside_the_matched_path_leaves_confidence_high(shipped):

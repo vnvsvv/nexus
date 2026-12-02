@@ -102,14 +102,26 @@ Gaps and confidence
       ``parent_process_instance_id`` from its own tables on events whose sensor record carries no parent (for example
       Sysmon events other than EID 1) would still make such inferred links look sensor-stated: adapters must leave it
       unset when the sensor did not report it.
-    * Confidence: ``medium`` when any process in the incident is a placeholder or any included event has a non-native
-      identity (docs/07 section 2.8, anywhere in the incident), or when a missing, placeholder, omitted, contradicted
-      or non-start-supported parent concerns the root, a bound process or a path between them (the root's OWN parent
-      is outside that path and only adds a gap); otherwise ``high``. No A4a condition yields ``low`` (its definition is
-      an open cross-component decision). Truncation does not lower confidence by itself: what was observed is complete,
-      and the gap says what is not shown. It can do so indirectly: when it removes the event that supported a link on
-      the matched path (for example the start of a process between the root and a bound process), that link is
-      omitted or inferred, which is path ancestry doubt.
+    * Parent PID: only a positive ``ppid`` observes anything. 0 is the graph's own "unknown" marker and no source
+      establishes that a sensor's 0 means "no parent"; a negative value is not a PID. Neither is a contradictory
+      observation of the parent (a conflicting parent instance id or a different positive PID still is).
+    * Confidence (agreed with the M7 owner; decided in this order):
+      ``low`` when a lineage the rule REQUIRES (a sequence step with ``child_of`` or ``descendant_of``) cannot be
+      established from the published ``PARENT_OF`` relationships: following them upward from the bound process of the
+      step does not reach the process of its ``of`` step within the allowed generations, because a link is omitted or
+      contradicted by an included event of the child. The engine verified the lineage on its graph, so this is a valid
+      detection the incident cannot prove, not an invalid one; the check needs only the published incident and the rule
+      definition. An inferred but evidence-backed link does not break the chain. ``same`` lineages, single rules and
+      threshold rules never give ``low``. DEFERRED, not emitted: identity doubt on a bound event that directly decides
+      a ``same`` lineage or a threshold's counting process (undecided whether it should be ``low``).
+      ``medium`` when any process in the incident is a placeholder or any included event has a non-native identity
+      (docs/07 section 2.8, anywhere in the incident), or when a missing, placeholder, omitted, contradicted or
+      non-start-supported parent concerns the root, a bound process or a path between them (the root's OWN parent is
+      outside that path and only adds a gap); otherwise ``high``. Truncation does not lower confidence by itself:
+      what was observed is complete, and the gap says what is not shown. It can do so indirectly: when it removes the
+      event that supported a link on the matched path, that link is omitted or inferred (and ``low`` if the rule
+      requires it). A threshold match that binds fewer than ``min_distinct`` values cannot prove its threshold: it is
+      refused as unrepresentable (an invalid detection), never published at a lower confidence.
 
 Integration boundaries (for the caller: A5, A8)
     * Atomicity is the BUILDER's only. When ``process()`` runs, ``graph.apply`` and ``engine.evaluate`` have already
@@ -763,7 +775,8 @@ class IncidentBuilder:
         gaps = _Gaps()
         connections, omitted = self._connections(chosen, gaps)
         self._ancestry_gaps(graph, match, order, nodes, path_set, bound, gaps)
-        relationships = self._relationships(order, nodes, chosen, by_process, path_set, gaps)
+        relationships, contradicted = self._relationships(order, nodes, chosen, by_process, path_set, gaps)
+        lineage_unestablished = self._required_lineage(match, relationships, contradicted, gaps)
         # A placeholder or fallback identity anywhere in the incident caps confidence at medium (docs/07 section 2.8,
         # docs/02 section 1), not only on the matched path.
         for event in chosen:
@@ -794,6 +807,12 @@ class IncidentBuilder:
             gaps.add("EVIDENCE_TRUNCATED",
                      f"{dropped_events} context event(s) not included: an incident holds {MAX_EVIDENCE} events")
         unwitnessed = self._unwitnessed_values(match, bound)
+        if unwitnessed and match.distinct_count - unwitnessed < rule.threshold.min_distinct:
+            # Truncation may cut witnesses of counted values, but the engine's startup check keeps at least
+            # min_distinct of them. Fewer cannot prove the threshold: an invalid detection, never a low-confidence one.
+            raise _Unrepresentable(f"bound events cover {match.distinct_count - unwitnessed} values of "
+                                   f"{rule.threshold.distinct_field}, fewer than min_distinct={rule.threshold.min_distinct}: "
+                                   "the threshold is not established")
         if unwitnessed:
             gaps.add("EVIDENCE_TRUNCATED",
                      f"{unwitnessed} of the {match.distinct_count} counted values of {rule.threshold.distinct_field} have "
@@ -806,7 +825,7 @@ class IncidentBuilder:
             "os": self.os,
             "detected_at_utc": format_utc(match.matched_at),
             "severity": rule.severity,
-            "confidence": "medium" if gaps.lowers_confidence else "high",
+            "confidence": "low" if lineage_unestablished else "medium" if gaps.lowers_confidence else "high",
             "title": rule.title[:200],
             "rule_matches": [match.to_contract().model_dump(mode="json", exclude_none=True)],
             "technique_ids": list(dict.fromkeys(rule.technique_ids)),
@@ -874,6 +893,48 @@ class IncidentBuilder:
             raise _Unrepresentable(f"bound events cover {len(values)} values, more than distinct_count="
                                    f"{match.distinct_count}")
         return match.distinct_count - len(values)
+
+    @staticmethod
+    def _required_lineage(match: EngineMatch, relationships: list[dict[str, Any]], contradicted: set[tuple[str, str]],
+                          gaps: _Gaps) -> bool:
+        """True when a lineage the rule REQUIRES cannot be established from the published relationships.
+
+        A sequence step with ``child_of`` (one generation) or ``descendant_of`` (``max_depth`` generations) holds only
+        if the process of its bound event reaches the process of the ``of`` step by following published ``PARENT_OF``
+        relationships upward. A link that is omitted (no included event names the parent) or contradicted by an
+        included event of the child breaks the chain. An inferred link does not: it is evidence-backed, the doubt is
+        already medium. ``same`` needs no relationship (equal process ids of the two bound events), and single and
+        threshold rules have no lineage. The check uses only the published incident and the rule definition, so an
+        auditor can repeat it without the graph. The engine verified the lineage on the graph, so this is a valid
+        detection whose required condition the incident cannot prove, not an invalid one."""
+        rule = match.rule
+        if rule.kind != "sequence":
+            return False
+        parent_of = {r["to"]: r["from"] for r in relationships if r["type"] == "PARENT_OF"}
+        unestablished = False
+        for step in rule.steps:
+            lineage = step.lineage
+            child_event, of_event = match.events.get(step.name), match.events.get(lineage.of) if lineage else None
+            if lineage is None or lineage.relation == "same" or child_event is None or of_event is None:
+                continue
+            child, target = child_event.process_instance_id, of_event.process_instance_id
+            if child == target:                          # descendant_of with include_self
+                continue
+            current, reached = child, False
+            for _ in range(1 if lineage.relation == "child_of" else lineage.max_depth):
+                parent = parent_of.get(current)
+                if parent is None or (parent, current) in contradicted:
+                    break
+                if parent == target:
+                    reached = True
+                    break
+                current = parent
+            if not reached:
+                unestablished = True
+                gaps.add("PARENT_NOT_OBSERVED", f"required lineage of step {step.name} ({lineage.relation} {lineage.of}) "
+                         f"is not established by the published relationships between {child} and {target}",
+                         [child, target], on_path=True)
+        return unestablished
 
     @staticmethod
     def _chain(graph: ProcessGraph, pid: str, stop: set[str]) -> list[GraphNode]:
@@ -951,13 +1012,16 @@ class IncidentBuilder:
 
     @staticmethod
     def _relationships(order: list[str], nodes: Mapping[str, GraphNode], chosen: list[HostEvent],
-                       by_process: Mapping[str, list[HostEvent]], path: set[str], gaps: _Gaps) -> list[dict[str, Any]]:
+                       by_process: Mapping[str, list[HostEvent]], path: set[str],
+                       gaps: _Gaps) -> tuple[list[dict[str, Any]], set[tuple[str, str]]]:
         """Every edge cites at least one included event (docs/07 section 2.8); a parent link that none states is
         omitted and reported as a gap. A PARENT_OF link is observed only when the child's own included process_start
         names the parent (docs/02 section 2), both identities are trustworthy, and no included event of the child
-        contradicts it. Ancestry doubt about a process on the matched path lowers confidence."""
+        contradicts it. Ancestry doubt about a process on the matched path lowers confidence. Also returns the
+        (parent, child) pairs whose link is contradicted by an included event of the child."""
         included = set(order)
         out: list[dict[str, Any]] = []
+        contradicted: set[tuple[str, str]] = set()
         for pid in order:
             node = nodes[pid]
             parent_id = node.parent_process_instance_id
@@ -990,9 +1054,13 @@ class IncidentBuilder:
             elif (parent_resolution := _stored_resolution(parent)) is not None:
                 doubts.append(f"the parent's identity was resolved by {parent_resolution!r}, not natively")
             other_parents = sorted({e.parent_process_instance_id for e in events} - {None, parent_id})
+            # Only a positive parent PID observes anything: 0 is the graph's own "unknown" marker, no source establishes
+            # that a sensor's 0 means "no parent", and a negative value is not a PID (the Linux adapter drops it).
             parent_pid = None if parent.placeholder or parent.pid <= 0 else parent.pid
-            other_ppids = sorted({e.ppid for e in events if e.ppid is not None and parent_pid is not None} - {parent_pid})
+            other_ppids = sorted({e.ppid for e in events if e.ppid is not None and e.ppid > 0 and parent_pid is not None}
+                                 - {parent_pid})
             if other_parents or other_ppids:
+                contradicted.add((parent_id, pid))
                 said = ", ".join([*other_parents, *(f"parent PID {p}" for p in other_ppids)])
                 doubts.append(f"included events of the child disagree about its parent ({said})")
                 gaps.add("PARENT_NOT_OBSERVED", f"included events of {pid} disagree about its parent: {parent_id} "
@@ -1026,7 +1094,7 @@ class IncidentBuilder:
             grouped[key]["evidence_event_ids"].append(event.event_id)
         for item in grouped.values():
             out.append(Relationship(**item).model_dump(mode="json", by_alias=True, exclude_none=True))
-        return out
+        return out, contradicted
 
     @staticmethod
     def _connections(chosen: list[HostEvent], gaps: _Gaps) -> tuple[list[dict[str, Any]], int]:
