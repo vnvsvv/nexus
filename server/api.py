@@ -32,7 +32,7 @@ from fastapi import Body, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from nexus_contracts import Heartbeat, Incident, validate_against_schema
@@ -228,7 +228,14 @@ def create_app(
             where.append(t.c.endpoint_id == endpoint_id)
         if severity is not None:
             where.append(t.c.severity == severity)
-        with engine.connect() as conn:
+        # One read-only REPEATABLE READ snapshot: total and items cannot disagree
+        # when an incident is stored between the statements.
+        with (
+            engine.connect().execution_options(
+                isolation_level="REPEATABLE READ", postgresql_readonly=True
+            ) as conn,
+            conn.begin(),
+        ):
             total = conn.execute(
                 select(func.count()).select_from(t).where(*where)
             ).scalar_one()
@@ -243,7 +250,7 @@ def create_app(
                 .limit(limit)
                 .offset(offset)
             ).all()
-            items = [incident_summary(conn, r) for r in rows]
+            items = incident_summaries(conn, rows)
         return {"items": items, "total": total}
 
     @app.get(f"{PREFIX}/incidents/{{incident_id}}")
@@ -407,40 +414,57 @@ def _flow(row: Any) -> dict[str, Any]:
 CORRELATION_STATES = ("matched", "ambiguous", "pending", "unmatched")
 
 
-def incident_summary(conn: Any, inc: Any) -> dict[str, Any]:
-    """One IncidentSummary (contracts/openapi.yaml) for a row of the incidents table.
+def incident_summaries(conn: Any, rows: list[Any]) -> list[dict[str, Any]]:
+    """IncidentSummary (contracts/openapi.yaml) for a page of incidents rows.
 
-    Fields come from the stored endpoint document; correlation_summary counts the
-    correlation rows of the current version, and ml_suspicious counts the flows that
-    the ML labelled "suspicious" on this incident's matched gateway connections
-    (duplicates of a flow seen on another interface are not counted twice).
+    Fields come from the stored endpoint document. Two grouped statements cover the
+    whole page, whatever its size: correlation_summary counts the current version's
+    correlation rows by state, and ml_suspicious counts distinct flows labelled
+    "suspicious" on the matched gateway connections (duplicates of a flow seen on
+    another interface are not counted twice).
     """
-    doc = inc.document
-    ic = db.incident_correlations
-    key = (
-        (ic.c.endpoint_id == inc.endpoint_id)
-        & (ic.c.incident_id == inc.incident_id)
-        & (ic.c.incident_version == inc.incident_version)
-    )
-    counts = dict(
-        conn.execute(
-            select(ic.c.state, func.count()).where(key).group_by(ic.c.state)
-        ).all()
-    )
-    summary = {s: counts.get(s, 0) for s in CORRELATION_STATES}
-    matched = select(ic.c.gateway_connection_id).where(
-        key & (ic.c.state == "matched") & ic.c.gateway_connection_id.is_not(None)
-    )
-    gf = db.gateway_flows
-    summary["ml_suspicious"] = conn.execute(
-        select(func.count())
-        .select_from(gf)
-        .where(
-            gf.c.gateway_connection_id.in_(matched)
-            & (gf.c.ml_label == "suspicious")
-            & gf.c.duplicate_of.is_(None)
+    if not rows:
+        return []
+    keys = [(r.endpoint_id, r.incident_id, r.incident_version) for r in rows]
+    ic, gf = db.incident_correlations, db.gateway_flows
+    key_cols = (ic.c.endpoint_id, ic.c.incident_id, ic.c.incident_version)
+    on_page = tuple_(*key_cols).in_(keys)
+
+    states: dict[tuple[str, str, int], dict[str, int]] = {}
+    for ep, iid, ver, state, n in conn.execute(
+        select(*key_cols, ic.c.state, func.count())
+        .where(on_page)
+        .group_by(*key_cols, ic.c.state)
+    ):
+        states.setdefault((ep, iid, ver), {})[state] = n
+
+    suspicious = {
+        (ep, iid, ver): n
+        for ep, iid, ver, n in conn.execute(
+            select(*key_cols, func.count(gf.c.flow_id.distinct()))
+            .select_from(
+                ic.join(gf, gf.c.gateway_connection_id == ic.c.gateway_connection_id)
+            )
+            .where(
+                on_page
+                & (ic.c.state == "matched")
+                & (gf.c.ml_label == "suspicious")
+                & gf.c.duplicate_of.is_(None)
+            )
+            .group_by(*key_cols)
         )
-    ).scalar_one()
+    }
+
+    out = []
+    for r, key in zip(rows, keys, strict=True):
+        counts = states.get(key, {})
+        summary = {s: counts.get(s, 0) for s in CORRELATION_STATES}
+        summary["ml_suspicious"] = suspicious.get(key, 0)
+        out.append(_summary_fields(r.document, summary))
+    return out
+
+
+def _summary_fields(doc: dict[str, Any], summary: dict[str, int]) -> dict[str, Any]:
     out = {
         k: doc[k]
         for k in (

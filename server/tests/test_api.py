@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from conftest import load_fixture, requires_db
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select, update
+from sqlalchemy import create_engine, event, select, update
 
 from nexus_contracts import ServerIncidentView, validate_against_schema
 from server import db
@@ -442,3 +442,90 @@ def test_list_incidents_shows_latest_version_and_title_fallback(client) -> None:
     (item,) = client.get(INC, headers=_h(DASH)).json()["items"]
     assert item["incident_version"] == 2
     assert item["title"] == doc["incident_id"]
+
+
+def _count_statements(engine):
+    """Context manager-free counter: returns (list, remove) for cursor executions."""
+    seen: list[str] = []
+
+    def _on_execute(conn, cursor, statement, *args) -> None:
+        seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _on_execute)
+    return seen, lambda: event.remove(engine, "before_cursor_execute", _on_execute)
+
+
+@requires_db
+@pytest.mark.parametrize("n", [1, 5])
+def test_list_incidents_query_count_is_constant(client, engine, n: int) -> None:
+    fx = load_fixture("server_incident_view_linux_l1.json")
+    client.post(INC, json=fx["incident"], headers=_h(LIN_TOKEN))
+    _seed_from_view_fixture(engine, fx)
+    for i in range(1, n):
+        doc = _variant("linux-vm-01", i, f"2026-11-15T09:00:0{i}.000Z")
+        client.post(INC, json=doc, headers=_h(LIN_TOKEN))
+
+    seen, remove = _count_statements(engine)
+    try:
+        body = client.get(f"{INC}?limit=500", headers=_h(DASH)).json()
+    finally:
+        remove()
+    assert len(body["items"]) == n
+    selects = [s for s in seen if s.lstrip().upper().startswith("SELECT")]
+    # endpoint-token lookup is skipped for the dashboard token, so only the list
+    # statements remain: count, page, correlation counts, suspicious flows.
+    assert len(selects) == 4, selects
+
+
+@requires_db
+def test_list_incidents_total_matches_items_under_concurrent_insert(
+    client, engine
+) -> None:
+    first = _variant("linux-vm-01", 1, "2026-11-15T10:00:00.000Z")
+    late = _variant("linux-vm-01", 2, "2026-11-15T11:00:00.000Z")
+    assert client.post(INC, json=first, headers=_h(LIN_TOKEN)).status_code == 200
+    other = TestClient(
+        create_app(engine, Settings(db_url="unused", dashboard_token=DASH))
+    )
+    fired = []
+
+    def _after(conn, cursor, statement, *args) -> None:
+        # Right after the list's count statement, another client stores an incident.
+        if not fired and "count(" in statement.lower() and "incidents" in statement:
+            fired.append(True)
+            r = other.post(INC, json=late, headers=_h(LIN_TOKEN))
+            assert r.status_code == 200 and r.json()["status"] == "stored"
+
+    event.listen(engine, "after_cursor_execute", _after)
+    try:
+        body = client.get(INC, headers=_h(DASH)).json()
+    finally:
+        event.remove(engine, "after_cursor_execute", _after)
+    assert fired
+    assert body["total"] == len(body["items"]), body
+
+
+@requires_db
+def test_list_incidents_ml_suspicious_counts_each_flow_once(client, engine) -> None:
+    fx = load_fixture("server_incident_view_linux_l1.json")
+    inc = fx["incident"]
+    client.post(INC, json=inc, headers=_h(LIN_TOKEN))
+    _seed_from_view_fixture(engine, fx)
+    c = fx["server"]["correlations"][0]
+    with engine.begin() as conn:
+        conn.execute(update(db.gateway_flows).values(ml_label="suspicious"))
+        # A second matched connection of the same incident on the same gateway row.
+        conn.execute(
+            db.incident_correlations.insert().values(
+                endpoint_id=inc["endpoint_id"],
+                incident_id=inc["incident_id"],
+                incident_version=inc["incident_version"],
+                connection_id=c["connection_id"] + "-again",
+                gateway_connection_id=c["gateway_connection_id"],
+                state="matched",
+            )
+        )
+    (item,) = client.get(INC, headers=_h(DASH)).json()["items"]
+    flows = sum(len(ev["flows"]) for ev in fx["server"]["network_evidence"])
+    assert item["correlation_summary"]["matched"] == 2
+    assert item["correlation_summary"]["ml_suspicious"] == flows
