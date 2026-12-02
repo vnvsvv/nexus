@@ -7,7 +7,7 @@ from functools import cache, partial
 from ipaddress import ip_address
 from pathlib import Path
 
-from nexus_endpoint_core.rules import Predicate, Step, load_rules
+from nexus_endpoint_core.rules import Lineage, Predicate, Step, load_rules
 
 from nexus_contracts import (
     EvidenceItem,
@@ -363,11 +363,15 @@ class Evidence:
                 for ev in observed
                 if ev.parent_process_instance_id
             }
-            ppids = {ev.ppid for ev in observed if ev.ppid is not None}
+            ppids = {ev.ppid for ev in observed if ev.ppid is not None and ev.ppid > 0}
             if node.parent_process_instance_id:
                 parents.add(node.parent_process_instance_id)
             ppids.update(
-                self.nodes[parent].pid for parent in parents if parent in self.nodes
+                self.nodes[parent].pid
+                for parent in parents
+                if parent in self.nodes
+                and not self.nodes[parent].placeholder
+                and self.nodes[parent].pid > 0
             )
             if len(ppids) > 1 or len(parents) > 1 or identity in parents:
                 self.conflicted_processes.add(identity)
@@ -391,7 +395,7 @@ class Evidence:
             parent_ids = {
                 event.parent_process_instance_id
                 for event in self.by_process.get(identity, [])
-                if event.event_type == "process_start" and not inferred_identity(event)
+                if not inferred_identity(event)
             }
             parent_ids.add(self.nodes[identity].parent_process_instance_id)
             for parent_id in sorted(parent_ids - {None}):
@@ -448,16 +452,25 @@ class Evidence:
         return None
 
     def parent_support(self, edge: Relationship, event: HostEvent) -> bool:
-        if event.event_type != "process_start" or event.process_instance_id != edge.to:
+        if (
+            event.process_instance_id != edge.to
+            or event.parent_process_instance_id != edge.from_
+        ):
             return False
-        if event.parent_process_instance_id is not None:
-            parent = self.nodes.get(edge.from_)
-            return event.parent_process_instance_id == edge.from_ and (
-                parent is None or event.ppid in (None, parent.pid)
-            )
+        if event.event_type != "process_start" and (
+            self.incident.os != "linux"
+            or edge.basis != "inferred"
+            or inferred_identity(event)
+        ):
+            return False
         parent = self.nodes.get(edge.from_)
         return (
-            edge.basis == "inferred" and parent is not None and event.ppid == parent.pid
+            parent is None
+            or parent.placeholder
+            or parent.pid <= 0
+            or event.ppid is None
+            or event.ppid <= 0
+            or event.ppid == parent.pid
         )
 
     def edge_support(self, edge: Relationship, event: HostEvent) -> bool:
@@ -557,7 +570,6 @@ class Evidence:
     def require_gap(
         self, codes: tuple[str, ...], related: set[str], location: str
     ) -> None:
-        self.inferred = True
         if not any(
             gap.code in codes
             and (not gap.related or not related.isdisjoint(gap.related))
@@ -569,7 +581,7 @@ class Evidence:
                 f"Expected a relevant {' or '.join(codes)} gap.",
             )
 
-    def audit_edge(self, index: int, edge: Relationship) -> bool:
+    def audit_edge(self, index: int, edge: Relationship) -> tuple[bool, bool]:
         location = f"relationships/{index}"
         before_refs = len(self.findings)
         self.check_refs(
@@ -620,7 +632,10 @@ class Evidence:
         )
         unresolved_parent = edge.type == "PARENT_OF" and (
             bool(missing)
-            or not any(ev.parent_process_instance_id == edge.from_ for ev in events)
+            or not any(
+                ev.event_type == "process_start" and not inferred_identity(ev)
+                for ev in events
+            )
         )
         related = process_ids | set(edge.evidence_event_ids)
         if identity_inferred:
@@ -659,7 +674,77 @@ class Evidence:
                     location,
                     "Edge contradicts the child node's ancestry.",
                 )
-        return valid_refs
+        ancestry_backed = valid_refs and (
+            edge.basis == "inferred" or not (identity_inferred or unresolved_parent)
+        )
+        return valid_refs, ancestry_backed
+
+    def parent_contradicted(self, child: str, parent: str) -> bool:
+        node = self.nodes.get(parent)
+        pid = node.pid if node and not node.placeholder and node.pid > 0 else None
+        return any(
+            not inferred_identity(event)
+            and (
+                event.parent_process_instance_id not in (None, parent)
+                or pid is not None
+                and event.ppid is not None
+                and event.ppid > 0
+                and event.ppid != pid
+            )
+            for event in self.by_process.get(child, [])
+        )
+
+    def check_lineage(
+        self,
+        lineage: Lineage,
+        event: HostEvent | None,
+        ancestor: HostEvent | None,
+        published: dict[str, set[str]],
+        backed: dict[str, set[str]],
+        path: set[str],
+    ) -> str | None:
+        unknown = "RULE_LINEAGE_UNVERIFIABLE"
+        mismatch = "RULE_LINEAGE_MISMATCH"
+        if event is None or ancestor is None:
+            return unknown
+        child, target = event.process_instance_id, ancestor.process_instance_id
+        native = not inferred_identity(event) and not inferred_identity(ancestor)
+        same = child == target
+        if lineage.relation == "same":
+            return None if same and native else mismatch if native else unknown
+        if same:
+            return None if lineage.include_self else mismatch if native else unknown
+        if lineage.relation == "child_of" and self.parent_contradicted(child, target):
+            return mismatch
+
+        current = child
+        visited = {child}
+        native_path = native
+        depth = 1 if lineage.relation == "child_of" else lineage.max_depth
+        for _ in range(depth or 0):
+            claimed = published.get(current, set())
+            if claimed and all(
+                self.parent_contradicted(current, parent) for parent in claimed
+            ):
+                return mismatch
+            options = backed.get(current, set())
+            if len(options) != 1 or len(claimed) != 1:
+                return unknown
+            parent = next(iter(options))
+            if parent in visited:
+                return unknown
+            if parent == target:
+                return None
+            native_path &= any(
+                ev.parent_process_instance_id == parent and not inferred_identity(ev)
+                for ev in self.by_process.get(current, [])
+            )
+            path.add(parent)
+            visited.add(parent)
+            current = parent
+        # A complete native path reaching the depth limit without the target
+        # disproves the bounded claim. An incomplete chain leaves it unproven.
+        return mismatch if native_path and depth else unknown
 
     def audit(self) -> dict[str, object]:
         incident = self.incident
@@ -669,6 +754,7 @@ class Evidence:
                 "root_process_instance_id",
                 "Root has no unique process node.",
             )
+        uncertain_ancestry: set[str] = set()
         for index, node in enumerate(incident.process_nodes):
             location = f"process_nodes/{index}"
             identity = node.process_instance_id
@@ -683,6 +769,7 @@ class Evidence:
                     identity,
                 )
             if node.placeholder:
+                self.inferred = True
                 self.require_gap(
                     (IDENTITY_GAP, PARENT_GAP),
                     {identity}
@@ -704,15 +791,25 @@ class Evidence:
                 for event in self.by_process.get(identity, [])
                 if event.event_type == "process_start" and not inferred_identity(event)
             ]
-            if not starts and node.parent_process_instance_id is None:
-                self.require_gap((PARENT_GAP,), {identity}, location)
+            events = self.by_process.get(identity, [])
+            if not any(
+                event.parent_process_instance_id in self.nodes
+                and not self.nodes[event.parent_process_instance_id].placeholder
+                for event in events
+            ):
+                uncertain_ancestry.add(identity)
+                self.require_gap(
+                    (PARENT_GAP,),
+                    {identity}
+                    | {event.event_id for event in events}
+                    | {
+                        event.parent_process_instance_id
+                        for event in events
+                        if event.parent_process_instance_id
+                    },
+                    location,
+                )
             for event in starts:
-                if event.parent_process_instance_id is None and (
-                    event.ppid is None or event.ppid > 0
-                ):
-                    self.require_gap(
-                        (PARENT_GAP,), {identity, event.event_id}, location
-                    )
                 if (
                     event.parent_process_instance_id
                     and node.parent_process_instance_id
@@ -727,7 +824,8 @@ class Evidence:
                     )
         for index, item in enumerate(incident.evidence):
             event = item.event
-            if self.same_endpoint(event) and inferred_identity(event):
+            if inferred_identity(event):
+                self.inferred = True
                 codes = (
                     (IDENTITY_GAP, PARENT_GAP)
                     if event.attributes.get("identity_resolution") == "placeholder"
@@ -741,9 +839,24 @@ class Evidence:
                 )
         valid_edge_refs = 0
         passed_edges = []
+        published: dict[str, set[str]] = defaultdict(set)
+        backed: dict[str, set[str]] = defaultdict(set)
         for index, edge in enumerate(incident.relationships):
             before = len(self.findings)
-            valid_edge_refs += self.audit_edge(index, edge)
+            valid_refs, supports_ancestry = self.audit_edge(index, edge)
+            valid_edge_refs += valid_refs
+            if edge.type == "PARENT_OF":
+                published[edge.to].add(edge.from_)
+                if supports_ancestry and not self.parent_contradicted(
+                    edge.to, edge.from_
+                ):
+                    backed[edge.to].add(edge.from_)
+                if (
+                    edge.basis == "inferred"
+                    or not supports_ancestry
+                    or edge.from_ not in backed[edge.to]
+                ):
+                    uncertain_ancestry.add(edge.to)
             if len(self.findings) == before:
                 passed_edges.append(index)
         connection_ids = set()
@@ -808,6 +921,8 @@ class Evidence:
                     "Several host connections represent the same network event.",
                     identity,
                 )
+        matched_path: set[str] = set()
+        required_lineage_unproven = False
         for index, rule in enumerate(incident.rule_matches):
             location = f"rule_matches/{index}/bindings"
             types = rule_steps().get((rule.rule_id, rule.rule_version))
@@ -856,33 +971,49 @@ class Evidence:
                                 f"Cannot confirm {name} predicate on {predicate.field}.",
                                 ref,
                             )
-                    if step.lineage:
-                        ancestor = self.event(rule.bindings.get(step.lineage.of, ""))
-                        if (
-                            ancestor
-                            and not inferred_identity(event)
-                            and not inferred_identity(ancestor)
-                        ):
-                            same = (
-                                ancestor.process_instance_id
-                                == event.process_instance_id
+            for name, step in (types or {}).items():
+                ref = rule.bindings.get(name)
+                event = self.event(ref) if ref else None
+                if event is not None:
+                    matched_path.add(event.process_instance_id)
+                if step.lineage is None:
+                    continue
+                ancestor_ref = rule.bindings.get(step.lineage.of)
+                ancestor = self.event(ancestor_ref) if ancestor_ref else None
+                if (
+                    ancestor
+                    and ancestor.event_type != types[step.lineage.of].event_type
+                ):
+                    ancestor = None
+                if event and event.event_type != step.event_type:
+                    event = None
+                # A disputed child cannot verify a chain, but its indexed
+                # native observations may still refute a published link.
+                if event is None and ref in self.items:
+                    indexed = self.items[ref].event
+                    if (
+                        indexed.event_type == step.event_type
+                        and published.get(indexed.process_instance_id)
+                        and all(
+                            self.parent_contradicted(
+                                indexed.process_instance_id, parent
                             )
-                            if (
-                                step.lineage.relation == "same"
-                                and not same
-                                or step.lineage.relation == "child_of"
-                                and event.parent_process_instance_id
-                                not in (None, ancestor.process_instance_id)
-                                or step.lineage.relation == "descendant_of"
-                                and same
-                                and not step.lineage.include_self
-                            ):
-                                self.add(
-                                    "RULE_LINEAGE_MISMATCH",
-                                    location,
-                                    "Bound native identities contradict the declared lineage.",
-                                    ref,
-                                )
+                            for parent in published[indexed.process_instance_id]
+                        )
+                    ):
+                        event = indexed
+                finding = self.check_lineage(
+                    step.lineage, event, ancestor, published, backed, matched_path
+                )
+                if finding:
+                    self.add(
+                        finding,
+                        location,
+                        f"Published evidence does not establish {name} {step.lineage.relation} {step.lineage.of}.",
+                        ref or name,
+                    )
+                    if step.lineage.relation != "same":
+                        required_lineage_unproven = True
             self.check_refs(
                 list(dict.fromkeys(rule.bindings.values())),
                 location,
@@ -917,7 +1048,29 @@ class Evidence:
                     "Evidence with the matched role has no rule binding.",
                     identity,
                 )
-        if self.inferred and incident.confidence == "high":
+        # Required ancestry uses only published, evidence-backed links.
+        # Any other omitted parent on the matched path is a medium-confidence
+        # concern. The root's own parent is outside that path.
+        for identity in sorted(matched_path - {incident.root_process_instance_id}):
+            if not backed.get(identity):
+                uncertain_ancestry.add(identity)
+                self.require_gap(
+                    (PARENT_GAP,),
+                    {identity}
+                    | {ev.event_id for ev in self.by_process.get(identity, [])}
+                    | published.get(identity, set()),
+                    "rule_matches",
+                )
+        if required_lineage_unproven and incident.confidence != "low":
+            self.add(
+                "OVERSTATED_CONFIDENCE",
+                "confidence",
+                "Unproven required ancestry requires low confidence.",
+            )
+        elif incident.confidence == "high" and (
+            self.inferred
+            or (matched_path - {incident.root_process_instance_id}) & uncertain_ancestry
+        ):
             self.add(
                 "OVERSTATED_CONFIDENCE",
                 "confidence",
