@@ -95,6 +95,13 @@ The capture notes describe the sanitized TCP, lifecycle, and file permission
 samples and the independent observations used to check them. Synthetic tests
 cover recovery and identity edge cases. [Capture notes](tests/data/README.md)
 
+## Offline reconstruction evaluation
+
+M7 compares saved canonical incidents with independent Linux scenario manifests
+and writes deterministic Markdown and JSON reports. See the
+[evaluation harness guide](nexus_eval/README.md) for setup, examples, metric
+definitions, and fixture tests.
+
 ## Run against mock server
 
 The regression suite submits a labeled test incident to the repository's

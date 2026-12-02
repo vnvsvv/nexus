@@ -5,8 +5,8 @@ objects from an adapter. Intended output: `Incident` and `ResponseResult` object
 yet**. Contracts are imported from `nexus_contracts`, never re-defined here.
 
 ## Status
-Tasks A1, A2, A3a and A3b phase 1 are in the package. It is a set of library building blocks, **not a working agent or
-a complete detection pipeline**.
+Tasks A1, A2, A3a and A3b (phases 1 and 2) are in the package. It is a set of library building blocks, **not a working
+agent or a complete detection pipeline**.
 
 **Implemented and tested**
 * A1, `graph.py`: the process graph.
@@ -15,36 +15,37 @@ a complete detection pipeline**.
   `kind: single` rules, root selection, event-id deduplication and suppression.
 * A3b phase 1, `engine.py`: evaluation of `kind: sequence` rules with bounded candidate state and a bounded search
   ([Sequence rules](#sequence-rules-a3b-phase-1)).
+* A3b phase 2, `engine.py`: evaluation of `kind: threshold` rules with `scope: process`, using bounded, thinned witness
+  sets ([Threshold rules](#threshold-rules-a3b-phase-2)).
 
 **Implemented, with limitations that matter**
-* Threshold rules do not detect yet: see [Detection coverage](#detection-coverage-today).
+* Threshold rules with `scope: lineage(N)` are disabled at startup (fail closed): the scope has no agreed meaning.
+* Threshold state is bounded at 40,960 witness events by default (about 100 MiB in a synthetic worst case, see
+  [Threshold rules](#threshold-rules-a3b-phase-2)). The defaults have not been measured on lab sensors.
 * `regex` predicates fail closed because no approved regex backend exists.
 * Known limits of the [graph](#known-limitations-of-the-graph), the
   [rule loader](#known-limitations-and-open-questions-a2) and the [engine](#known-limitations-of-the-engine).
 
 **Not implemented**
-* A3b phase 2: threshold detection.
 * Incident builder (A4), SQLite store (A5), transport, response gate (A6), agent loop and configuration (A8) and
   replay (A9). See `docs/01-ARCHITECTURE.md` section 2.2 and `docs/06-SIX-WEEK-PLAN.md`.
 * **Live integration is not proven.** No test feeds a real Linux or Windows sensor's output to the engine.
 
 ## Detection coverage today
-> **Single and sequence rules detect; threshold rules do not.** Threshold rules load, are enabled and are indexed, but
-> they are **not evaluated**: their events are accepted and counted, and produce no match. `strict=True` does not
-> change this. It checks that startup is safe and that no rule was disabled or rejected, not that every enabled rule
-> can detect.
+> **Single, sequence and threshold rules detect** on synthetic events. `strict=True` checks that startup is safe and
+> that no rule was disabled or rejected; it does not prove that a live sensor feeds the engine.
 
 | Shipped rule | OS | Kind | Evaluated now |
 |---|---|---|---|
 | `NX-ANY-001` | linux, windows | single | yes, see below |
 | `NX-LIN-001` | linux | sequence | yes |
-| `NX-LIN-002` | linux | threshold | **no** |
+| `NX-LIN-002` | linux | threshold | yes |
 | `NX-LIN-003` | linux | sequence | yes |
 | `NX-WIN-001` | windows | sequence | yes |
 | `NX-WIN-002` | windows | single | yes |
-| `NX-WIN-003` | windows | threshold | **no** |
+| `NX-WIN-003` | windows | threshold | yes |
 
-* Of the shipped rules that apply to each OS, **Linux evaluates 3 of 4** and **Windows 3 of 4**.
+* Of the shipped rules that apply to each OS, **Linux evaluates 4 of 4** and **Windows 4 of 4**.
 * `NX-ANY-001` needs the boolean `attributes.ti_hash_hit: true` on a `process_start`, set before `graph.apply`.
   Nothing in this repository populates it yet (the agent, A8, is meant to).
 * **Linux:** `NX-LIN-001` and `NX-LIN-003` now detect on synthetic events and on the `NX-LIN-001` fixture, but **automated
@@ -236,8 +237,9 @@ is, the engine behaves as option (d) below.
 
 ### Known limitations and open questions (A2)
 * **`scope: lineage(N)`** is parsed and its depth kept, but `RULE-FORMAT.md` does not define what it traverses
-  (descendants only, or ancestors and descendants). Nothing interprets it, and **its exact evaluation semantics must
-  be confirmed before A3b evaluates threshold rules with that scope**. No shipped rule uses it.
+  (descendants only, or ancestors and descendants). Nothing interprets it: the engine **disables** a threshold rule
+  with that scope at startup (`threshold_scope_unsupported`; strict mode refuses to start) until its semantics are
+  agreed. No shipped rule uses it.
 * Windows string normalization (case, slashes) is applied at match time (`predicates.py`), not here, because
   `NX-ANY-001` covers both OSes; operands are kept as authored (enum values canonicalized as described). Regexes are
   compiled without flags, but the engine never runs the compiled pattern: an approved backend would receive the pattern
@@ -366,8 +368,8 @@ one that applies decides the disposition. Each has its own `EngineStats` counter
 | `duplicate` | the event id is already remembered | `events_ignored_duplicate` |
 | `evaluated` | passed every check ("accepted"), with or without a match | `events_evaluated` |
 
-`evaluated` does not mean a rule matched: an event that only threshold steps listen to is `evaluated` and detects
-nothing, and a sequence step's event is `evaluated` and stored as a candidate even when it completes nothing. Matches
+`evaluated` does not mean a rule matched: a sequence step's event is `evaluated` and stored as a candidate even when it
+completes nothing, and a threshold event is counted even when the threshold is not reached. Matches
 and suppressed repeats are tuples in rule-id order. Results are immutable.
 
 **`EngineMatch`** is a new detection:
@@ -379,7 +381,8 @@ and suppressed repeats are tuples in rule-id order. Results are immutable.
   between them), `identity_inferred_event_ids` (bound events whose `identity_resolution` is not `"native"`). These do
   not cover [unresolved ancestry](#unresolved-ancestry-requirement-for-a4);
 * `response_target_process_id`, set when the rule declares a response. It is **only a request: nothing is terminated**;
-* `counted_process_id` and `distinct_count` belong to threshold rules and are always `None` today.
+* `counted_process_id` and `distinct_count` are set for threshold rules only (see
+  [Threshold rules](#threshold-rules-a3b-phase-2)), and `None` otherwise.
 
 `to_contract()` returns a `nexus_contracts.RuleMatch` (`rule_id`, `rule_version`, `matched_at_utc`, `bindings`).
 
@@ -523,6 +526,106 @@ That favours recent activity, and a burst of matching events can push out an old
 needed: that is what `sequence_candidates_evicted` counts. The expired and evicted labels are judged at one event's time,
 so out-of-order streams can make them misleading, as for the suppression counters.
 
+### Threshold rules (A3b phase 2)
+A `kind: threshold` rule detects when one process reaches `min_distinct` distinct values of `distinct_field` within
+`window_seconds` (inclusive) of event time, per `group_by` value. The shipped `NX-LIN-002` and `NX-WIN-003` count 15
+distinct destination ports to one destination IP within 10 s. The `engine.py` docstring ("Threshold rules") is the
+detailed reference.
+
+* **Counting key.** `(rule, process_instance_id, group)`. Only `scope: process` is supported; two processes that
+  reuse a PID are counted apart. Values compare like `equals`: IP fields as addresses, Windows strings case-folded,
+  Linux strings exactly, `1` and `1.0` as one number, booleans apart from numbers. Missing values are not counted;
+  present but uncomparable ones (containers, NaN, unparsable addresses) are counted in `threshold_values_unusable`.
+* **Witnesses.** Each value keeps a short, time-sorted list of real events. A middle event whose two neighbours are at
+  most one window apart is dropped ("thinning"); that never changes which windows contain the value, whatever the
+  arrival order. The first and latest event of a value always stay.
+* **Detection.** Every event is checked against all windows that contain it, so a late event that completes a past
+  window is found. Among windows with the same count the latest is reported.
+* **Evidence.** One witness per counted value (its latest retained event inside the window) plus the triggering event,
+  always bound even when it is an older repeat, in event-time order, named `hit_001`, `hit_002`, ... All bound
+  events are real, belong to one counting key and lie within one window. `distinct_count` is the window's count, and
+  `counted_process_id` the counting process. The root is selected from that process as for single rules, and only
+  reported. Above `max_threshold_bindings` the trigger and the most recent witnesses are kept
+  (`threshold_bindings_truncated`); startup requires `min_distinct + 1 <= max_threshold_bindings`, so truncated
+  evidence still proves the threshold.
+* **Suppression per `(rule, counting process)`**, as `RULE-FORMAT.md` states: a second destination IP of the same
+  process is a `SuppressedMatch` with its own evidence; a sibling process under the same root is a separate detection.
+  The window slides like the other kinds.
+* **Time.** The watermark is the newest accepted event time (live: the earlier of that and the clock). Completeness is
+  guaranteed for events within `threshold_lateness_seconds` (L, default 2) of the watermark. Older events
+  (`threshold_events_late`) and, live, future-dated ones (`threshold_events_ahead`) are still evaluated, best effort.
+* **Capacity.** Needed witnesses lie within `2L + W` of each other, which a thinned list fills with at most
+  `2 * ceil((2L + W) / W) + 1` events (5 for W = 10 s, L = 2 s). A rule that needs more than `max_witnesses_per_value`
+  is disabled at startup (`threshold_witness_capacity`).
+
+**Coverage is complete within the assumption.** If every event is within L of the watermark and no `*_evicted`
+counter moved, no threshold detection is lost (checked against a brute-force oracle on random streams in
+`test_engine_threshold.py`). Each other case is counted:
+
+| Counter | When |
+|---|---|
+| `threshold_events_late` / `threshold_events_ahead` | an event outside the lateness assumption (evaluated best effort) |
+| `threshold_witnesses_expired` / `_evicted` | the oldest witness of a value removed at `max_witnesses_per_value`; expired when older than watermark − L − W |
+| `threshold_values_expired` / `_evicted` | a new value at `max_values_per_key` removed the value whose latest witness was oldest |
+| `threshold_keys_expired` / `_evicted` | a new key at `max_threshold_keys` removed a dead key if any, else the least recently updated |
+| `threshold_values_unusable` | a distinct or group value that is present but cannot be compared |
+| `threshold_bindings_truncated` | evidence cut at `max_threshold_bindings` (still proves the threshold) |
+
+`*_evicted` counters log a rate-limited warning: a detection may be missed. `*_expired` ones cannot affect any event
+within the assumption.
+
+**Default limits: 256 keys × 32 values × 5 witnesses** (at most 40,960 witnesses). They were chosen from synthetic
+measurements on one development machine (Windows, Python 3.13, events shaped like the Linux adapter's), **not
+production numbers**. "Full table" is a deliberate worst case: every key at every limit. Memory is the threshold
+state alone (tracemalloc, measured by releasing it); the working set is the whole test process's peak.
+
+| Keys × values × witnesses | Full table: state / process working set | Worst pause filling it (all gen-2 GC) | Fast sweep, mean per event | Busy host (20 new process/address pairs per s) | Slow scan (2 ports/s) lost above |
+|---|---|---|---|---|---|
+| 1,024 × 128 × 5 (old default) | ≈ 1.75 GiB / 1,856 MiB | 5,087 ms (13 gen-2 runs, 34 s in total) | 320 µs | no live key evicted | ≈ 2,050 new keys/s |
+| 512 × 32 × 5 | 207 MiB / 290 MiB | 288 ms | 124 µs | no live key evicted | ≈ 1,020 new keys/s |
+| **256 × 32 × 5 (default)** | **102 MiB / 165 MiB** | **110 ms** | **125 µs** | **no live key evicted** | **≈ 510 new keys/s** |
+| 128 × 32 × 5 | 50 MiB / 101 MiB | 6 ms (no gen-2 run) | 123 µs | **2,117 live keys evicted** | ≈ 255 new keys/s |
+
+* **Memory** is about 2.6 KiB per witness at 32 values (2.9 KiB at 128), almost all of it the retained `HostEvent`, so
+  the bound scales with `max_threshold_keys * max_values_per_key * max_witnesses_per_value`. `state_bounds()` reports
+  that product, and a deliberate fill reaches it exactly.
+* **`max_witnesses_per_value` = 5** is not a tuning knob: it is the smallest value that keeps the completeness
+  guarantee for 10 s windows and L = 2 s (a smaller one disables the shipped rules).
+* **`max_values_per_key` = 32.** The shipped rules need 15. A `threshold_values_evicted` removal is in general a
+  **possible loss of detection coverage**. It costs only repeat evidence and `distinct_count` fidelity (a sweep reports
+  at most 32), never a first detection, when **all** of these hold (proof in the `engine.py` docstring):
+  1. every event was within `threshold_lateness_seconds` (L) of the watermark: `threshold_events_late` and
+     `threshold_events_ahead` are 0;
+  2. in live mode, the clock never goes back;
+  3. `max_values_per_key >= k * (min_distinct - 1) + 1`, with `k = ceil((W + 2L) / W)`: 29 for the shipped rules;
+  4. `incident_window_seconds >= 2 * (W + L)` (24 s; the shipped rules use 120 s), and the process's suppression entry
+     was not removed (`suppression_evicted`).
+
+  Under 1 to 3 the eviction happens only while the key already has a reported window at the threshold, and any
+  detection it costs ends within 2 × (W + L) of that report; 4 makes that detection a repeat. The claim is checked
+  against an all-events oracle on random replay and live streams (repeats, disorder, future-dated events, two groups).
+  A test also shows a first detection lost, and counted, with `max_values_per_key` equal to `min_distinct`. A
+  full-port sweep is detected at its 15th port with every configuration; 128 values only made each event about 2.5
+  times slower.
+* **`max_threshold_keys` = 256** must exceed the number of distinct `(process, destination)` pairs active within
+  W + L = 12 s, about 21 new pairs per second sustained. The busy-host scenario (30 processes, 60 addresses, 20
+  connections/s, all shipped rules loaded) stays under it at 256 and overflows at 128. Past the cap, the least recently
+  updated key is removed (`threshold_keys_evicted`, with a warning). A scanner refreshes its key on every probe, so an
+  attacker must open about `max_threshold_keys` × probe-rate new pairs per second to flush it. That is 510/s against
+  a scan of 2 ports/s, and far more against nmap-speed scans. Each such loss is counted.
+* **Evidence cap.** A detection binds at most one witness per value plus the trigger: at most 33 events with the
+  defaults, well under `max_threshold_bindings` (200, the contract's `Incident.evidence` cap). So with the defaults
+  `threshold_bindings_truncated` stays 0; it can move only when `max_threshold_bindings` is set lower.
+* **These figures are threshold state only, not agent memory.** The graph (up to 100,000 cached events and 50,000
+  nodes by default), sequence candidates (up to 50,000 events), suppression entries, the deduplication horizon, the
+  adapter, transport and the interpreter all add to it, and an event can be held by several of them at once. **The
+  graph, sequence, threshold and other agent memory must be measured together during A8 integration**, on the 2 GB
+  lab VMs, before any of these defaults is called safe for the whole agent.
+* **Latency.** Mean cost was 35 to 125 µs per event in every scenario at these limits. Eviction work stayed under 4 ms
+  per event even during key floods (measured with the garbage collector off). Every larger pause was a gen-2 garbage
+  collection, whose length grows with all live objects in the process, the graph's event cache included (about 64 ms
+  with 40,000 cached events and no threshold state).
+
 ### Limits (`EngineLimits`)
 Counts of items, not bytes. Invalid or mutually inconsistent values raise `ValueError`.
 
@@ -535,9 +638,13 @@ Counts of items, not bytes. Invalid or mutually inconsistent values raise `Value
 | `max_total_candidate_events` | 50000 | startup capacity check: the per-step caps of all sequence steps must fit in it |
 | `max_search_candidates` | 64 | candidates tried per step and anchor position |
 | `max_search_nodes` | 2000 | candidates examined per (rule, event), shared by all its anchor positions, before the search stops |
-| `max_values_per_key` | 128 | disables threshold rules whose `min_distinct` is larger |
-| `max_threshold_keys` | 1024 | reserved for threshold rules (validated, shown by `state_bounds()`) |
-| `max_threshold_bindings` | 200 | reserved for threshold rules (validated) |
+| `max_values_per_key` | 32 | distinct values kept per threshold key; disables threshold rules whose `min_distinct` is larger (keep it at least `2 * min_distinct - 1`) |
+| `max_threshold_keys` | 256 | threshold keys `(rule, process, group)` kept; raise it if `threshold_keys_evicted` moves under normal load |
+| `max_threshold_bindings` | 200 | evidence events per threshold detection; must be at least `min_distinct + 1` |
+| `threshold_lateness_seconds` | 2 | provisional: how far from the watermark an event may be and still be guaranteed |
+| `max_witnesses_per_value` | 5 | provisional: witness events kept per value; must cover the rule's window and the lateness |
+
+`max_threshold_keys * max_values_per_key * max_witnesses_per_value` may not exceed 25,000,000.
 
 The work per accepted event is bounded: for each sequence rule it listens to, the search reads each other step's store
 once per anchor position (at most `max_candidates_per_step` entries), sorts at most that many, and examines at most
@@ -549,24 +656,34 @@ root keeps going until it is exhaustive or the budget runs out.
 ### Statistics and state
 * `engine.stats()` returns an `EngineStats` snapshot: the counters above plus `events_received`, `seen_evicted`,
   `matches_emitted`, `matches_suppressed`, `placeholder_starts_skipped`, `suppression_expired`,
-  `suppression_evicted`, the five sequence counters, `rules_enabled`, `rules_disabled` and `rules_rejected_at_load`.
+  `suppression_evicted`, the five sequence counters, the ten threshold counters, `rules_enabled`, `rules_disabled` and
+  `rules_rejected_at_load`.
 * `engine.state_bounds()` gives upper bounds in item counts (`seen_event_ids`, `suppression_entries`,
-  `candidate_events`, `threshold_keys`, `threshold_value_records`; the last two describe threshold structures that do
-  not exist yet).
-* `engine.state_sizes()` gives what is retained now (`seen_events`, `suppression_entries`, `candidate_events`),
-  including expired entries and old candidates. One event counts once per step it satisfies.
+  `candidate_events`, `threshold_keys`, `threshold_value_records`, `threshold_witnesses`).
+* `engine.state_sizes()` gives what is retained now (`seen_events`, `suppression_entries`, `candidate_events`,
+  `threshold_keys`, `threshold_value_records`, `threshold_witnesses`), including expired entries and old candidates.
+  One event counts once per step it satisfies.
 * Also: `enabled_rules`, `disabled_rules`, `load_errors`, `endpoint_id`, `arrival_count` and
-  `index_for(os_name, event_type)`, which lists listening steps, including threshold steps that are not evaluated yet.
+  `index_for(os_name, event_type)`, which lists listening steps, threshold rules included.
 
 ### Errors
 An exception raised while an event is being prepared (for example by a regex backend) propagates and leaves suppression
-state, sequence candidates, detection counters and the seen record unchanged (`events_received` still counts the call), so the event can be
+state, sequence candidates, threshold state, detection counters and the seen record unchanged (`events_received` still counts the call), so the event can be
 retried. A logging handler or filter that raises an ordinary exception during `evaluate` is ignored. `MemoryError`,
 `KeyboardInterrupt` and `SystemExit` are not suppressed and updates are not transactional: one raised after the commit
 began loses that call's results, and a retry may not recover them. Recovery is left to the agent loop (A8).
 
 ### Known limitations of the engine
-* No threshold detection ([Detection coverage](#detection-coverage-today)), and no regex backend.
+* No regex backend, and no `scope: lineage(N)` threshold (disabled at startup).
+* Threshold detection is complete only within `threshold_lateness_seconds` of the watermark and while no `*_evicted`
+  counter moves, and state is in memory only ([Threshold rules](#threshold-rules-a3b-phase-2)). All threshold
+  defaults (and `threshold_lateness_seconds` above all) are provisional until measured on lab sensors.
+* **Garbage-collector pauses.** A worst-case full threshold table (default limits) caused gen-2 collections of about
+  110 ms on the development machine. The pause grows with every live object in the agent (the graph's event cache
+  included), not only threshold state. The engine does not tune the interpreter's collector; whether the agent (A8)
+  should (for example `gc.freeze()` after startup) is open.
+* Under a key flood (about `max_threshold_keys` new process/address pairs per scan probe), a slow scan can be lost.
+  The loss is counted in `threshold_keys_evicted` and logged, but the detection is not recovered.
 * Sequence detection is bounded, and in-memory only: candidate state does not survive a restart, a full step store
   drops its oldest candidate, and a search tries a limited number of candidates. Each such loss is counted (see
   [Sequence rules](#sequence-rules-a3b-phase-1)), but the detection is not recovered.
