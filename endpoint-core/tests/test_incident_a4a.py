@@ -1847,6 +1847,135 @@ def test_a_child_of_lineage_needs_its_one_published_link(shipped, tmp_path, cont
     assert doc["confidence"] == ("low" if contradicted else "high")
 
 
+# ---- native contradictions versus disagreements of uncertain identity attribution
+def evidence_is_exact(doc: dict[str, Any], events: list[HostEvent], *must_include: HostEvent) -> None:
+    """Every published evidence event equals the observed HostEvent, and the disagreeing ones are not dropped."""
+    source = {e.event_id: e.model_dump(mode="python", exclude_none=True) for e in events}
+    assert all(item["event"] == source[item["event_id"]] for item in doc["evidence"])
+    assert {e.event_id for e in must_include} <= {item["event_id"] for item in doc["evidence"]}
+
+
+def uncertain_gaps(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    return [g for g in doc["gaps"] if "uncertain identity attribution" in g["message"]]
+
+
+@pytest.mark.parametrize("kind", ["parent id", "parent pid"])
+def test_a_fallback_only_disagreement_is_disclosed_but_does_not_disprove_the_link(shipped, kind):
+    """P6. A pid_start_time event of cat names another parent, or a positive parent PID that is not bash's. Its identity
+    attribution is uncertain, so it neither proves the start wrong nor breaks the required lineage."""
+    events = l1()
+    odd = cat_read(parent="other", attributes=FALLBACK) if kind == "parent id" else cat_read(ppid=9999, attributes=FALLBACK)
+    events[3] = odd
+    pipe = Pipe(shipped)
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    edge = parent_edges(doc)[("bash", "cat")]
+    assert edge["basis"] == "inferred" and edge["evidence_event_ids"] == [events[2].event_id]
+    assert "uncertain" in edge["note"] and "does not disprove the link" in edge["note"]
+    assert "disagree about its parent" not in edge["note"]
+    (gap,) = uncertain_gaps(doc)
+    assert gap["code"] == "PARENT_NOT_OBSERVED" and f"{LIN}:bash" in gap["related"] and f"{LIN}:cat" in gap["related"]
+    assert ("linux-vm-01:other" if kind == "parent id" else "parent PID 9999") in gap["message"]       # nothing dropped
+    assert ("linux-vm-01:other" if kind == "parent id" else "parent PID 9999") in edge["note"]
+    assert not any("required lineage" in g["message"] for g in doc["gaps"])
+    assert any(g["code"] == "IDENTITY_INFERRED" for g in doc["gaps"])
+    assert doc["confidence"] == "medium"
+    evidence_is_exact(doc, events, odd)
+
+
+def test_a_child_of_lineage_is_not_disproved_by_a_fallback_event(shipped, tmp_path):
+    """L8."""
+    events = l1()
+    odd = lin("dns_query", "bash", 1.5, parent="other", binary=BASH, dns={"query": "lab.local"}, attributes=FALLBACK)
+    events.insert(2, odd)
+    pipe = Pipe([child_of_rule(tmp_path)])
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    assert parent_edges(doc)[("py", "bash")]["basis"] == "inferred"
+    assert len(uncertain_gaps(doc)) == 1 and not any("required lineage" in g["message"] for g in doc["gaps"])
+    assert doc["confidence"] == "medium"
+    evidence_is_exact(doc, events, odd)
+
+
+@pytest.mark.parametrize("native", ["parent id", "parent pid"])
+def test_a_native_contradiction_beside_a_fallback_one_is_still_definitive(shipped, native):
+    events = l1()
+    native_event = cat_read(parent="other") if native == "parent id" else cat_read(ppid=9999)
+    fallback_event = lin("dns_query", "cat", 2.2, parent="third", binary=CAT, dns={"query": "lab.local"}, attributes=FALLBACK)
+    pipe = Pipe(shipped)
+    pipe.feed(*events[:3], native_event, fallback_event, *events[4:])
+    doc = pipe.only_document()
+    check(doc)
+    edge = parent_edges(doc)[("bash", "cat")]
+    assert edge["basis"] == "inferred" and "disagree about its parent" in edge["note"]
+    assert f"{LIN}:third" in " ".join(g["message"] for g in doc["gaps"])       # the uncertain observation is not dropped
+    assert not uncertain_gaps(doc)
+    assert any("required lineage" in g["message"] for g in doc["gaps"]) and doc["confidence"] == "low"
+    evidence_is_exact(doc, [*events[:3], native_event, fallback_event, *events[4:]], native_event, fallback_event)
+
+
+def test_a_disagreement_about_a_placeholder_child_is_uncertain(shipped):
+    """cat's start was never seen, so none of its events is an observation of a native identity (missing metadata counts
+    as native only for a process the graph saw starting)."""
+    events = l1()
+    other = lin("dns_query", "cat", 2.2, parent="other", binary=CAT, dns={"query": "lab.local"})
+    pipe = Pipe(shipped)
+    pipe.feed(*events[:2], events[3], other, *events[4:])
+    doc = pipe.only_document()
+    check(doc)
+    assert next(n for n in doc["process_nodes"] if n["process_instance_id"] == f"{LIN}:cat")["placeholder"] is True
+    edge = parent_edges(doc)[("bash", "cat")]
+    assert edge["basis"] == "inferred" and "does not disprove the link" in edge["note"]
+    assert len(uncertain_gaps(doc)) == 1 and not any("required lineage" in g["message"] for g in doc["gaps"])
+    assert doc["confidence"] == "medium"
+
+
+def helper_events(*extra: HostEvent) -> list[HostEvent]:
+    """L1 plus 'helper', a context child of curl (outside the matched path), with the given extra helper events."""
+    return l1_with_helper(lin("process_start", "helper", 3.5, parent="curl", binary=CAT), *extra)
+
+
+def test_an_off_path_native_disagreement_discloses_without_lowering_confidence(shipped):
+    odd = lin("dns_query", "helper", 3.6, parent="other", binary=CAT, dns={"query": "lab.local"})
+    pipe = Pipe(shipped)
+    pipe.feed(*helper_events(odd))
+    doc = pipe.only_document()
+    check(doc)
+    edge = parent_edges(doc)[("curl", "helper")]
+    assert edge["basis"] == "inferred" and "disagree about its parent" in edge["note"]
+    assert any("helper" in g["message"] and "disagree" in g["message"] for g in doc["gaps"])
+    assert doc["confidence"] == "high"                 # off the matched path, and no identity doubt
+
+
+def test_an_off_path_fallback_disagreement_is_medium_through_the_identity_cap(shipped):
+    odd = lin("dns_query", "helper", 3.6, parent="other", binary=CAT, dns={"query": "lab.local"}, attributes=FALLBACK)
+    pipe = Pipe(shipped)
+    pipe.feed(*helper_events(odd))
+    doc = pipe.only_document()
+    check(doc)
+    assert "does not disprove the link" in parent_edges(doc)[("curl", "helper")]["note"]
+    assert len(uncertain_gaps(doc)) == 1 and doc["confidence"] == "medium"
+
+
+def test_a_fallback_disagreement_cannot_stand_in_for_missing_support(shipped):
+    """cat's start left the cache and the only included event of cat names another parent, with a fallback identity.
+    Nothing legitimate names bash: the link is omitted, the required lineage is unproven, so low wins over the
+    medium that the identity doubt alone would give."""
+    events = l1()
+    odd = cat_read(parent="other", attributes=FALLBACK)
+    events[3] = odd
+    pipe = Pipe(shipped, graph=ProcessGraph(max_events=3))
+    pipe.feed(*events)
+    doc = pipe.only_document()
+    check(doc)
+    assert ("bash", "cat") not in parent_edges(doc)
+    assert any("required lineage" in g["message"] for g in doc["gaps"])
+    assert any(g["code"] == "IDENTITY_INFERRED" for g in doc["gaps"]) and doc["confidence"] == "low"
+    evidence_is_exact(doc, events, odd)
+
+
 def test_a_step_bound_to_the_ancestor_itself_needs_no_link(shipped):
     """The read step is descendant_of the shell with include_self: bash may read the canary itself."""
     events = [lin("process_start", "py", 0, parent="login", binary=PY), lin("process_start", "bash", 1, parent="py", binary=BASH),

@@ -756,10 +756,14 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
   when all of these hold, otherwise `inferred` with a note:
   * the cited event is the child's process start (`docs/02` §2) and identified the child natively;
   * neither the child nor the parent is a placeholder, and the parent's own identity is native;
-  * no included event of the child names another parent, or a parent PID other than the parent node's PID.
+  * no included event of the child names another parent, or a positive parent PID other than the parent node's PID.
 
-  A link resting on a non-start event (the start is not included, or names no parent) or contradicted by another event
-  also gets a `PARENT_NOT_OBSERVED` gap with `related: [parent, child, ...]`. Missing `identity_resolution` metadata
+  A link resting on a non-start event (the start is not included, or names no parent) or disputed by another event
+  also gets a `PARENT_NOT_OBSERVED` gap with `related: [parent, child, ...]`. A dispute is a **definitive
+  contradiction** only when a natively identified event of a child the graph saw starting names another parent instance
+  or a different positive parent PID. An event whose identity attribution is uncertain (`pid_start_time`, `unknown`,
+  any non-native resolution), or any event of a placeholder child, is disclosed (note and gap, nothing dropped) but
+  disproves nothing: the link stays `inferred` and the incident is `medium` through the identity cap. Missing `identity_resolution` metadata
   counts as native only for a process the graph saw starting, so `ACCESSED_FILE`, `CONNECTED_TO` and `RESOLVED` edges of
   a placeholder process are `inferred` too.
   A parent link that no included event names (known only to the process graph: the naming event left the cache or the
@@ -784,8 +788,8 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
 
   | Level | Condition |
   |---|---|
-  | `low` | A lineage the rule **requires** cannot be established from the published `PARENT_OF` relationships. This covers a sequence step with `child_of` or `descendant_of`: following published links upward from the bound process of the step does not reach the process of its `of` step within the allowed generations, because a link is **omitted** (no included event names the parent) or **contradicted** (an included event of the child names another parent or a different positive parent PID). |
-  | `medium` | Any placeholder process or non-native identity **anywhere** in the incident (`docs/07` §2.8), or an omitted, contradicted, placeholder or non-start-supported parent link on the matched path (the root, the bound processes and the chains between them). |
+  | `low` | A lineage the rule **requires** cannot be established from the published `PARENT_OF` relationships. This covers a sequence step with `child_of` or `descendant_of`: following published links upward from the bound process of the step does not reach the process of its `of` step within the allowed generations, because a link is **omitted** (no included event names the parent) or **definitively contradicted** (a natively identified event of the child names another parent or a different positive parent PID; an uncertain attribution does not count). |
+  | `medium` | Any placeholder process or non-native identity **anywhere** in the incident (`docs/07` §2.8), or an omitted, disputed, placeholder or non-start-supported parent link on the matched path (the root, the bound processes and the chains between them). |
   | `high` | Otherwise. The root's own unobserved parent (placeholder, missing node, or no parent identity) needs its gap but does not lower confidence by itself. |
 
   * An inferred but evidence-backed link does **not** break a required lineage (that is `medium`). `same` lineages,
@@ -796,11 +800,16 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
     `min_distinct` witnesses. A match that binds fewer cannot prove its threshold and is refused as unrepresentable.
   * Truncation can indirectly lower confidence: dropping the event that supported a link on the matched path leaves it
     omitted or `inferred`, and `low` if the rule requires it.
-  * **Deferred, not emitted:** whether identity doubt on a bound event that directly decides a `same` lineage or a
-    threshold's counting process should be `low`. Today it is `medium`.
+  * **Agreed (M7 owner):** identity uncertainty in a `same` lineage or a threshold's counting process stays `medium`
+    while the required condition is still verifiable (the equality of the bound process ids, `min_distinct` witnesses).
+    It weakens attribution; it does not prevent verification. `low` is for a required condition that cannot be
+    established. A parent disagreement from an event with an uncertain identity attribution is `medium` too.
+  * **Not agreed yet (B3):** whether M7 accepts a non-native (fallback) non-start event naming the parent as support for
+    an `inferred` link. A4a cites such an event with the identity and ancestry gaps; this follows the agreed principle
+    but waits for the M7 owner's confirmation.
   * **Parent PID:** only a positive `ppid` observes anything. 0 means unknown (the graph's own marker; nothing in the
     adapters or contracts says a sensor's 0 means "no parent") and a negative value is not a PID: neither contradicts a
-    parent. A conflicting parent instance id, or a different positive PID, does.
+    parent. A conflicting parent instance id, or a different positive PID, from a natively identified event does.
 * **`local_response`:** `{action: none, status: not_requested}`, or, for a rule that requests a response,
   `{action: terminate_process, status: not_requested, target_process_instance_id, detail}` where `detail` says nothing
   was submitted or executed. A4a never reports `dry_run`, `executed`, `denied` or `failed`.

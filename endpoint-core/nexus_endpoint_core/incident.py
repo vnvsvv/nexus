@@ -60,8 +60,11 @@ Evidence (one match)
       natively identified event, else the earliest one. It is ``observed`` only when the cited event is the child's
       process start (docs/02 section 2) with a native identity, neither the child nor the parent is a placeholder, the
       parent's identity is native, and no included event of the child names another parent or a parent PID other
-      than the parent's; otherwise ``inferred`` with a note. A link resting on a non-start event, or contradicted, also
-      gets a ``PARENT_NOT_OBSERVED`` gap. Missing identity metadata counts as native only for a process the graph saw
+      than the parent's; otherwise ``inferred`` with a note. A link resting on a non-start event, or disputed, also
+      gets a ``PARENT_NOT_OBSERVED`` gap. A dispute is DEFINITIVE (a contradiction) only when a natively identified
+      event of a child the graph saw starting names another parent instance or a different positive parent PID. An
+      event whose identity attribution is uncertain (``pid_start_time``, ``unknown`` or any non-native resolution), or
+      any event of a placeholder child, is disclosed in the note and a gap but disproves nothing. Missing identity metadata counts as native only for a process the graph saw
       starting, so the activity edges of a placeholder process are ``inferred`` too. A parent link that no included event names (it is known only to the process graph, for example from a
       seeded start) is omitted and reported as ``PARENT_NOT_OBSERVED``. The node's ``parent_process_instance_id`` keeps
       the graph's value either way.
@@ -84,7 +87,7 @@ Gaps and confidence
     * ``PARENT_NOT_OBSERVED`` for a root without a parent identity (whatever its parent PID, including 0) or with a
       placeholder or missing parent, for a missing or placeholder parent of a bound or path process, for unresolved
       ancestry reported by the sensor (endpoint-core README, "Unresolved ancestry"), and for every omitted
-      ``PARENT_OF`` link, link resting on a non-start event, or contradicted link. A reason whose parent is now
+      ``PARENT_OF`` link, link resting on a non-start event, or disputed link. A reason whose parent is now
       established is an ``OTHER`` historical note.
     * ``IDENTITY_INFERRED`` for every included event whose identity was not resolved natively, every included
       placeholder process, and every included process whose start the graph saw with a non-native identity when that
@@ -109,11 +112,13 @@ Gaps and confidence
       ``low`` when a lineage the rule REQUIRES (a sequence step with ``child_of`` or ``descendant_of``) cannot be
       established from the published ``PARENT_OF`` relationships: following them upward from the bound process of the
       step does not reach the process of its ``of`` step within the allowed generations, because a link is omitted or
-      contradicted by an included event of the child. The engine verified the lineage on its graph, so this is a valid
-      detection the incident cannot prove, not an invalid one; the check needs only the published incident and the rule
+      definitively contradicted by a natively identified event of the child (see above). The engine verified the lineage
+      on its graph, so this is a valid detection the incident cannot prove, not an invalid one; the check needs only the published incident and the rule
       definition. An inferred but evidence-backed link does not break the chain. ``same`` lineages, single rules and
-      threshold rules never give ``low``. DEFERRED, not emitted: identity doubt on a bound event that directly decides
-      a ``same`` lineage or a threshold's counting process (undecided whether it should be ``low``).
+      threshold rules never give ``low``. AGREED (M7 owner): identity uncertainty in a ``same`` lineage or a threshold
+      stays ``medium`` while the required condition is still verifiable (it weakens attribution); ``low`` is for a
+      required condition that cannot be established. A disagreement about the parent from an event with an uncertain
+      identity attribution is likewise ``medium``, never ``low`` by itself.
       ``medium`` when any process in the incident is a placeholder or any included event has a non-native identity
       (docs/07 section 2.8, anywhere in the incident), or when a missing, placeholder, omitted, contradicted or
       non-start-supported parent concerns the root, a bound process or a path between them (the root's OWN parent is
@@ -901,8 +906,9 @@ class IncidentBuilder:
 
         A sequence step with ``child_of`` (one generation) or ``descendant_of`` (``max_depth`` generations) holds only
         if the process of its bound event reaches the process of the ``of`` step by following published ``PARENT_OF``
-        relationships upward. A link that is omitted (no included event names the parent) or contradicted by an
-        included event of the child breaks the chain. An inferred link does not: it is evidence-backed, the doubt is
+        relationships upward. A link that is omitted (no included event names the parent) or definitively
+        contradicted (a natively identified event of the child names another parent; an uncertain attribution does
+        not count) breaks the chain. An inferred link does not: it is evidence-backed, the doubt is
         already medium. ``same`` needs no relationship (equal process ids of the two bound events), and single and
         threshold rules have no lineage. The check uses only the published incident and the rule definition, so an
         auditor can repeat it without the graph. The engine verified the lineage on the graph, so this is a valid
@@ -1018,7 +1024,7 @@ class IncidentBuilder:
         omitted and reported as a gap. A PARENT_OF link is observed only when the child's own included process_start
         names the parent (docs/02 section 2), both identities are trustworthy, and no included event of the child
         contradicts it. Ancestry doubt about a process on the matched path lowers confidence. Also returns the
-        (parent, child) pairs whose link is contradicted by an included event of the child."""
+        (parent, child) pairs whose link is DEFINITIVELY contradicted (see the comment on ``firm`` below)."""
         included = set(order)
         out: list[dict[str, Any]] = []
         contradicted: set[tuple[str, str]] = set()
@@ -1053,18 +1059,36 @@ class IncidentBuilder:
                 doubts.append("the parent is a placeholder: its start was not observed")
             elif (parent_resolution := _stored_resolution(parent)) is not None:
                 doubts.append(f"the parent's identity was resolved by {parent_resolution!r}, not natively")
-            other_parents = sorted({e.parent_process_instance_id for e in events} - {None, parent_id})
             # Only a positive parent PID observes anything: 0 is the graph's own "unknown" marker, no source establishes
             # that a sensor's 0 means "no parent", and a negative value is not a PID (the Linux adapter drops it).
             parent_pid = None if parent.placeholder or parent.pid <= 0 else parent.pid
-            other_ppids = sorted({e.ppid for e in events if e.ppid is not None and e.ppid > 0 and parent_pid is not None}
-                                 - {parent_pid})
-            if other_parents or other_ppids:
-                contradicted.add((parent_id, pid))
-                said = ", ".join([*other_parents, *(f"parent PID {p}" for p in other_ppids)])
-                doubts.append(f"included events of the child disagree about its parent ({said})")
-                gaps.add("PARENT_NOT_OBSERVED", f"included events of {pid} disagree about its parent: {parent_id} "
-                         f"(pid {parent.pid}) and {said}", [parent_id, pid, *other_parents], on_path=pid in path)
+
+            def others(group: list[HostEvent]) -> tuple[list[str], list[int]]:
+                return (sorted({e.parent_process_instance_id for e in group} - {None, parent_id}),
+                        sorted({e.ppid for e in group if e.ppid is not None and e.ppid > 0 and parent_pid is not None}
+                               - {parent_pid}))
+
+            # A definitive contradiction needs a natively identified observation of a process the graph saw starting.
+            # An event whose identity attribution is uncertain (pid_start_time, unknown, any non-native resolution) or
+            # any event of a placeholder child can disagree, and is disclosed, but proves nothing about the ancestry.
+            firm = [] if node.placeholder else [e for e in events if _inferred_resolution(e) is None]
+            soft = [e for e in events if e not in firm]
+            firm_parents, firm_ppids = others(firm)
+            soft_parents, soft_ppids = others(soft)
+            if firm_parents or firm_ppids or soft_parents or soft_ppids:
+                all_parents = sorted({*firm_parents, *soft_parents})
+                said = ", ".join([*all_parents, *(f"parent PID {p}" for p in sorted({*firm_ppids, *soft_ppids}))])
+                if firm_parents or firm_ppids:
+                    contradicted.add((parent_id, pid))
+                    doubts.append(f"included events of the child disagree about its parent ({said})")
+                    gaps.add("PARENT_NOT_OBSERVED", f"included events of {pid} disagree about its parent: {parent_id} "
+                             f"(pid {parent.pid}) and {said}", [parent_id, pid, *all_parents], on_path=pid in path)
+                else:
+                    doubts.append(f"included events of the child with an uncertain identity attribution name another "
+                                  f"parent ({said}); this does not disprove the link")
+                    gaps.add("PARENT_NOT_OBSERVED", f"included events of {pid} with an uncertain identity attribution "
+                             f"name another parent ({said}): the link to {parent_id} (pid {parent.pid}) stands as "
+                             "inferred", [parent_id, pid, *all_parents], on_path=pid in path)
             out.append(Relationship(**{"type": "PARENT_OF", "from": parent_id, "to": pid,
                                        "basis": "inferred" if doubts else "observed",
                                        "evidence_event_ids": [support.event_id], "note": "; ".join(doubts) or None})
