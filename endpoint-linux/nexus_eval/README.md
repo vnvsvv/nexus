@@ -173,22 +173,36 @@ that references resolve uniquely, embedded IDs and endpoint scope agree,
 and events support the relationship type, process and target. Network
 connections must agree with their referenced connection events, including
 tuple, direction and first-seen time. Rule bindings must point to matched
-evidence of the canonical step type available by the reported match timestamp. Static Linux executable, file, network and directly decidable lineage constraints
-are checked against compiled canonical step metadata. Full rule-match semantics
-remain unverified. Unknown versions or unavailable metadata yield a finding.
+evidence of the canonical step type available by the reported match timestamp.
+The audit checks static predicates and required lineage against canonical rule
+metadata. It follows published, evidence-backed parent edges for `child_of`
+and `descendant_of`, applying the configured depth and self-inclusion rules.
+For `same`, it compares the bound process identities. Missing support produces
+`RULE_LINEAGE_UNVERIFIABLE`. Contradictory native evidence produces
+`RULE_LINEAGE_MISMATCH`. Full rule-match semantics remain unverified. Unknown versions or unavailable metadata yield a finding.
 An identical replay is indexed once. Conflicting native identity, parent or
 lifetime observations make dependent identities and references unusable. A procFS
 snapshot supplies no native start time. A recorded wait bounds termination from
 above, while an ordinary window end alone supplies no such bound.
 
-Fallback or placeholder identity and unresolved parentage require relevant
-`IDENTITY_INFERRED` or `PARENT_NOT_OBSERVED` gaps as applicable. A gap can be
-incident-wide or scoped to the affected process or event. Claimed observed
-edges with uncertain identity or ancestry and incidents with confidence above
-medium are flagged. An explicit parent identity can anchor a process-start
-event even when that external parent is outside the incident graph.
+A trustworthy child start that names the exact parent supports an observed
+parent edge. A Linux non-start event naming that parent supports an inferred
+edge with an ancestry gap. A usable PID/start-time fallback citation also needs
+an identity-inference gap. Numeric PPID alone does not establish a parent
+instance. Non-positive PPIDs represent unknown values.
+
+Placeholder or fallback identity anywhere in the incident caps confidence at
+medium. Missing or contradicted required parent lineage caps it at low. Other
+ancestry gaps on the matched path can cap it at medium. An unknown or
+placeholder root parent requires a `PARENT_NOT_OBSERVED` gap without a
+confidence penalty by itself. A native event can name a root parent outside the
+incident. Equal usable process-instance IDs satisfy `same` even with
+PID/start-time fallback, which retains the identity gap and confidence cap.
+
 Evidence findings and reconstruction verdicts answer different questions.
-The evaluator reports both and preserves the supplied incident.
+Reconstruction compares reported claims with the independent manifest.
+An edge without an acceptable citation cannot establish rule lineage or
+increase the verified-and-audited relationship count.
 
 ## Test with fixtures
 

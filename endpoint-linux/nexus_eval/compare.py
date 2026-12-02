@@ -139,7 +139,9 @@ def run_supported(run: Run, evidence: Evidence) -> bool:
             return True
         for child, event in anchors:
             parent_pid = run.processes[child].parent_pid
-            if parent_pid is None or event.ppid not in (None, parent_pid):
+            if not parent_pid or (
+                event.ppid is not None and event.ppid > 0 and event.ppid != parent_pid
+            ):
                 continue
             for other, anchor in anchors:
                 if (
@@ -205,7 +207,7 @@ def match_processes(run: Run, evidence: Evidence) -> list[dict[str, Any]]:
             ppids = {
                 ev.ppid
                 for ev in events
-                if ev.ppid is not None and not inferred_identity(ev)
+                if ev.ppid is not None and ev.ppid > 0 and not inferred_identity(ev)
             }
             parent_ids = {
                 event.parent_process_instance_id
@@ -215,12 +217,17 @@ def match_processes(run: Run, evidence: Evidence) -> list[dict[str, Any]]:
             parent_ids.add(node.parent_process_instance_id)
             for parent_id in parent_ids:
                 parent = evidence.nodes.get(parent_id)
-                if parent and parent_id not in evidence.conflicted_processes:
+                if (
+                    parent
+                    and parent.pid > 0
+                    and not parent.placeholder
+                    and parent_id not in evidence.conflicted_processes
+                ):
                     ppids.add(parent.pid)
             possible[index].append((node, support, ppids))
         # Use raw process-start PPID as a discriminator, independently of incident edges.
         # A unique timed process can still have incorrect reconstructed ancestry.
-        if len(possible[index]) > 1 and expected.parent_pid is not None:
+        if len(possible[index]) > 1 and expected.parent_pid:
             consistent = [
                 row
                 for row in possible[index]
@@ -290,7 +297,7 @@ def match_processes(run: Run, evidence: Evidence) -> list[dict[str, Any]]:
                 reason="Unique PID and exact executable with compatible positive timing.",
             )
             expected_ppid = run.processes[index].parent_pid
-            if expected_ppid is not None and candidates[0][2] - {expected_ppid}:
+            if expected_ppid and candidates[0][2] - {expected_ppid}:
                 row["parent_pid_conflict"] = True
         results.append(row)
     return results
@@ -329,7 +336,7 @@ def compare_parent(
             UNVERIFIABLE, "Child process was not independently identified.", []
         )
     expected = run.processes[child].parent_pid
-    if expected is not None and parent is None:
+    if expected and parent is None:
         # An external parent's PID can be established by the child's native
         # start observation naming that exact instance. A bare edge ID cannot.
         observed_ppids = {
@@ -339,12 +346,13 @@ def compare_parent(
             and not inferred_identity(ev)
             and ev.parent_process_instance_id == edge.from_
             and ev.ppid is not None
+            and ev.ppid > 0
         }
         if len(observed_ppids) == 1 and expected not in observed_ppids:
             return verdict(
                 INCORRECT, "The reported parent has the wrong observed PID.", [child]
             )
-    if parent is None or expected is None:
+    if parent is None or not expected:
         return verdict(
             UNVERIFIABLE,
             "Manifest parent PID or reported parent process identity is unavailable.",

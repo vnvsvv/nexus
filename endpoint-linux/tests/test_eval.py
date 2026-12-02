@@ -502,9 +502,8 @@ def test_external_parent_without_native_id_requires_gap(tmp_path, incident, mani
     incident["process_nodes"][0].pop("parent_process_instance_id")
     incident["evidence"][0]["event"].pop("parent_process_instance_id")
     findings = run(tmp_path, incident, manifest)["evidence_integrity"]["findings"]
-    assert {(item["code"], item["location"]) for item in findings} >= {
+    assert {(item["code"], item["location"]) for item in findings} == {
         ("MISSING_UNCERTAINTY_GAP", "process_nodes/0"),
-        ("OVERSTATED_CONFIDENCE", "confidence"),
     }
 
 
@@ -521,7 +520,10 @@ def test_dns_relationship_is_audited_outside_precision(tmp_path, incident, manif
     result = run(tmp_path, incident, manifest)
     assert result["edge_precision"]["denominator"] == 5
     assert result["evidence_integrity"]["relationships_audited"] == 6
-    assert result["evidence_integrity"]["findings"][0]["location"] == "relationships/5"
+    assert any(
+        f["location"] == "relationships/5"
+        for f in result["evidence_integrity"]["findings"]
+    )
 
 
 def test_no_output_overwrites_input_or_other_format(tmp_path):
@@ -579,7 +581,7 @@ def test_network_event_can_be_compared_when_host_connection_is_missing(
     result = run(tmp_path, incident, manifest)
     assert result["relationships"][4]["classification"] == "VERIFIED_CORRECT"
     assert [f["code"] for f in result["evidence_integrity"]["findings"]] == [
-        "MISSING_SUPPORTED_HOST_CONNECTION"
+        "MISSING_SUPPORTED_HOST_CONNECTION",
     ]
 
 
@@ -936,6 +938,13 @@ def test_native_activity_after_exit_disputes_lifetime(tmp_path, incident, manife
 
 def test_replay_is_disclosed_without_failing_audit(tmp_path, incident, manifest):
     item = incident["evidence"][0]
+    incident["gaps"].append(
+        {
+            "code": "PARENT_NOT_OBSERVED",
+            "message": "Root parent outside incident.",
+            "related": [incident["root_process_instance_id"]],
+        }
+    )
     incident["evidence"].append(deepcopy(item))
     audit = run(tmp_path, incident, manifest)["evidence_integrity"]
     assert audit["status"] == "PASS"
@@ -1348,3 +1357,501 @@ def test_placeholder_node_requires_its_own_gap(tmp_path, incident, manifest):
     assert ("MISSING_UNCERTAINTY_GAP", "process_nodes/2") in {
         (f["code"], f["location"]) for f in result["evidence_integrity"]["findings"]
     }
+
+
+@pytest.mark.parametrize("basis", ["inferred", "observed"])
+def test_native_non_start_parent_citation(tmp_path, incident, manifest, basis):
+    edge = incident["relationships"][1]
+    edge.update(basis=basis, evidence_event_ids=[incident["evidence"][3]["event_id"]])
+    incident["gaps"].append(
+        {
+            "code": "PARENT_NOT_OBSERVED",
+            "message": "Parent link uses a file event.",
+            "related": [edge["to"]],
+        }
+    )
+    result = run(tmp_path, incident, manifest)
+    audit = result["evidence_integrity"]
+    codes = {f["code"] for f in audit["findings"]}
+    assert (1 in audit["passed_relationship_indices"]) == (basis == "inferred")
+    assert ("RULE_LINEAGE_UNVERIFIABLE" in codes) == (basis == "observed")
+    assert "OVERSTATED_CONFIDENCE" in codes
+    assert result["expected_edge_coverage"]["value"] == 1
+
+
+@pytest.mark.parametrize("ppid", [0, -1, 9000])
+def test_parent_pid_observations_ignore_nonpositive_values(
+    tmp_path, incident, manifest, ppid
+):
+    incident["evidence"][2]["event"]["ppid"] = ppid
+    result = run(tmp_path, incident, manifest)
+    audit = result["evidence_integrity"]
+    assert (1 in audit["passed_relationship_indices"]) == (ppid <= 0)
+    assert result["process_recall"]["numerator"] == (4 if ppid <= 0 else 3)
+    assert ("PROCESS_ANCESTRY_CONFLICT" in {f["code"] for f in audit["findings"]}) == (
+        ppid > 0
+    )
+    assert any(f["code"].startswith("RULE_LINEAGE_") for f in audit["findings"]) == (
+        ppid > 0
+    )
+
+
+@pytest.mark.parametrize("gap_present", [True, False])
+def test_unknown_root_ppid_zero_needs_gap_without_confidence_cap(
+    tmp_path, incident, manifest, gap_present
+):
+    root = incident["process_nodes"][0]
+    root.pop("parent_process_instance_id")
+    root_event = incident["evidence"][0]["event"]
+    root_event.pop("parent_process_instance_id")
+    root_event["ppid"] = 0
+    if gap_present:
+        incident["gaps"].append(
+            {
+                "code": "PARENT_NOT_OBSERVED",
+                "message": "Root parent unknown.",
+                "related": [root["process_instance_id"]],
+            }
+        )
+    result = run(tmp_path, incident, manifest)
+    codes = {f["code"] for f in result["evidence_integrity"]["findings"]}
+    assert ("MISSING_UNCERTAINTY_GAP" in codes) != gap_present
+    assert "OVERSTATED_CONFIDENCE" not in codes
+    assert result["root"]["classification"] == "CORRECT"
+
+
+@pytest.mark.parametrize("confidence", ["medium", "low"])
+def test_missing_required_lineage_cannot_use_node_parent(
+    tmp_path, incident, manifest, confidence
+):
+    del incident["relationships"][1]
+    incident["confidence"] = confidence
+    result = run(tmp_path, incident, manifest)
+    codes = {f["code"] for f in result["evidence_integrity"]["findings"]}
+    assert "RULE_LINEAGE_UNVERIFIABLE" in codes
+    assert "RULE_LINEAGE_MISMATCH" not in codes
+    assert ("OVERSTATED_CONFIDENCE" in codes) == (confidence == "medium")
+    assert result["expected_edge_coverage"]["value"] == 0.8
+
+
+def test_exact_parent_conflict_remains_with_unknown_ppid(tmp_path, incident, manifest):
+    event = incident["evidence"][3]["event"]
+    event["parent_process_instance_id"] = incident["root_process_instance_id"]
+    event["ppid"] = 0
+    result = run(tmp_path, incident, manifest)
+    codes = {f["code"] for f in result["evidence_integrity"]["findings"]}
+    assert {
+        "PROCESS_ANCESTRY_CONFLICT",
+        "RULE_LINEAGE_MISMATCH",
+        "OVERSTATED_CONFIDENCE",
+    } <= codes
+
+
+def test_ppid_alone_does_not_back_exact_inferred_parent(tmp_path, incident, manifest):
+    edge = incident["relationships"][1]
+    edge["basis"] = "inferred"
+    incident["evidence"][2]["event"].pop("parent_process_instance_id")
+    result = run(tmp_path, incident, manifest)
+    findings = result["evidence_integrity"]["findings"]
+    assert any(
+        f["code"] == "IRRELEVANT_RELATIONSHIP_EVIDENCE"
+        and f["location"] == "relationships/1"
+        for f in findings
+    )
+    assert any(f["code"] == "RULE_LINEAGE_UNVERIFIABLE" for f in findings)
+
+
+@pytest.mark.parametrize(
+    "relation,of,depth,include_self,expected",
+    [
+        ("same", "shell", None, False, "RULE_LINEAGE_MISMATCH"),
+        ("same", "read", None, False, None),
+        ("child_of", "shell", None, False, None),
+        ("child_of", "interp", None, False, "RULE_LINEAGE_MISMATCH"),
+        ("descendant_of", "interp", 1, False, "RULE_LINEAGE_MISMATCH"),
+        ("descendant_of", "interp", 2, False, None),
+        ("descendant_of", "read", 2, True, None),
+        ("descendant_of", "read", 2, False, "RULE_LINEAGE_MISMATCH"),
+    ],
+)
+def test_lineage_rule_variants(
+    tmp_path,
+    incident,
+    manifest,
+    monkeypatch,
+    relation,
+    of,
+    depth,
+    include_self,
+    expected,
+):
+    from nexus_endpoint_core.rules import Lineage
+    from nexus_eval import evidence
+
+    steps = evidence.rule_steps().copy()
+    key = ("NX-LIN-001", "1.0")
+    steps[key] = steps[key].copy()
+    extra = {"max_depth": depth, "include_self": include_self} if depth else {}
+    lineage = Lineage(relation=relation, of=of, **extra)
+    steps[key]["read"] = steps[key]["read"].model_copy(update={"lineage": lineage})
+    monkeypatch.setattr(evidence, "rule_steps", lambda: steps)
+    result = run(tmp_path, incident, manifest)
+    ref = incident["rule_matches"][0]["bindings"]["read"]
+    found = [
+        f["code"]
+        for f in result["evidence_integrity"]["findings"]
+        if f["code"].startswith("RULE_LINEAGE_") and f.get("reference") == ref
+    ]
+    assert found == ([expected] if expected else [])
+    if relation == "same":
+        assert not any(
+            f["code"] == "OVERSTATED_CONFIDENCE"
+            for f in result["evidence_integrity"]["findings"]
+        )
+
+
+@pytest.mark.parametrize("doubt", ["placeholder", "fallback"])
+def test_identity_doubt_outside_matched_path_caps_confidence(
+    tmp_path, incident, manifest, doubt
+):
+    root = incident["process_nodes"][0]
+    parent = root | {
+        "process_instance_id": root["parent_process_instance_id"],
+        "pid": 1800,
+        "binary": "/usr/bin/parent",
+        "role": "context",
+    }
+    parent.pop("parent_process_instance_id")
+    parent["placeholder"] = doubt == "placeholder"
+    incident["process_nodes"].append(parent)
+    if doubt == "fallback":
+        event = deepcopy(incident["evidence"][0]["event"])
+        event.update(
+            process_instance_id=parent["process_instance_id"],
+            pid=1800,
+            binary=parent["binary"],
+            event_id="linux-vm-01:evt-000000000abc",
+        )
+        event.pop("parent_process_instance_id")
+        event["attributes"]["identity_resolution"] = "pid_start_time"
+        incident["evidence"].append(
+            {"event_id": event["event_id"], "event": event, "role": "context"}
+        )
+    result = run(tmp_path, incident, manifest)
+    findings = result["evidence_integrity"]["findings"]
+    assert any(
+        f["code"] == "OVERSTATED_CONFIDENCE" and "medium" in f["detail"]
+        for f in findings
+    )
+    assert not any(f["code"].startswith("RULE_LINEAGE_") for f in findings)
+
+
+def test_nonpositive_manifest_parent_pid_is_unknown(tmp_path, incident, manifest):
+    manifest["steps"][2]["parent_pid"] = 0
+    result = run(tmp_path, incident, manifest)
+    assert result["process_recall"]["value"] == 1
+    assert not result["processes"][2].get("parent_pid_conflict")
+    assert result["relationships"][1]["classification"] == "UNVERIFIABLE"
+    assert result["expected_edge_coverage"]["denominator"] == 4
+
+
+def test_native_root_event_can_name_unpublished_parent(tmp_path, incident, manifest):
+    root = incident["process_nodes"][0]
+    parent = "linux-vm-01:sshd"
+    root["parent_process_instance_id"] = parent
+    incident["evidence"][0]["event"]["parent_process_instance_id"] = parent
+    audit = run(tmp_path, incident, manifest)["evidence_integrity"]
+    assert not any(f["location"] == "process_nodes/0" for f in audit["findings"])
+    assert not any(f["code"] == "OVERSTATED_CONFIDENCE" for f in audit["findings"])
+
+
+@pytest.mark.parametrize("fallback_index", [None, 0, 3])
+def test_same_lineage_verifies_equal_native_or_fallback_ids(
+    tmp_path, incident, manifest, monkeypatch, fallback_index
+):
+    from nexus_endpoint_core.rules import Lineage
+    from nexus_eval import evidence
+
+    steps = evidence.rule_steps().copy()
+    key = ("NX-LIN-001", "1.0")
+    steps[key] = steps[key].copy()
+    steps[key]["read"] = steps[key]["read"].model_copy(
+        update={"lineage": Lineage(relation="same", of="interp")}
+    )
+    monkeypatch.setattr(evidence, "rule_steps", lambda: steps)
+    root = incident["evidence"][0]["event"]
+    read = incident["evidence"][3]["event"]
+    for field in (
+        "process_instance_id",
+        "parent_process_instance_id",
+        "pid",
+        "ppid",
+        "binary",
+    ):
+        read[field] = root[field]
+    if fallback_index is not None:
+        event = incident["evidence"][fallback_index]["event"]
+        event["attributes"]["identity_resolution"] = "pid_start_time"
+        incident["gaps"].append(
+            {
+                "code": "IDENTITY_INFERRED",
+                "message": "Fallback identity.",
+                "related": [event["event_id"]],
+            }
+        )
+    run(tmp_path, incident, manifest)
+    report = json.loads((tmp_path / "report.json").read_text())
+    audit = (
+        report["runs"][0].get("evidence_integrity")
+        or report["other_incident_audits"][0]["evidence_integrity"]
+    )
+    assert not any(
+        f["code"].startswith("RULE_LINEAGE_") and f.get("reference") == read["event_id"]
+        for f in audit["findings"]
+    )
+    confidence = [
+        f["detail"] for f in audit["findings"] if f["code"] == "OVERSTATED_CONFIDENCE"
+    ]
+    assert bool(confidence) == (fallback_index is not None)
+    assert all("medium" in detail for detail in confidence)
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("native", None),
+        ("fallback", None),
+        ("no_identity_gap", "MISSING_UNCERTAINTY_GAP"),
+        ("no_parent_gap", "MISSING_UNCERTAINTY_GAP"),
+        ("wrong_parent", "IRRELEVANT_RELATIONSHIP_EVIDENCE"),
+        ("wrong_ppid", "IRRELEVANT_RELATIONSHIP_EVIDENCE"),
+        ("observed", "OVERSTATED_EDGE_BASIS"),
+        ("windows", "IRRELEVANT_RELATIONSHIP_EVIDENCE"),
+        ("lifetime", "RELATIONSHIP_IDENTITY_CONFLICT"),
+    ],
+)
+def test_non_start_parent_citation_mutations(incident, change, expected):
+    from nexus_eval.evidence import Evidence
+
+    from nexus_contracts import Incident
+
+    edge = incident["relationships"][1]
+    read = incident["evidence"][3]["event"]
+    edge.update(
+        evidence_event_ids=[read["event_id"]],
+        basis="observed" if change == "observed" else "inferred",
+    )
+    incident["confidence"] = "medium"
+    if change != "native":
+        read["attributes"]["identity_resolution"] = "pid_start_time"
+        if change != "no_identity_gap":
+            incident["gaps"].append(
+                {
+                    "code": "IDENTITY_INFERRED",
+                    "message": "Fallback.",
+                    "related": [read["event_id"]],
+                }
+            )
+    if change != "no_parent_gap":
+        incident["gaps"].append(
+            {
+                "code": "PARENT_NOT_OBSERVED",
+                "message": "Non-start link.",
+                "related": [edge["to"]],
+            }
+        )
+    if change == "wrong_parent":
+        read["parent_process_instance_id"] = incident["root_process_instance_id"]
+        read["ppid"] = 0
+    if change == "wrong_ppid":
+        read["ppid"] = 9999
+    if change == "windows":
+        incident["os"] = "windows"
+        for item in incident["evidence"]:
+            item["event"]["os"] = "windows"
+    if change == "lifetime":
+        # The fallback citation is the only event claiming this exact parent.
+        # Its PID alone must not bypass independently known start/end bounds.
+        incident["process_nodes"][2].pop("parent_process_instance_id")
+        for item in incident["evidence"]:
+            event = item["event"]
+            if event is not read and event["process_instance_id"] == edge["to"]:
+                event.pop("parent_process_instance_id", None)
+                event["ppid"] = 0
+        incident["process_nodes"][1]["end_time_utc"] = "2026-11-15T10:30:02.020Z"
+    audit = Evidence(Incident.model_validate(incident)).audit()
+    codes = {f["code"] for f in audit["findings"] if f["location"] == "relationships/1"}
+    if expected:
+        assert expected in codes
+        assert 1 not in audit["passed_relationship_indices"]
+        if change in ("no_parent_gap", "no_identity_gap"):
+            assert any(
+                f["code"] == "RULE_LINEAGE_UNVERIFIABLE"
+                and f.get("reference") == read["event_id"]
+                for f in audit["findings"]
+            )
+    else:
+        assert not codes
+        assert 1 in audit["passed_relationship_indices"]
+        assert not any(f["code"].startswith("RULE_LINEAGE_") for f in audit["findings"])
+
+
+@pytest.mark.parametrize("kind", ["missing", "zero", "placeholder"])
+def test_unknown_or_placeholder_root_parent_still_requires_gap(incident, kind):
+    from nexus_eval.evidence import Evidence
+
+    from nexus_contracts import Incident
+
+    root = incident["process_nodes"][0]
+    event = incident["evidence"][0]["event"]
+    if kind == "placeholder":
+        incident["process_nodes"].append(
+            {
+                "process_instance_id": root["parent_process_instance_id"],
+                "pid": event["ppid"],
+                "binary": "<unknown>",
+                "placeholder": True,
+            }
+        )
+    else:
+        root.pop("parent_process_instance_id")
+        event.pop("parent_process_instance_id")
+        event.pop("ppid")
+        if kind == "zero":
+            event["ppid"] = 0
+    audit = Evidence(Incident.model_validate(incident)).audit()
+    assert any(
+        f["code"] == "MISSING_UNCERTAINTY_GAP" and f["location"] == "process_nodes/0"
+        for f in audit["findings"]
+    )
+    assert any(f["code"] == "OVERSTATED_CONFIDENCE" for f in audit["findings"]) == (
+        kind == "placeholder"
+    )
+
+
+def test_two_linked_anchors_allow_unknown_ppid(tmp_path, incident, manifest):
+    bindings = incident["rule_matches"][0]["bindings"]
+    del bindings["read"], bindings["net"]
+    incident["evidence"][1]["event"]["ppid"] = 0
+    result = run(tmp_path, incident, manifest)
+    assert result["status"] == "EVALUATED"
+    assert result["relationships"][0]["classification"] == "VERIFIED_CORRECT"
+
+
+def test_external_parent_ppid_zero_cannot_disprove_parent(tmp_path, incident, manifest):
+    parent = incident["process_nodes"][0]["parent_process_instance_id"]
+    shell = incident["process_nodes"][1]
+    shell["parent_process_instance_id"] = parent
+    incident["evidence"][1]["event"].update(parent_process_instance_id=parent, ppid=0)
+    incident["relationships"][0]["from"] = parent
+    result = run(tmp_path, incident, manifest)
+    assert result["process_recall"]["value"] == 1
+    assert result["relationships"][0]["classification"] == "UNVERIFIABLE"
+
+
+def test_lineage_rejects_multiple_published_parents(tmp_path, incident, manifest):
+    edge = incident["relationships"][1]
+    incident["relationships"].append(
+        edge | {"from": incident["root_process_instance_id"]}
+    )
+    result = run(tmp_path, incident, manifest)
+    findings = result["evidence_integrity"]["findings"]
+    ref = incident["rule_matches"][0]["bindings"]["read"]
+    assert any(
+        f["code"] == "RULE_LINEAGE_UNVERIFIABLE" and f.get("reference") == ref
+        for f in findings
+    )
+
+
+def test_fallback_parent_disagreement_cannot_refute_native_citation(
+    tmp_path, incident, manifest
+):
+    event = deepcopy(incident["evidence"][3]["event"])
+    event["event_id"] = "linux-vm-01:evt-000000000abc"
+    event["attributes"]["identity_resolution"] = "pid_start_time"
+    event["parent_process_instance_id"] = incident["root_process_instance_id"]
+    event["ppid"] = 9999
+    incident["evidence"].append(
+        {"event_id": event["event_id"], "event": event, "role": "context"}
+    )
+    incident["gaps"].append(
+        {
+            "code": "IDENTITY_INFERRED",
+            "message": "Fallback.",
+            "related": [event["event_id"]],
+        }
+    )
+    incident["confidence"] = "medium"
+    result = run(tmp_path, incident, manifest)
+    assert result["evidence_integrity"]["status"] == "PASS"
+    assert result["edge_precision"]["value"] == 1
+
+
+@pytest.mark.parametrize("confidence", ["high", "medium"])
+def test_omitted_matched_path_parent_caps_at_medium(
+    tmp_path, incident, manifest, monkeypatch, confidence
+):
+    from nexus_eval import evidence
+
+    steps = evidence.rule_steps().copy()
+    key = ("NX-LIN-001", "1.0")
+    steps[key] = steps[key].copy()
+    steps[key]["read"] = steps[key]["read"].model_copy(update={"lineage": None})
+    monkeypatch.setattr(evidence, "rule_steps", lambda: steps)
+    del incident["relationships"][1]
+    incident["confidence"] = confidence
+    result = run(tmp_path, incident, manifest)
+    findings = result["evidence_integrity"]["findings"]
+    assert not any(f["code"].startswith("RULE_LINEAGE_") for f in findings)
+    caps = [f["detail"] for f in findings if f["code"] == "OVERSTATED_CONFIDENCE"]
+    assert bool(caps) == (confidence == "high")
+    assert all("medium" in cap for cap in caps)
+    assert result["edge_precision"]["value"] == 1
+    assert result["expected_edge_coverage"]["value"] == 0.8
+
+
+def test_native_non_start_claim_preserves_parent_lifetime_guard(
+    tmp_path, incident, manifest
+):
+    reader = incident["process_nodes"][2]
+    reader.pop("parent_process_instance_id")
+    read = incident["evidence"][3]["event"]
+    for item in incident["evidence"]:
+        event = item["event"]
+        if (
+            event is not read
+            and event["process_instance_id"] == reader["process_instance_id"]
+        ):
+            event.pop("parent_process_instance_id", None)
+            event["ppid"] = 0
+    incident["process_nodes"][1]["end_time_utc"] = "2026-11-15T10:30:02.020Z"
+    result = run(tmp_path, incident, manifest)
+    assert result["process_recall"]["numerator"] < 4
+    assert any(
+        f["code"] == "PARENT_PROCESS_LIFETIME_CONFLICT"
+        and f.get("reference") == reader["process_instance_id"]
+        for f in result["evidence_integrity"]["findings"]
+    )
+
+
+def test_native_child_of_contradiction_survives_unpublished_edge(
+    tmp_path, incident, manifest, monkeypatch
+):
+    from nexus_endpoint_core.rules import Lineage
+    from nexus_eval import evidence
+
+    steps = evidence.rule_steps().copy()
+    key = ("NX-LIN-001", "1.0")
+    steps[key] = steps[key].copy()
+    steps[key]["read"] = steps[key]["read"].model_copy(
+        update={"lineage": Lineage(relation="child_of", of="interp")}
+    )
+    monkeypatch.setattr(evidence, "rule_steps", lambda: steps)
+    del incident["relationships"][1]
+    result = run(tmp_path, incident, manifest)
+    findings = result["evidence_integrity"]["findings"]
+    assert any(
+        f["code"] == "RULE_LINEAGE_MISMATCH"
+        and f.get("reference") == incident["rule_matches"][0]["bindings"]["read"]
+        for f in findings
+    )
