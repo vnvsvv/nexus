@@ -32,3 +32,25 @@ The converters run locally with the fixture. They do not depend on the mock API.
 Use the gateway's NFStream fields and packet-size counters. Dataset direction,
 nProbe rate semantics, and parity on live gateway exports still need empirical
 verification before training or integration.
+
+## Prepare the Week 2 training splits
+
+Install the optional dependencies in the Python 3.11 environment with
+`python -m pip install -e "./ml[training]"` from the repository root. Run
+`python -m nexus_ml.data NF-UNSW-NB15-v2.csv PATH_TO_NEW_CACHE`.
+The output contains train, validation and test Parquet files and preparation.json.
+The manifest records split counts, discarded rows and training-only rate caps.
+Use only the ordered 24 features as model inputs. Label is the target and Attack
+is retained for evaluation by attack family. Apply the saved rate caps at inference.
+
+## Train on Kaggle
+
+In a private CPU notebook, attach the official NF-UNSW-NB15-v2 CSV and this
+checkout. Install the contracts and the ML training extra in the notebook runtime.
+Use the input CSV path that Kaggle shows for the attached dataset.
+
+    python -m nexus_ml.data INPUT_CSV /kaggle/working/nf-lite-cache
+    python -m nexus_ml.train --cache /kaggle/working/nf-lite-cache --out /kaggle/working/ids-rf-001 --target-fpr 0.01
+
+The validation set selects the decision threshold and the held-out test set supplies
+the final metrics. Load a trusted bundle with `nexus_ml.FlowClassifier.load(path)`.
