@@ -62,7 +62,7 @@ def train(cache: Path, out: Path, target_fpr: float = 0.01):
                "attack_family_recall": test.assign(detected=predicted).loc[y == 1].groupby("Attack")["detected"].mean().to_dict()}
     metadata = {**manifest, "model_version": out.name, "feature_version": FEATURE_VERSION, "threshold": threshold,
                 "target_fpr": target_fpr, "validation_fpr": validation_fpr, "metrics": metrics,
-                "sklearn_version": sklearn.__version__, "training_seconds": training_seconds,
+                "joblib_version": joblib.__version__, "sklearn_version": sklearn.__version__, "training_seconds": training_seconds,
                 "feature_importances": dict(zip(FEATURE_ORDER, model.feature_importances_.tolist(), strict=True))}
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as tmp:

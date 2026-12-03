@@ -47,8 +47,17 @@ def test_baseline_bundle_round_trip(tmp_path):
     assert report["validation_fpr"] <= 0.01
     assert report["metrics"]["confusion_matrix"][1][0] == 0
     features = dict(zip(FEATURE_ORDER, from_dataset_row(rows[1]), strict=True))
-    assert FlowClassifier.load(bundle).predict(features).label == "suspicious"
+    from nexus_contracts import MLPrediction
+
+    prediction = FlowClassifier.load(bundle).predict(features)
+    assert isinstance(prediction, MLPrediction)
+    assert prediction.label == "suspicious"
+    assert prediction.threshold == report["threshold"]
+    assert prediction.model_version == bundle.name
     spec = bundle / "features.json"
     spec.write_text(json.dumps({"feature_version": "nf-lite-1", "features": list(reversed(FEATURE_ORDER))}))
+    with pytest.raises(ValueError, match="incompatible feature"):
+        FlowClassifier.load(bundle)
+    spec.write_text(json.dumps({"feature_version": "unsupported", "features": list(FEATURE_ORDER)}))
     with pytest.raises(ValueError, match="incompatible feature"):
         FlowClassifier.load(bundle)

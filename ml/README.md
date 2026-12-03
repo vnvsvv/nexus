@@ -54,3 +54,22 @@ Use the input CSV path that Kaggle shows for the attached dataset.
 
 The validation set selects the decision threshold and the held-out test set supplies
 the final metrics. Load a trusted bundle with `nexus_ml.FlowClassifier.load(path)`.
+
+## Gateway model delivery
+
+After review, the maintainer will attach the complete ids-rf-001 bundle to a
+versioned NEXUS GitHub release. Download it from the repository Releases page
+and extract model.joblib, features.json and metadata.json into one directory.
+Install the repository contracts and the inference extra in the gateway venv:
+
+    python -m pip install -e . -e "./ml[inference]"
+
+From the extracted directory on the Linux gateway, verify the published model
+digest before loading the trusted release:
+
+    echo 'a4c532d2738cf394fd65e8b8967a77a9f4060f8b94fceb254c03eb4a0d68ef93  model.joblib' | sha256sum --check -
+
+Proceed only on success. Use FlowClassifier.load with the extracted directory.
+The reviewed digest is also in ml/reports/ids-rf-001.json. The saved training
+metadata records scikit-learn 1.6.1. Joblib 1.6.0 is the verified Windows
+reader version; the original run did not record its writer version.
