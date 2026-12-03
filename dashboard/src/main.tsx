@@ -2,6 +2,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { createBrowserRouter, RouterProvider, Link, Outlet, Navigate, useLoaderData, useRouteError, isRouteErrorResponse } from "react-router-dom";
 import { getIncident, listIncidents } from "./api";
+import { IncidentGraph, Connections } from "./IncidentEvidence";
 import "./style.css";
 
 function Layout() {
@@ -26,16 +27,14 @@ function List() {
 
 function Detail() {
   const view = useLoaderData() as Awaited<ReturnType<typeof getIncident>>;
-  const {incident,server} = view;
+  const {incident} = view;
   const events = [...incident.evidence].sort((a,b) => a.event.timestamp_utc.localeCompare(b.event.timestamp_utc));
   return <><Link to="/incidents">← Incidents</Link><h1 className="title">{incident.title}</h1>
     <div className="meta"><strong>{incident.severity} severity</strong><span>{incident.status}</span><span>{incident.confidence} confidence</span></div>
     <p>{incident.endpoint_id} · {incident.os} · {incident.detected_at_utc}</p>
-    <section><h2>Evidence timeline</h2>{events.length === 0 && <p>No events recorded.</p>}
+    <IncidentGraph {...view}/><section><h2>Evidence timeline</h2>{events.length === 0 && <p>No events recorded.</p>}
       {events.map(e => <div className="row" key={e.event_id}><time>{e.event.timestamp_utc.slice(11)} </time><div><b>{e.event.event_type.replaceAll("_"," ")}</b> · {e.role}<p>{e.event.file?.path || e.event.command_line || e.event.binary || e.event_id}</p></div></div>)}</section>
-    <section><h2>Network evidence</h2>{server.network_evidence.length === 0 && <p>No gateway evidence recorded.</p>}
-      {server.network_evidence.map(({gateway_connection:g,flows}) => <div key={g.gateway_connection_id}><p>{g.gateway_connection_id}</p>{flows?.map(f => <p key={f.flow_id}>{f.src_ip}:{f.src_port} → {f.dst_ip}:{f.dst_port} · {f.application_name} {f.ml && " · ML " + f.ml.label + " (score " + f.ml.score + ")"}</p>)}</div>)}
-      {server.correlations.map(c => <p key={c.connection_id}>Correlation: {c.state} · {c.basis} {c.note}</p>)}</section>
+    <Connections {...view}/>
     <section><h2>Evidence gaps</h2>{incident.gaps.length ? incident.gaps.map((g,i) => <p key={i}><b>{g.code}</b> · {g.message}</p>) : <p>No gaps recorded.</p>}</section>
     <details><summary>Full incident record</summary><pre>{JSON.stringify(view,null,2)}</pre></details></>;
 }
