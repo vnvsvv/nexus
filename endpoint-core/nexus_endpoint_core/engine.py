@@ -228,6 +228,7 @@ Rules the later steps must keep (approved A3 decisions)
 from __future__ import annotations
 
 import bisect
+import json
 import logging
 import math
 from collections import OrderedDict
@@ -247,7 +248,8 @@ from .rules import Lineage, Rule, RuleError, RuleSet, Step
 log = logging.getLogger(__name__)
 
 __all__ = ["DEFAULT_ROOT_STOP_BINARIES", "DisabledRule", "Disposition", "EngineLimits", "EngineMatch", "EngineResult",
-           "EngineStats", "IndexEntry", "RuleEngine", "RuleEngineError", "SuppressedMatch"]
+           "EngineStats", "IndexEntry", "RuleEngine", "RuleEngineError", "SuppressedMatch", "check_match_consistency",
+           "events_agree"]
 
 Disposition = Literal["evaluated", "duplicate", "future", "foreign", "bad_identity", "not_in_graph", "no_rules"]
 
@@ -501,11 +503,23 @@ class SuppressedMatch:
         object.__setattr__(self, "events", _freeze(self.events))
         if self.match is not None:
             _check_same_detection(self, self.match)
+            check_match_consistency(self.match)
 
 
 # The class itself, captured at import: tests replace the module attribute ``EngineMatch`` with a wrapper function to
 # inject failures, and ``isinstance`` needs a type.
 _ENGINE_MATCH_TYPE = EngineMatch
+
+
+def _engine_repeat(**fields: Any) -> SuppressedMatch:
+    """The engine's own repeat: built from the very variables of the ``fresh`` match it carries, so it agrees with it by
+    construction. The cheap same-detection check still runs; the O(bindings) ``check_match_consistency`` does not (a
+    threshold storm builds one per event). Consumers run it when they rely on the metadata (the incident builder does)."""
+    match = fields.pop("match")
+    repeat = SuppressedMatch(**fields)
+    _check_same_detection(repeat, match)
+    object.__setattr__(repeat, "match", match)
+    return repeat
 
 
 def _check_same_detection(repeat: SuppressedMatch, match: Any) -> None:
@@ -519,8 +533,7 @@ def _check_same_detection(repeat: SuppressedMatch, match: Any) -> None:
         and repeat.trigger_event_id == match.trigger_event_id
         and dict(repeat.bindings) == dict(match.bindings)
         and set(repeat.events) == set(match.events)
-        and all(repeat.events[step] is match.events[step] or repeat.events[step] == match.events[step]
-                for step in repeat.events)
+        and all(events_agree(repeat.events[step], match.events[step]) for step in repeat.events)
     )
     if not same:
         raise ValueError("SuppressedMatch.match does not describe the same detection (rule, root, matched_at, trigger, "
@@ -536,13 +549,122 @@ def _check_detection(bindings: Mapping[str, str], events: Mapping[str, HostEvent
             raise ValueError("bindings map step names to event ids (both strings)")
     if trigger not in bindings.values():
         raise ValueError("trigger_event_id must be one of the bound events")
+    first: dict[str, HostEvent] = {}
     for step, bound in events.items():
         if step not in bindings or bound.event_id != bindings[step]:
             raise ValueError(f"events[{step!r}] does not match bindings[{step!r}]")
+        seen = first.setdefault(bound.event_id, bound)
+        if seen is not bound and not events_agree(seen, bound):
+            raise ValueError(f"event {bound.event_id!r} is bound twice with different content; one event id is one event")
     if matched_at.tzinfo is None:
         raise ValueError("matched_at must be timezone-aware")
     if not root:
         raise ValueError("a detection needs a root process")
+
+
+def events_agree(a: HostEvent, b: HostEvent) -> bool:
+    """True only when ``a`` and ``b`` are the same event: the same object, or equal with the same published JSON.
+
+    Plain ``==`` treats ``1`` and ``1.0`` (and ``True`` and ``1``) as equal although they publish differently, so a
+    non-identical pair must also have the same canonical JSON. Used wherever one event id could be given two contents
+    (O-N2). Whether an event can be published at all is a separate question (the builder's preflight)."""
+    if a is b:
+        return True
+    if a.event_id != b.event_id or a != b:
+        return False
+    try:
+        return _canonical_event(a) == _canonical_event(b)
+    except (TypeError, ValueError):
+        return False
+
+
+def _canonical_event(event: HostEvent) -> str:
+    return json.dumps(event.model_dump(mode="json", exclude_none=True), sort_keys=True, ensure_ascii=True,
+                      allow_nan=False, separators=(",", ":"))
+
+
+def check_match_consistency(match: EngineMatch) -> None:
+    """Raise ``ValueError`` when ``match``'s metadata contradicts its own bound events, its rule, or itself (O-N1).
+
+    STRUCTURAL ONLY. It proves that the facts a consumer will rely on agree with each other and with the rule's declared
+    shape: every binding has its event; step names, event types and OS follow the rule; ``process_by_step`` is the bound
+    events' processes; ``matched_at`` is the latest bound time; identity doubts are exactly the bound events that report
+    one; the response target is the rule's target step's process (and absent when the rule has no response); a threshold
+    match counts one process, one group, and between ``min_distinct`` and ``distinct_count`` distinct values; the
+    ancestry flags do not contradict each other.
+
+    It does NOT prove that the detection was correct. Whether the root is a real ancestor of the bound processes, whether a
+    sequence's order, lineage and window held, whether a threshold's count was true, and whether the listed placeholders
+    are placeholders in the graph all need the original graph or the engine's state; the incident builder cross-checks
+    the graph facts it can read (see ``IncidentBuilder``), and the rest is the engine's responsibility."""
+    problems = _match_problems(match)
+    if problems:
+        raise ValueError("match is internally inconsistent: " + "; ".join(problems[:3]))
+
+
+def _match_problems(m: EngineMatch) -> list[str]:
+    rule = m.rule
+    if rule.kind == "threshold" and len(m.bindings) < rule.threshold.min_distinct:
+        return [f"a threshold match binds {len(m.bindings)} hits, fewer than min_distinct={rule.threshold.min_distinct}: "
+                "it cannot prove its threshold"]
+    if set(m.events) != set(m.bindings):
+        return ["every binding needs its bound event (events and bindings name different steps)"]
+    if set(m.process_by_step) != set(m.bindings):
+        return ["process_by_step must give the process of every binding"]
+    out: list[str] = []
+    spec = rule.threshold if rule.kind == "threshold" else None
+    if spec is None:
+        expected_steps = {step.name: step for step in rule.steps}
+        if set(m.bindings) != set(expected_steps):
+            out.append(f"bindings {sorted(m.bindings)} are not the steps of {rule.id} {sorted(expected_steps)}")
+    else:
+        names = {f"hit_{n:03d}" for n in range(1, len(m.bindings) + 1)}
+        if set(m.bindings) != names:
+            out.append("a threshold match's bindings must be hit_001..hit_N")
+    for step, event in m.events.items():
+        if event.os not in rule.os:
+            out.append(f"event {event.event_id} is {event.os}, rule {rule.id} is {'/'.join(rule.os)}")
+        want = spec.event_type if spec is not None else (expected_steps[step].event_type if step in expected_steps else None)
+        if want is not None and event.event_type != want:
+            out.append(f"event {event.event_id} is a {event.event_type}, step {step!r} needs a {want}")
+        if m.process_by_step[step] != event.process_instance_id:
+            out.append(f"process_by_step[{step!r}] is not the process of event {event.event_id}")
+    if m.matched_at != max(parse_utc(event.timestamp_utc) for event in m.events.values()):
+        out.append("matched_at is not the time of the latest bound event")
+    inferred = {event.event_id for event in m.events.values() if _is_inferred(event)}
+    if set(m.identity_inferred_event_ids) != inferred:
+        out.append("identity_inferred_event_ids must be exactly the bound events whose identity_resolution is not native")
+    if m.root_parent_is_placeholder and m.root_parent_missing:
+        out.append("the root's parent cannot be both a placeholder and missing")
+    if len(set(m.placeholder_process_ids)) != len(m.placeholder_process_ids) or not all(
+            isinstance(p, str) and p for p in m.placeholder_process_ids):
+        out.append("placeholder_process_ids must be distinct non-empty ids")
+    if rule.response is None:
+        if m.response_target_process_id is not None:
+            out.append(f"rule {rule.id} has no response but the match names a response target")
+    elif m.response_target_process_id != m.process_by_step.get(rule.response.target_step):
+        out.append("response_target_process_id is not the process of the rule's response target step")
+    if spec is None:
+        if m.counted_process_id is not None or m.distinct_count is not None:
+            out.append("counted_process_id and distinct_count belong to threshold matches only")
+        return out
+    if m.counted_process_id is None or m.distinct_count is None:
+        out.append("a threshold match needs counted_process_id and distinct_count")
+        return out
+    if any(p != m.counted_process_id for p in m.process_by_step.values()):
+        out.append("every threshold hit must belong to the counted process")
+    values = {_canonical_value(event, spec.distinct_field) for event in m.events.values()}
+    groups = {_canonical_value(event, spec.group_by) if spec.group_by is not None else None for event in m.events.values()}
+    if None in values or _UNUSABLE in values:
+        out.append("a threshold hit has no countable value")
+    elif not spec.min_distinct <= len(values) <= m.distinct_count:
+        out.append(f"{len(values)} distinct counted values in the hits, distinct_count {m.distinct_count}, "
+                   f"min_distinct {spec.min_distinct}: the count is not supported")
+    if m.distinct_count < spec.min_distinct or len(m.bindings) > m.distinct_count + 1:
+        out.append("distinct_count is below min_distinct or smaller than the bound hits allow")
+    if len(groups) != 1 or _UNUSABLE in groups or (spec.group_by is not None and None in groups):
+        out.append("threshold hits must share one group value")
+    return out
 
 
 @dataclass(frozen=True)
@@ -1114,7 +1236,7 @@ class RuleEngine:
                 identity_inferred_event_ids=inferred,
                 root_parent_is_placeholder=root.parent_is_placeholder, root_parent_missing=root.parent_missing,
                 response_target_process_id=node.process_instance_id if rule.response is not None else None)
-            repeat = SuppressedMatch(rule=rule, root_process_instance_id=root.process_id, matched_at=moment,
+            repeat = _engine_repeat(rule=rule, root_process_instance_id=root.process_id, matched_at=moment,
                                      trigger_event_id=event.event_id, bindings=bindings, events=bound, match=fresh)
             prepared.append((rule.id, (rule.id, root.process_id), t_ms, self._window_ms[rule.id], fresh, repeat))
 
@@ -1367,7 +1489,7 @@ class RuleEngine:
             identity_inferred_event_ids=tuple(e.event_id for e in bound.values() if _is_inferred(e)),
             root_parent_is_placeholder=root.parent_is_placeholder, root_parent_missing=root.parent_missing,
             response_target_process_id=target)
-        repeat = SuppressedMatch(rule=rule, root_process_instance_id=root.process_id, matched_at=matched_at,
+        repeat = _engine_repeat(rule=rule, root_process_instance_id=root.process_id, matched_at=matched_at,
                                  trigger_event_id=trigger_id, bindings=bindings, events=bound, match=fresh)
         return fresh, repeat, latest.t_ms
 
@@ -1451,7 +1573,7 @@ class RuleEngine:
             identity_inferred_event_ids=tuple(c.event.event_id for c in ordered if _is_inferred(c.event)),
             root_parent_is_placeholder=root.parent_is_placeholder, root_parent_missing=root.parent_missing,
             counted_process_id=pid, distinct_count=count)
-        repeat = SuppressedMatch(rule=rule, root_process_instance_id=root.process_id, matched_at=matched_at,
+        repeat = _engine_repeat(rule=rule, root_process_instance_id=root.process_id, matched_at=matched_at,
                                  trigger_event_id=trigger.event.event_id, bindings=bindings, events=bound, match=fresh)
         return fresh, repeat, latest.t_ms, truncated
 

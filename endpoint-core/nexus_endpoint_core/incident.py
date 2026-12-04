@@ -208,7 +208,8 @@ from pydantic import ValidationError
 
 # The engine's own value canonicalization (IP fields as addresses, Windows strings case-folded): A4a must count a
 # threshold match's witnessed values exactly as the engine counted distinct_count. Private to the package, read-only.
-from .engine import _UNUSABLE, EngineMatch, EngineResult, RuleEngine, _canonical_value
+from .engine import (_UNUSABLE, EngineMatch, EngineResult, RuleEngine, _canonical_value, check_match_consistency,
+                     events_agree)
 from .graph import ProcessGraph, format_utc, parse_utc
 from .graph import ProcessNode as GraphNode
 from .rules import MAX_LINEAGE_DEPTH, Rule
@@ -790,6 +791,10 @@ class IncidentBuilder:
         if len(bound) > MAX_EVIDENCE:
             raise _Unrepresentable(f"{len(bound)} bound events exceed the incident's {MAX_EVIDENCE}")
         matched_ids = {e.event_id for e in bound}
+        try:
+            check_match_consistency(match)
+        except ValueError as exc:
+            raise _Unrepresentable(str(exc)) from exc
 
         root_id = match.root_process_instance_id
         bound_pids = list(dict.fromkeys(e.process_instance_id for e in bound))
@@ -802,6 +807,7 @@ class IncidentBuilder:
             if node is None:
                 raise _Unrepresentable(f"process {pid} is not in the graph: process() must follow evaluate() at once")
             nodes[pid] = node
+        self._check_graph_facts(graph, match, nodes, bound_pids)
 
         times = [parse_utc(e.timestamp_utc) for e in bound]
         window = _rule_window(rule)
@@ -832,8 +838,15 @@ class IncidentBuilder:
         for i, event in enumerate(bound):
             rank.setdefault(event.event_id, len(cached) + i)
         lifecycle_core, lifecycle_rest, activity = [], [], []
+        bound_by_id = {e.event_id: e for e in bound}
         for event in cached:
-            if event.event_id in matched_ids or _is_seeded_start(event):
+            if event.event_id in matched_ids:
+                if not events_agree(bound_by_id[event.event_id], event):
+                    self._check_publishable(bound_by_id[event.event_id])    # an unpublishable bound event keeps its own reason
+                    raise _Unrepresentable(f"event {event.event_id} in the graph differs from the event the match bound; "
+                                           "one event id is one event")
+                continue
+            if _is_seeded_start(event):
                 continue
             if event.event_type in _LIFECYCLE:
                 (lifecycle_core if event.process_instance_id in protected_set else lifecycle_rest).append(event)
@@ -969,6 +982,38 @@ class IncidentBuilder:
         return _Draft(match, body, match.matched_at, close_at, bool(dropped_events), bool(dropped_nodes), omitted,
                       bool(unwitnessed), snap)
 
+    @staticmethod
+    def _check_publishable(event: HostEvent) -> None:
+        """Raise ``_Unserializable`` unless ``event`` survives the publication path exactly (see ``_preflight``)."""
+        dumped = event.model_dump(mode="python", exclude_none=True)
+        try:
+            same = json.loads(_canonical(dumped)) == dumped
+        except (TypeError, ValueError) as exc:
+            raise _Unserializable(f"event {event.event_id!r} cannot be published: {type(exc).__name__}: {exc!r}") from exc
+        if not same:
+            raise _Unserializable(f"event {event.event_id!r} would not be published as observed")
+
+    @staticmethod
+    def _check_graph_facts(graph: ProcessGraph, match: EngineMatch, nodes: Mapping[str, GraphNode],
+                           bound_pids: list[str]) -> None:
+        """The facts of ``match`` that only the graph can confirm, checked against the graph the engine just read
+        (process() must follow evaluate() at once): which processes are placeholders, and the root's parent flags.
+        What this cannot establish (that the root is a true ancestor, that a lineage or window held) stays the engine's."""
+        listed = set(match.placeholder_process_ids)
+        for pid in bound_pids:
+            if nodes[pid].placeholder and pid not in listed:
+                raise _Unrepresentable(f"bound process {pid} is a placeholder in the graph but the match does not list it")
+        for pid in match.placeholder_process_ids:
+            node = graph.get(pid)
+            if node is None or not node.placeholder:
+                raise _Unrepresentable(f"the match lists {pid} as a placeholder but the graph says otherwise")
+        root = nodes[match.root_process_instance_id]
+        parent = graph.get(root.parent_process_instance_id) if root.parent_process_instance_id is not None else None
+        missing = root.parent_process_instance_id is not None and parent is None
+        placeholder = parent is not None and parent.placeholder
+        if match.root_parent_missing != missing or match.root_parent_is_placeholder != placeholder:
+            raise _Unrepresentable("the match's root parent flags contradict the graph")
+
     def _bound_events(self, match: EngineMatch, validate: bool = False) -> list[HostEvent]:
         """The distinct bound events of ``match`` in binding order. ``validate`` checks the match against this builder
         (every binding has its event, the event belongs to this endpoint and OS)."""
@@ -984,6 +1029,11 @@ class IncidentBuilder:
             if event_id not in seen:
                 seen.add(event_id)
                 bound.append(event)
+            elif validate:
+                first = next(e for e in bound if e.event_id == event_id)
+                if not events_agree(first, event):
+                    raise _Unrepresentable(f"event {event_id} is bound twice with different content; "
+                                           "one event id is one event")
         return bound
 
     def _preflight(self, body: Mapping[str, Any], chosen: list[HostEvent], detected_at: datetime) -> None:

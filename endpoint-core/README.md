@@ -946,6 +946,27 @@ The overhead is accepted provisionally for A4b-A. It is the price of a graph-fre
 between the stored body and the snapshot is to be reconsidered in A4b-B. Any reduction must never compromise snapshot
 isolation, evidence fidelity or admission-time validation.
 
+### Match consistency and event identity (A4b-B prerequisites)
+Two checks stand between the engine and anything that will merge or repeat its detections (Omar's review of #23).
+* **One event id, one content.** `events_agree(a, b)` is true only for the same object or for events that are equal *and*
+  publish to the same JSON (plain `==` treats `1`, `1.0` and `True` alike). An `EngineMatch`/`SuppressedMatch` that binds one event
+  id twice with different content is refused at construction; the builder also refuses a bound event that differs from
+  the graph's copy of the same id. Identical copies are deduplicated, different ones are never substituted.
+* **Internal consistency.** `check_match_consistency(match)` raises `ValueError` when a match contradicts its bound
+  events, its rule or itself: bindings and event types follow the rule's steps (`hit_001..hit_N` for a threshold), the OS fits,
+  `process_by_step` is the events' processes, `matched_at` is the latest bound time, `identity_inferred_event_ids` is exactly
+  the bound events whose `identity_resolution` is not native, the response target is the target step's process (and
+  absent when the rule has none), a threshold match counts one process and one group with `min_distinct <= distinct values <=
+  distinct_count`, and the ancestry flags do not contradict each other. `SuppressedMatch.match`, when given, must pass it;
+  `IncidentBuilder` runs it on every match it consumes and additionally cross-checks the graph facts it can read
+  (placeholder lists and the root's parent flags).
+* **What this does not prove.** It is structural. That the root is a real ancestor of the bound processes, that a sequence's
+  order, lineage and window held, and that a threshold's count was true all need the original graph or the engine's state and
+  are not re-derived. `EngineMatch` itself stays a permissive data object (tests and tools build partial ones); the engine builds its
+  repeats without the O(bindings) check (a threshold storm creates one per event) and consumers run it when they rely on the metadata.
+A malformed match that A4a accepted or classified differently is now refused with `matches_unrepresentable` (non-strict) or
+`IncidentBuilderError` (strict); nothing is retained and `process()` stays all-or-nothing.
+
 ### Known limitations of A4a
 * **No process is treated as known to have no parent.** Neither the contract nor the Linux adapter has a field that
   says so, and the meaning of parent PID 0 from a sensor is not established. A root without a parent identity is
