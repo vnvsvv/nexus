@@ -1009,7 +1009,7 @@ single and sequence rules, `(rule, counting process)` for threshold rules; `engi
 | --- | --- |
 | Fresh match, root has an open incident (`matched_at < close_at`) | merged as one more `rule_match` (`merges_fresh`); severity = max, title of the first match of the top severity, techniques unioned, `detected_at_utc` = earliest, `close_at` = latest hit + its window; an identical detection is a no-op (`matches_duplicate`) |
 | Fresh match, no open incident | new incident, `related_incident_ids` = the root's previous incident (one id, fixed at creation; retained or remembered tombstone) |
-| Merge would exceed `max_rule_matches` (default 16), 50 protected processes or 200 bound events | **rollover**: a new related incident (`merges_overflowed`); required data is never truncated; the predecessor is not reopened or rewritten |
+| Merge would exceed `max_rule_matches` (default 16), 50 protected processes or 200 bound events | **rollover**: a new related incident (`merges_overflowed`); required data is never truncated; the predecessor becomes **sticky-closing** (its next version is closed, its content is not rewritten, never reopened; its suppression keys can no longer extend its window, a valid late repeat can still add context as another closed version); a refused rollover changes nothing |
 | Repeat whose suppression key an open incident owns | its bound events join as `context` (no `rule_match`; an already-bound event stays `matched`), `close_at` extends (not when closing); `repeats_merged` / `repeats_duplicate` |
 | Repeat with no such owner (released, refused, dropped, past its window) | **orphan**: promoted on its own `EngineMatch` metadata (consistent, complete) as a detection, with an `OTHER` gap; refused like any unrepresentable match otherwise (`repeats_orphaned`, `orphans_promoted`) |
 | Addition for an incident that is already closing (event time before `close_at`) | another **closed** version (`late_additions`); closure is sticky; released only when the last closed version is acknowledged and nothing newer is pending |
@@ -1039,7 +1039,7 @@ single and sequence rules, `(rule, counting process)` for threshold rules; `engi
   retargets, and a published target is withdrawn rather than replaced. The response gate (A6) must fail closed on an ambiguous
   target and must not use an incident's first target as authority.
 * **Optional suppression recorder** (`IncidentLimits.max_suppression_records`, default 0 = off, no state): one
-  `SuppressionOccurrence` per suppression handled (stable id, disposition, incident id, the first frozen version containing it);
+  `SuppressionOccurrence` per suppression handled (stable id, disposition, incident id, the first frozen version at or after handling in which `evidence` was checked: `complete`, `partial` or `none` of the events it bound are in that version, plus `already_represented`; a frozen version alone is never taken as proof of presence); waiting state is bounded by the recorder buffer;
   `drain_suppression_records()`; bounded, loss counted (`suppression_records_lost`); no I/O and no influence on aggregation. The
   exact record interface (JSONL) is still being coordinated; this is an internal, separable hook.
 * **Bounds.** `max_incidents`, `max_rule_matches` (per incident), 50 processes, 200 events, one remembered predecessor id; indexes
@@ -1053,11 +1053,15 @@ single and sequence rules, `(rule, counting process)` for threshold rules; `engi
   (300 and 3000 events of one threshold key); the A4b-A baseline measured about 8 microseconds but did not aggregate, so the figures are not comparable
   work. A saturated incident (200 events) retained about 566 KiB including the test pipe, and a 199 KB document took about 80 ms to
   flush. Whole-agent resource and throughput validation remains an A8 requirement.
-* **Event-schema cache.** Each event a repeat adds is checked against `host_event.schema.json`; results are remembered in a
-  process-wide `functools.lru_cache` of **2048 entries** keyed by the event's canonical JSON bytes (about 0.5 KB for a
-  typical event; the schema sets no `maxLength`, so the bound is an entry count, not a byte count). Keys keep event content
-  (command lines, paths) in memory after the incident that carried it is released, and the cache is shared by every builder
-  in the process. Open for review: key by a digest instead of the content, and a byte bound.
+* **Event-schema cache.** Each event a repeat adds is checked against `host_event.schema.json`; each builder remembers the
+  SHA-256 digest (32 bytes, no event content) of events that passed, at most 2048 digests (about 0.2 MiB with dictionary overhead:
+  now a byte-bounded structure); a failure is never cached and an event with different content has a different digest.
+  The validation itself is unchanged and exact up to SHA-256 collision resistance. Reported by `retained_sizes()["schema_cache"]`.
+* **Generations (PR #25 follow-up).** One generation per root accepts fresh matches (the newest, `_by_root`). A rollover marks its
+  predecessor `superseded`; only the newest generation can later be the predecessor named in `related_incident_ids`, so
+  acknowledging an older generation after a newer one never regresses the link, and a forgotten newer generation (tombstone
+  evicted) is not replaced by an older one: the new incident then names none. A repeat's bound events must also be the events the
+  graph holds (`events_agree`), and a process a repeat adds must be publishable, both checked at admission.
 * **Behaviour that replaced A4a:** a strict result with a `SuppressedMatch` is no longer refused; two matches of one root are one incident;
   a duplicate detection is a no-op. Everything else (single-match documents, refusals of malformed matches, atomicity, frozen versions)
   is unchanged and checked by differential against the A4b-A baseline.

@@ -464,23 +464,29 @@ def test_rule_match_capacity_rolls_over_with_one_immutable_predecessor_link(ship
     out = {p.incident_id: p.to_dict() for p in frozen}
     assert len(out[ids[0]]["rule_matches"]) == 2 and len(out[ids[1]]["rule_matches"]) == 1
     assert out[ids[1]]["related_incident_ids"] == [ids[0]] and out[ids[0]]["related_incident_ids"] == []
+    assert (out[ids[0]]["status"], out[ids[1]]["status"]) == ("closed", "open")      # the rollover closed the predecessor
     for p in frozen:
         pipe.builder.ack(p)
     pipe.feed(fam(4, "f4", 4))                                                # joins the NEWEST incident of the root
-    assert pipe.builder._by_root[SH] == ids[1] and len(pipe.builder.incident_ids()) == 2
+    assert pipe.builder._by_root[SH] == ids[1] and pipe.builder.incident_ids() == (ids[1],)   # the closed predecessor is released
     (newer,) = pipe.builder.flush()
     assert (newer.incident_id, newer.version, len(newer.to_dict()["rule_matches"])) == (ids[1], 2, 2)
 
 
-def test_rollover_does_not_reopen_or_change_the_predecessor(shipped):
+def test_rollover_closes_the_predecessor_without_changing_its_content(shipped):
+    """A4b-B follow-up (F1): a successful rollover makes the predecessor sticky-closing. Its content is not rewritten and
+    it is never reopened: the next version differs from the acknowledged one in the status (and numbers) only."""
     pipe = Pipe(shipped, limits=IncidentLimits(max_rule_matches=1))
     pipe.feed(sh_start(), fam(1, "f1", 1))
     (v1,) = pipe.builder.flush()
     pipe.builder.ack(v1)
+    assert v1.status == "open"
     pipe.feed(fam(2, "f2", 2))
     versions = {p.incident_id: p for p in pipe.builder.flush()}
-    assert v1.incident_id in versions or len(versions) == 1                    # the predecessor needs no new version
-    assert [p.version for p in versions.values()] == [1] and versions[next(iter(versions))].incident_id != v1.incident_id
+    old, new = versions[v1.incident_id], next(p for i, p in versions.items() if i != v1.incident_id)
+    assert (old.version, old.status, new.version, new.status) == (2, "closed", 1, "open")
+    skip = ("status", "incident_version", "updated_at_utc")
+    assert {k: v for k, v in old.to_dict().items() if k not in skip} == {k: v for k, v in v1.to_dict().items() if k not in skip}
 
 
 def test_context_overflow_alone_never_creates_a_continuation(shipped):
@@ -1038,3 +1044,195 @@ def test_check_match_consistency_without_limits_stays_engine_independent(shipped
     check_match_consistency(forged)                                     # structurally fine: no limits, no capacity claim
     with pytest.raises(ValueError, match="max_values_per_key"):
         check_match_consistency(forged, pipe.engine.limits)
+
+
+# ================================================================== PR #25 follow-up: generations, recorder, identity, cache
+def _two_generations(shipped, **limits):
+    """Root ``sh`` with two generations: f1 starts the first, f2 does not fit (max_rule_matches=1) and rolls over."""
+    pipe = Pipe(shipped, limits=IncidentLimits(max_rule_matches=1, **limits))
+    pipe.feed(sh_start(), fam(1, "f1", 1), fam(2, "f2", 2))
+    first, second = pipe.builder.incident_ids()
+    return pipe, first, second
+
+
+def test_rollover_makes_the_predecessor_sticky_closing_and_its_keys_cannot_extend_it(shipped):
+    pipe = Pipe(shipped, limits=IncidentLimits(max_rule_matches=1))
+    pipe.feed(sh_start(), fam(1, "f1", 1))
+    (pending,) = pipe.builder.flush()                       # an open v1 is frozen and not yet acknowledged
+    pipe.feed(fam(2, "f2", 2))                              # rollover
+    first, second = pipe.builder.incident_ids()
+    state = pipe.builder._incidents[first]
+    close_at = state.close_at
+    assert state.closing and not pipe.builder._incidents[second].closing
+    assert {p.incident_id: p for p in pipe.builder.flush()}[first] is pending       # a frozen version is never rebuilt
+    pipe.feed(fam(1, "f1b", 60))                            # a repeat of the predecessor's own key (NX-LIN-101, sh)
+    assert state.close_at == close_at                       # the superseded window is not extended
+    assert pipe.builder.stats().late_additions == 1 and pipe.builder.stats().repeats_merged == 1
+    pipe.builder.ack(pending)
+    assert first in pipe.builder.incident_ids()             # the late addition keeps it: it is not released yet
+    (late,) = [p for p in pipe.builder.flush() if p.incident_id == first]
+    doc = late.to_dict()
+    assert (late.version, late.status) == (2, "closed")     # a later closed version: never reopened
+    assert any(e["event"]["process_instance_id"].endswith(":f1b") for e in doc["evidence"])
+
+
+@pytest.mark.parametrize("strict", [True, False], ids=["strict", "non-strict"])
+def test_a_refused_rollover_leaves_the_predecessor_untouched(shipped, strict):
+    pipe = Pipe(shipped, strict=strict, limits=IncidentLimits(max_incidents=1, max_rule_matches=1))
+    pipe.feed(sh_start(), fam(1, "f1", 1))
+    (first,) = pipe.builder.incident_ids()
+    before = snapshot_of(pipe)
+    if strict:
+        with pytest.raises(IncidentBuilderError, match="refused"):
+            pipe.feed(fam(2, "f2", 2))
+    else:
+        pipe.feed(fam(2, "f2", 2))
+        assert pipe.builder.stats().matches_dropped_capacity == 1
+    after = snapshot_of(pipe)
+    assert not pipe.builder._incidents[first].closing
+    assert (after[0], after[4], after[5], after[6]) == (before[0], before[4], before[5], before[6])
+
+
+def test_a_late_detection_after_a_rollover_joins_the_newest_generation_only(shipped):
+    pipe, first, second = _two_generations(shipped)
+    frozen = {p.incident_id: p for p in pipe.builder.flush()}
+    pipe.feed(fam(3, "f3", 1.5))                            # event time before the second generation began
+    ids = pipe.builder.incident_ids()
+    assert len(ids) == 3 and ids[:2] == (first, second)
+    third = ids[2]
+    assert pipe.builder._incidents[third].related == (second,)      # the immediate generation, never an older one
+    assert pipe.builder._by_root[SH] == third
+    assert len(pipe.builder._incidents[first].snapshot.matches) == 1
+    assert {p.incident_id: p for p in pipe.builder.flush()}[first] is frozen[first]    # unchanged pending
+
+
+def test_acknowledging_older_generations_last_does_not_regress_the_predecessor(shipped):
+    pipe, first, second = _two_generations(shipped)
+    pipe.feed(lin("process_start", "other", 400, binary=PY))      # watermark: every window is over
+    frozen = {p.incident_id: p for p in pipe.builder.flush()}
+    assert {p.status for p in frozen.values()} == {"closed"}
+    pipe.builder.ack(frozen[second])                               # the newest generation first
+    pipe.builder.ack(frozen[first])                                # then the older one
+    assert pipe.builder._released_by_root[SH] == second
+    pipe.feed(fam(3, "f3", 500))
+    (third,) = pipe.builder.incident_ids()
+    assert pipe.builder._incidents[third].related == (second,)
+
+
+def test_a_forgotten_newer_generation_is_not_replaced_by_an_older_predecessor(shipped):
+    """With one remembered tombstone, releasing the newest generation and then the older one forgets the newest: the
+    older one is not its successor's predecessor, so the new incident names none (no speculation)."""
+    pipe, first, second = _two_generations(shipped, remembered_ids=1)
+    pipe.feed(lin("process_start", "other", 400, binary=PY))
+    frozen = {p.incident_id: p for p in pipe.builder.flush()}
+    pipe.builder.ack(frozen[second])
+    pipe.builder.ack(frozen[first])
+    assert pipe.builder._released_by_root == {}
+    pipe.feed(fam(3, "f3", 500))
+    (third,) = pipe.builder.incident_ids()
+    assert pipe.builder._incidents[third].related == ()
+
+
+def test_recorder_state_waiting_for_a_version_never_outgrows_the_buffer(shipped):
+    pipe = threshold_pipe(shipped, limits=IncidentLimits(max_suppression_records=3))
+    for r in range(40):                                            # a long repeat storm, never flushed
+        pipe.feed(*scan(2 + r, 30, step=0.03))
+    sizes, bounds = pipe.builder.retained_sizes(), pipe.builder.retained_bounds()
+    assert all(sizes[k] <= bounds[k] for k in sizes)
+    assert sizes["occurrences_waiting"] <= 3 and sizes["occurrence_records"] == 3
+    assert pipe.builder.stats().suppression_records_lost > 0
+    pipe.builder.flush()
+    assert dict(pipe.builder.retained_sizes())["occurrences_waiting"] == 0
+    off = threshold_pipe(shipped)                                  # default: nothing recorded, nothing kept
+    off.feed(*scan(2, 30, step=0.03))
+    assert dict(off.builder.retained_sizes())["occurrences_waiting"] == 0
+    assert dict(off.builder.retained_sizes())["occurrence_event_ids"] == 0
+
+
+def test_a_record_states_what_its_version_holds_not_just_that_one_was_frozen(shipped):
+    pipe = threshold_pipe(shipped, limits=IncidentLimits(max_suppression_records=1000))
+    for r in range(8):                                             # far more repeat events than an incident holds
+        pipe.feed(*scan(2 + r, 30, step=0.03))
+    (version,) = pipe.builder.flush()
+    published = {e["event_id"] for e in version.to_dict()["evidence"]}
+    by_trigger = {s.trigger_event_id: s for r in pipe.results for s in r.suppressed}
+    records = pipe.builder.drain_suppression_records()
+    assert len(records) == len(by_trigger) and {r.incident_version for r in records} == {1}
+    for record in records:
+        bound = {e.event_id for e in by_trigger[record.trigger_event_id].events.values()}
+        present = len(bound & published)
+        expected = "complete" if present == len(bound) else "partial" if present else "none"
+        assert record.evidence == expected and isinstance(record.already_represented, bool)
+    assert {r.evidence for r in records} >= {"complete"} and {r.evidence for r in records} & {"partial", "none"}
+
+
+def _repeat_with_a_foreign_event(pipe: Pipe):
+    """The next real repeat of the threshold, and a copy of it in which one bound event is not the graph's event."""
+    event = scan(9, 1)[0]
+    pipe.graph.apply(event)
+    (real,) = pipe.engine.evaluate(pipe.graph, event).suppressed
+    step = next(k for k, e in real.events.items() if e.event_id == event.event_id)
+    liar = event.model_copy(update={"user": "mallory"})
+    inner = dataclasses.replace(real.match, events={**real.match.events, step: liar})
+    forged = SuppressedMatch(rule=real.rule, root_process_instance_id=real.root_process_instance_id,
+                             matched_at=real.matched_at, trigger_event_id=real.trigger_event_id,
+                             bindings=dict(real.bindings), events={**real.events, step: liar}, match=inner)
+    return event, real, forged
+
+
+def test_records_without_an_incident_claim_no_evidence(shipped):
+    pipe = threshold_pipe(shipped, strict=False, limits=IncidentLimits(max_suppression_records=10))
+    event, _, forged = _repeat_with_a_foreign_event(pipe)
+    pipe.builder.process(pipe.graph, event, EngineResult((), (forged,)))
+    (record,) = pipe.builder.drain_suppression_records()
+    assert record.disposition == "rejected"
+    assert (record.incident_id, record.incident_version, record.evidence, record.already_represented) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("strict", [True, False], ids=["strict", "non-strict"])
+def test_a_repeat_event_that_differs_from_the_graphs_copy_is_refused(shipped, strict):
+    """O-N2 for suppressed matches: the bound event a repeat supplies must be the event the graph holds."""
+    pipe = threshold_pipe(shipped, strict=strict)
+    event, real, forged = _repeat_with_a_foreign_event(pipe)
+    before = snapshot_of(pipe)
+    if strict:
+        with pytest.raises(IncidentBuilderError, match="one event id is one event"):
+            pipe.builder.process(pipe.graph, event, EngineResult((), (forged,)))
+    else:
+        pipe.builder.process(pipe.graph, event, EngineResult((), (forged,)))
+        assert pipe.builder.stats().matches_unrepresentable == 1
+    assert snapshot_of(pipe)[0] == before[0] and snapshot_of(pipe)[4] == before[4]
+    pipe.builder.process(pipe.graph, event, EngineResult((), (real,)))          # negative control: the honest repeat merges
+    assert pipe.builder.stats().repeats_merged == 1
+
+
+@pytest.mark.parametrize("strict", [True, False], ids=["strict", "non-strict"])
+def test_a_process_a_repeat_adds_that_cannot_be_published_is_refused_at_admission(shipped, strict):
+    pipe = Pipe(shipped, strict=strict)
+    pipe.feed(sh_start(), fam(1, "f1", 1))
+    event = fam(1, "f1b", 2)                                     # a repeat of NX-LIN-101: a new bound process
+    pipe.graph.apply(event)
+    pipe.graph.get(f"{LIN}:f1b").command_line = "bad\ud800"       # a node value no UTF-8 JSON document can carry
+    result = pipe.engine.evaluate(pipe.graph, event)
+    assert result.suppressed
+    before = snapshot_of(pipe)
+    if strict:
+        with pytest.raises(IncidentBuilderError, match="cannot be published"):
+            pipe.builder.process(pipe.graph, event, result)
+    else:
+        pipe.builder.process(pipe.graph, event, result)
+        assert pipe.builder.stats().matches_unserializable == 1
+    assert snapshot_of(pipe)[0] == before[0] and snapshot_of(pipe)[4] == before[4]
+    assert len(pipe.builder.flush()) == 1 and pipe.builder.stats().build_errors == 0   # a later rebuild has nothing to fail on
+
+
+def test_the_schema_cache_keeps_digests_not_events_and_is_bounded(shipped):
+    pipe = threshold_pipe(shipped)
+    for r in range(4):
+        pipe.feed(*scan(2 + r, 30, step=0.03))
+    cache = pipe.builder._schema_ok
+    assert 0 < len(cache) <= dict(pipe.builder.retained_bounds())["schema_cache"]
+    assert all(isinstance(k, bytes) and len(k) == 32 for k in cache)       # SHA-256 digests: no event content is kept
+    assert dict(pipe.builder.retained_sizes())["schema_cache"] == len(cache)
+    other = threshold_pipe(shipped)
+    assert other.builder._schema_ok is not cache or other.builder is pipe.builder    # per builder, not process-wide

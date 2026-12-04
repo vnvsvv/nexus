@@ -20,7 +20,8 @@ generation), DETECTION (rule, trigger, bindings: one ``rule_match`` each) and SU
       fixed at creation, retained or remembered).
     * A merge that would exceed a bound of REQUIRED data (``IncidentLimits.max_rule_matches`` rule matches, 50 protected
       processes, 200 bound events) never truncates: the detection ROLLS OVER into a related incident (``merges_overflowed``).
-      The predecessor stays as it is (never reopened, never rewritten); the new incident becomes the root's newest.
+      The predecessor becomes sticky-closing (never reopened; content not rewritten; its keys no longer extend its window;
+      a valid late repeat may still add context as another closed version); the new incident becomes the root's newest.
       Context overflow alone never creates a continuation.
     * A REPEAT (``SuppressedMatch``) belongs to the incident that owns its suppression key (the incident that took the
       fresh match with that key). Its bound events (and their processes and the chains to the processes already
@@ -227,8 +228,6 @@ from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import Any, Final, Literal
 
-from functools import lru_cache
-
 from nexus_contracts import HostConnection, HostEvent, Incident, validate_against_schema
 from nexus_contracts import ProcessNode as ContractProcessNode
 from nexus_contracts import Relationship
@@ -249,6 +248,7 @@ __all__ = ["BuilderStats", "IncidentBuilder", "IncidentBuilderError", "IncidentF
 
 MAX_PROCESS_NODES: Final = 50          # incident.schema.json: process_nodes maxItems
 MAX_EVIDENCE: Final = 200              # incident.schema.json: evidence maxItems
+_SCHEMA_CACHE_ENTRIES: Final = 2048    # digests of events that passed host_event.schema.json (see IncidentBuilder)
 INCIDENT_ID: Final = re.compile(r"^[a-z0-9-]+:INC-[0-9A-Za-z-]+$")   # incident.schema.json: incident_id pattern
 _PATH_LIMIT: Final = 2 * MAX_LINEAGE_DEPTH + 1                       # generations climbed from a bound process
 _ALL_TYPES: Final = ("process_start", "process_exit", "file_access", "network_connect", "dns_query")
@@ -397,7 +397,9 @@ class _State:
     stale: bool = False                  # body is older than snapshot: rebuilt when the next version is frozen
     keys: frozenset = frozenset()        # suppression keys this incident owns (repeats with them come here)
     omitted: int = 0                     # connections omitted in the last build (for the counter delta)
-    unversioned: list = field(default_factory=list)   # recorder occurrences waiting for their frozen version
+    unversioned: dict = field(default_factory=dict)   # recorder: occurrence id -> its bound event ids, waiting for a frozen
+    #                                                   version (bounded by the recorder buffer: an evicted record leaves)
+    superseded: bool = False             # a newer incident of the same root exists: never the predecessor of a later one
 
 
 def _identity(pending: PendingVersion) -> tuple:
@@ -478,12 +480,17 @@ class SuppressionOccurrence:
     """One suppressed detection the builder handled, for an optional lab recorder (``max_suppression_records > 0``).
 
     ``occurrence_id`` is a stable hash of the detection (endpoint, rule, trigger, time, bindings), so handling the same
-    one twice yields one record. ``incident_version`` is the first FROZEN version published at or after the occurrence
-    was handled (``None`` while that version is not frozen, and for dispositions without an incident). ``disposition``:
-    merged (evidence added), duplicate (nothing new), promoted (an orphan became or joined an incident), rejected (not
-    represented; ``reason`` says why), dropped_capacity, unsupported (no EngineMatch). Recording never changes what is
-    detected or published; a full buffer discards the oldest record and counts ``suppression_records_lost``. A refused
-    call (strict mode) leaves no record."""
+    one twice yields one record. ``disposition``: merged (evidence added), duplicate (nothing new), promoted (an orphan
+    became or joined an incident), rejected (not represented; ``reason`` says why), dropped_capacity, unsupported (no
+    EngineMatch). ``incident_version`` is the first FROZEN version at or after the occurrence was handled, in which
+    ``evidence`` was CHECKED against the incident's retained evidence; it is not "the version that first contained the
+    evidence" (see ``already_represented``) and a frozen version says nothing about presence by itself. ``evidence``:
+    ``complete`` (every event the occurrence bound is in that version), ``partial`` (some are: the rest were truncated
+    by the evidence cap or refused a place before the version was frozen), ``none`` (none is), and ``None`` while that
+    version is not frozen and for dispositions without an incident. ``already_represented``: at handling every bound
+    event was already in the incident (so it was in an earlier version too when one had been frozen), ``None`` when not
+    applicable. Recording never changes what is detected or published; a full buffer discards the oldest record and
+    counts ``suppression_records_lost``. A refused call (strict mode) leaves no record."""
 
     occurrence_id: str
     rule_id: str
@@ -495,6 +502,8 @@ class SuppressionOccurrence:
     incident_id: str | None = None
     incident_version: int | None = None
     reason: str | None = None
+    evidence: Literal["complete", "partial", "none"] | None = None
+    already_represented: bool | None = None
 
 
 class _Overflow(Exception):
@@ -518,7 +527,7 @@ class _Work:
     omitted: int = 0
     predecessor: Any = None                    # new incidents only: a _Work, a _State, or an id string
     closing: bool = False
-    occurrences: list = field(default_factory=list)
+    occurrences: list = field(default_factory=list)       # recorder: (occurrence id, bound event ids)
     incident_id: str | None = None
     touched: bool = False                      # a retained incident whose state this call changes
 
@@ -571,14 +580,6 @@ def _reduced(node: GraphNode) -> GraphNode:
     """A private copy of a graph node for a snapshot: every field the build reads, none of the lists that grow with a
     process's activity (cached event ids, children, rule hits), which stay empty."""
     return replace(node, children=set(), file_events=[], network_events=[], dns_events=[], rule_hits=[])
-
-
-@lru_cache(maxsize=2048)
-def _event_schema_problems(canonical: bytes) -> tuple[str, ...]:
-    """host_event.schema.json problems of one serialized event. A repeat storm re-presents the same events, and the
-    contract loader reads the schema from disk on every call, so results are remembered by content (at most 2048
-    entries, a process-wide cache keyed by the canonical JSON: a different event is a different key)."""
-    return tuple(validate_against_schema("host_event", json.loads(canonical)))
 
 
 def _class_of(event: HostEvent, matched: Iterable[str] | frozenset[str], protected: frozenset[str]) -> int:
@@ -678,6 +679,9 @@ class IncidentBuilder:
         self._by_root: dict[str, str] = {}            # root -> latest retained incident (at most max_incidents)
         self._keys: dict[tuple[str, str], str] = {}   # suppression key -> owning retained incident
         self._occ: OrderedDict[str, SuppressionOccurrence] = OrderedDict()   # optional recorder buffer (bounded)
+        # SHA-256 digests (32 bytes, no event content) of events that passed host_event.schema.json: only successes are
+        # remembered, per builder, at most _SCHEMA_CACHE_ENTRIES (a byte bound of about 0.2 MiB with dictionary overhead)
+        self._schema_ok: OrderedDict[bytes, None] = OrderedDict()
         self._newest: datetime | None = None
         self._counters = {f.name: 0 for f in fields(BuilderStats)}
 
@@ -701,7 +705,11 @@ class IncidentBuilder:
                                  "events": sum(len(s.chosen) for s in snaps),
                                  "matches": sum(len(s.matches) for s in snaps), "tombstones": len(self._released),
                                  "suppression_keys": len(self._keys), "root_index": len(self._by_root),
-                                 "released_roots": len(self._released_by_root), "occurrence_records": len(self._occ)})
+                                 "released_roots": len(self._released_by_root), "occurrence_records": len(self._occ),
+                                 "occurrences_waiting": sum(len(st.unversioned) for st in self._incidents.values()),
+                                 "occurrence_event_ids": sum(len(ids) for st in self._incidents.values()
+                                                             for ids in st.unversioned.values()),
+                                 "schema_cache": len(self._schema_ok)})
 
     def retained_bounds(self) -> Mapping[str, int]:
         """The most ``retained_sizes`` can reach with these limits (every retained incident at its contract maximum)."""
@@ -711,7 +719,10 @@ class IncidentBuilder:
                                  "tombstones": self.limits.remembered_ids,
                                  "suppression_keys": n * self.limits.max_rule_matches, "root_index": n,
                                  "released_roots": self.limits.remembered_ids,
-                                 "occurrence_records": self.limits.max_suppression_records})
+                                 "occurrence_records": self.limits.max_suppression_records,
+                                 "occurrences_waiting": self.limits.max_suppression_records,
+                                 "occurrence_event_ids": self.limits.max_suppression_records * MAX_EVIDENCE,
+                                 "schema_cache": _SCHEMA_CACHE_ENTRIES})
 
     def incident_ids(self) -> tuple[str, ...]:
         return tuple(self._incidents)
@@ -754,8 +765,11 @@ class IncidentBuilder:
             related = () if work.predecessor is None else (self._predecessor_id(work.predecessor),)
             body = {**work.body, "incident_id": work.incident_id, "related_incident_ids": list(related)}
             state = _State(work.incident_id, MappingProxyType(body), work.detected_at, work.close_at,
-                           snapshot=work.snapshot, related=related, keys=frozenset(work.keys), omitted=work.omitted,
-                           unversioned=list(work.occurrences))
+                           closing=work.closing, snapshot=work.snapshot, related=related, keys=frozenset(work.keys),
+                           omitted=work.omitted, unversioned=dict(work.occurrences))
+            older = self._incidents.get(self._by_root.get(work.root, ""))
+            if older is not None:
+                older.superseded = True               # a newer generation of the root now exists
             self._incidents[work.incident_id] = state
             self._by_root[work.root] = work.incident_id
             self._counters["incidents_created"] += 1
@@ -766,6 +780,8 @@ class IncidentBuilder:
             state = work.state
             state.snapshot, state.close_at, state.detected_at = work.snapshot, work.close_at, work.detected_at
             state.dirty = state.dirty or work.dirty
+            if work.closing and not state.closing:
+                state.closing, state.dirty = True, True          # sticky: rolled over, its next version is closed
             state.keys, state.omitted = frozenset(work.keys), work.omitted
             if work.stale:
                 state.stale = True
@@ -773,7 +789,7 @@ class IncidentBuilder:
                 state.body = MappingProxyType({**work.body, "incident_id": state.incident_id,
                                                "related_incident_ids": list(state.related)})
                 state.stale = False
-            state.unversioned.extend(work.occurrences)
+            state.unversioned.update(work.occurrences)
         for key, work in stage.by_key.items():
             self._keys[key] = work.state.incident_id
         for name, count in stage.counts.items():
@@ -867,10 +883,11 @@ class IncidentBuilder:
         latest = self._latest(stage, root)
         mergeable = latest is not None and match.matched_at < latest.close_at     # half-open: the window is [.., close_at)
         known = {e.event_id: e for e in latest.snapshot.chosen} if mergeable else None
+        rolled = False
         snap, observed = self._collect(graph, match, known=known)    # validates first: a duplicate is not exempt from that
         if mergeable and self._same_detection(latest.snapshot, match):
             stage.counts["repeats_duplicate" if orphan else "matches_duplicate"] += 1
-            self._stage_record(stage, repeat, "duplicate", latest)
+            self._stage_record(stage, repeat, "duplicate", latest, represented=True)
             return "duplicate"
         snap = replace(snap, origins=("orphan" if orphan else "fresh",))
         if mergeable:
@@ -878,6 +895,7 @@ class IncidentBuilder:
                 merged = self._merge(latest.snapshot, snap, fresh=True)
             except _Overflow:
                 stage.counts["merges_overflowed"] += 1       # roll over: the detection starts a related incident
+                rolled = True
             else:
                 draft = self._build(merged.snapshot)
                 self._preflight(draft.body, self._observed(merged.snapshot, latest.snapshot, observed), match.matched_at)
@@ -911,6 +929,8 @@ class IncidentBuilder:
                      omitted=draft.omitted_connections, predecessor=predecessor)
         stage.created.append(work)
         stage.by_root[root] = work
+        if rolled and latest is not None:       # the predecessor is superseded: sticky-closing, never extended or reopened
+            latest.closing = latest.touched = True
         self._own(stage, work, match)
         stage.counts["evidence_truncated"] += draft.truncated_evidence
         stage.counts["nodes_truncated"] += draft.truncated_nodes
@@ -951,6 +971,7 @@ class IncidentBuilder:
         if len(base.chosen) >= MAX_EVIDENCE:       # full: a new event only matters if it outranks something that is kept
             worst = max(_class_of(e, base.matched_ids, base.protected) for e in base.chosen)
             droppable = lambda e: _class_of(e, base.matched_ids, base.protected) >= worst   # noqa: E731
+        represented = all(e.event_id in known for e in match.events.values())
         snap, _ = self._collect(graph, match, known=known, context_only=True, droppable=droppable)
         merged = self._merge(owner.snapshot, snap, fresh=False)
         if not owner.closing:       # only detection hits extend the window, and a closing incident never reopens
@@ -961,7 +982,7 @@ class IncidentBuilder:
         if not merged.changed:
             stage.counts["repeats_duplicate"] += 1
             stage.counts["context_truncated"] += merged.truncated + snap.skipped    # still observable when nothing else changed
-            self._stage_record(stage, repeat, "duplicate", owner)
+            self._stage_record(stage, repeat, "duplicate", owner, represented=represented)
             return
         owner.snapshot, owner.body, owner.stale = merged.snapshot, None, True
         owner.touched = owner.dirty = True
@@ -971,7 +992,7 @@ class IncidentBuilder:
         stage.counts["context_rejected"] += merged.rejected
         if owner.closing:
             stage.counts["late_additions"] += 1
-        self._stage_record(stage, repeat, "merged", owner)
+        self._stage_record(stage, repeat, "merged", owner, represented=represented)
 
     @staticmethod
     def _account(stage: _Stage, work: _Work, merged: _Merged, draft: _Draft) -> None:
@@ -1051,7 +1072,13 @@ class IncidentBuilder:
         if fresh is False:
             for pid in order:                       # a context process is added as it is: validate what a rebuild builds
                 if pid not in base.nodes:
-                    self._node(nodes[pid], "context")
+                    published = self._node(nodes[pid], "context")
+                    try:
+                        exact = json.loads(_canonical(published)) == published
+                    except ValueError as exc:          # a lone surrogate: a later rebuild could never publish this node
+                        raise _Unserializable(f"process {pid} cannot be published: {type(exc).__name__}: {exc!r}") from exc
+                    if not exact:
+                        raise _Unserializable(f"process {pid} would not be published as observed")
 
         events: dict[str, HostEvent] = {}
         pos: dict[str, int] = {}
@@ -1115,7 +1142,7 @@ class IncidentBuilder:
             return hashlib.sha256(text.encode("utf-8", "backslashreplace")).hexdigest()[:32]
 
     def _stage_record(self, stage: _Stage, repeat: SuppressedMatch | None, disposition: str | None,
-                      work: _Work | None, reason: str | None = None) -> None:
+                      work: _Work | None, reason: str | None = None, *, represented: bool | None = None) -> None:
         """Stage one occurrence record; no-op unless recording is on, and for a fresh match (it is not a suppression)."""
         if repeat is None or self.limits.max_suppression_records <= 0:
             return
@@ -1126,27 +1153,39 @@ class IncidentBuilder:
             key = None
         occurrence = SuppressionOccurrence(
             self._occurrence_id(repeat), repeat.rule.id, repeat.trigger_event_id, format_utc(repeat.matched_at),
-            repeat.root_process_instance_id, key, disposition, None, None, reason)   # type: ignore[arg-type]
+            repeat.root_process_instance_id, key, disposition, None, None, reason,    # type: ignore[arg-type]
+            None, represented if work is not None else None)
         if any(o.occurrence_id == occurrence.occurrence_id for o, _ in stage.records) \
                 or occurrence.occurrence_id in self._occ:
             return                                           # retry or repeat of the same occurrence: one record
         if work is not None:
-            work.occurrences.append(occurrence.occurrence_id)
+            work.occurrences.append((occurrence.occurrence_id,
+                                     tuple(dict.fromkeys(e.event_id for e in repeat.events.values()))))
             work.touched = True
         stage.records.append((occurrence, work))
 
     def _record(self, occurrence: SuppressionOccurrence) -> None:
         self._occ[occurrence.occurrence_id] = occurrence
         while len(self._occ) > self.limits.max_suppression_records:
-            self._occ.popitem(last=False)
+            lost_id, lost = self._occ.popitem(last=False)
             self._counters["suppression_records_lost"] += 1
+            waiting = self._incidents.get(lost.incident_id) if lost.incident_id is not None else None
+            if waiting is not None:
+                waiting.unversioned.pop(lost_id, None)     # what waits for a version never outgrows the recorder buffer
 
     def _assign_versions(self, state: _State, version: int) -> None:
-        """The first frozen version at or after the handling of these occurrences is ``version``."""
-        for occurrence_id in state.unversioned:
+        """Resolve the occurrences waiting on ``state``: ``version`` is the first frozen version at or after their
+        handling, and each record says how much of what it bound that version actually holds (``evidence``). A frozen
+        version is never taken as proof that the evidence is in it."""
+        if not state.unversioned:
+            return
+        held = {e.event_id for e in state.snapshot.chosen} if state.snapshot is not None else set()
+        for occurrence_id, event_ids in state.unversioned.items():
             record = self._occ.get(occurrence_id)
             if record is not None and record.incident_version is None:
-                self._occ[occurrence_id] = replace(record, incident_version=version)
+                present = sum(1 for event_id in event_ids if event_id in held)
+                evidence = "complete" if present == len(event_ids) else "partial" if present else "none"
+                self._occ[occurrence_id] = replace(record, incident_version=version, evidence=evidence)
         state.unversioned.clear()
 
     def drain_suppression_records(self) -> tuple[SuppressionOccurrence, ...]:
@@ -1240,7 +1279,8 @@ class IncidentBuilder:
                         del self._keys[key]
                 if self.limits.remembered_ids:
                     self._released[pending.incident_id] = _Released(root, state.close_at, pending.version)
-                    self._released_by_root[root] = pending.incident_id
+                    if not state.superseded:      # an older generation released later must not displace the newest
+                        self._released_by_root[root] = pending.incident_id
                     while len(self._released) > self.limits.remembered_ids:
                         old_id, old = self._released.popitem(last=False)
                         if self._released_by_root.get(old.root_process_instance_id) == old_id:
@@ -1374,6 +1414,14 @@ class IncidentBuilder:
         if len(bound) > MAX_EVIDENCE:
             raise _Unrepresentable(f"{len(bound)} bound events exceed the incident's {MAX_EVIDENCE}")
         matched_ids = {e.event_id for e in bound}
+        if context_only:
+            # a repeat skips the graph-wide event listing below, so its bound events meet the graph's copies here
+            for event in bound:
+                current = graph.events.get(event.event_id)
+                if current is not None and not events_agree(event, current):
+                    self._check_publishable(event)
+                    raise _Unrepresentable(f"event {event.event_id} in the graph differs from the event the match bound; "
+                                           "one event id is one event")
         try:
             check_match_consistency(match, self._engine_limits)
         except ValueError as exc:
@@ -1499,9 +1547,17 @@ class IncidentBuilder:
             dumped = event.model_dump(mode="json", exclude_none=True)
         except ValueError as exc:
             raise _Unserializable(f"event {event.event_id!r} cannot be serialized: {type(exc).__name__}: {exc!r}") from exc
-        problems = _event_schema_problems(_canonical(dumped))
+        canonical = _canonical(dumped)
+        digest = hashlib.sha256(canonical).digest()
+        if digest in self._schema_ok:               # this exact content passed before: a repeat storm re-presents events
+            self._schema_ok.move_to_end(digest)
+            return
+        problems = validate_against_schema("host_event", json.loads(canonical))
         if problems:
             raise _Unrepresentable(f"an evidence event violates host_event.schema.json: {problems[0]!r}")
+        self._schema_ok[digest] = None
+        while len(self._schema_ok) > _SCHEMA_CACHE_ENTRIES:
+            self._schema_ok.popitem(last=False)
 
     def _build(self, snap: _Snapshot) -> _Draft:
         """The incident body from a snapshot alone (no graph, no caller objects), over every rule match it holds.
