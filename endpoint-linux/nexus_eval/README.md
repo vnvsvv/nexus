@@ -265,7 +265,11 @@ unusable links (`UNUSABLE_INCIDENT_LINK`) stay `AMBIGUOUS_INCIDENT`.
 
 **Conflicts.** Two members conflict on a process, event or host connection only when
 both give a value for the same identity and the values differ. Missing fields,
-placeholders, absent objects and different random IDs are not conflicts. A
+absent objects and different random IDs are not conflicts. A placeholder is a
+weaker representation, so against a placeholder only the PID and executable are
+compared. Two different known values there are a conflict. Core's "unknown" values
+(PID `0`, executable `<unknown>`) count as missing. This placeholder rule is
+**stricter than the design and pending the Core owner's confirmation**. A
 conflicting object gives its dependent manifest step or claim no credit
 (`CROSS_INCIDENT_CONFLICT`, run diagnostic `CONFLICTING_LINKED_REPRESENTATION`,
 details in `cross_incident_conflicts`).

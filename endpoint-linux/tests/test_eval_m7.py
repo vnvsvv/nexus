@@ -931,3 +931,59 @@ def test_conflicting_parent_pids_in_successor_block_the_step_end_to_end(tmp_path
     step = next(p for p in row["processes"] if p["binary"] == "/usr/bin/cat")
     assert step["classification"] == "UNVERIFIABLE"
     assert step["reason_code"] == "CROSS_INCIDENT_CONFLICT"
+
+
+# --- Placeholder identity (PENDING ANAS: stricter than design §2.2) ---
+
+
+def linked_cat_step(tmp_path, **change):
+    incident, successor, manifest = l1_chain()
+    cat_node(successor).update(change)
+    row = evaluate_cli(tmp_path, [incident, successor], manifest)
+    assert "LINKED_INCIDENTS" in row["diagnostics"]
+    return row, next(p for p in row["processes"] if p["binary"] == "/usr/bin/cat")
+
+
+@pytest.mark.parametrize(
+    "change,field",
+    [
+        ({"placeholder": True, "pid": 7777}, "pid"),
+        ({"placeholder": True, "binary": "/usr/bin/tac"}, "binary"),
+    ],
+)
+def test_placeholder_with_a_different_known_pid_or_executable_is_a_conflict(tmp_path, change, field):
+    row, step = linked_cat_step(tmp_path, **change)
+    assert step["classification"] == "UNVERIFIABLE"
+    assert step["reason_code"] == "CROSS_INCIDENT_CONFLICT"
+    assert "CONFLICTING_LINKED_REPRESENTATION" in row["diagnostics"]
+    (conflict,) = row["cross_incident_conflicts"]
+    assert (conflict["kind"], conflict["fields"]) == ("process", [field])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"placeholder": True, "pid": 0},                       # Core's "PID unknown"
+        {"placeholder": True, "binary": "<unknown>"},          # Core's "executable unknown"
+        {"placeholder": True, "pid": 0, "binary": "<unknown>"},
+        {"placeholder": True},                                 # same identity, weaker representation
+        {"placeholder": True, "parent_process_instance_id": "linux-vm-01:elsewhere"},
+    ],
+)
+def test_placeholder_with_missing_or_equal_identity_is_not_a_conflict(tmp_path, change):
+    row, step = linked_cat_step(tmp_path, **change)
+    assert step["classification"] == "VERIFIED"
+    assert "cross_incident_conflicts" not in row
+    assert "CONFLICTING_LINKED_REPRESENTATION" not in row["diagnostics"]
+
+
+def test_two_placeholders_with_different_pids_conflict():
+    from nexus_contracts import Incident
+    from nexus_eval.linked import cross_conflicts
+
+    incident, successor, _ = l1_chain()
+    cat_node(incident).update(placeholder=True, pid=1111)
+    cat_node(successor).update(placeholder=True, pid=2222)
+    result = cross_conflicts([Incident.model_validate(incident), Incident.model_validate(successor)])
+    assert result["processes"] == {"linux-vm-01:exec-cat01"}
+    assert [e["fields"] for e in result["entries"]] == [["pid"]]

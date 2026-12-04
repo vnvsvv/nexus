@@ -31,6 +31,26 @@ def ref(incident: Incident) -> dict[str, Any]:
     return {"incident_id": incident.incident_id, "version": incident.incident_version}
 
 
+# PENDING ANAS'S CONFIRMATION (stricter than design §2.2, which treats placeholder vs
+# native as "not a conflict"): a placeholder still states a PID and an executable, so
+# two different known values are a contradiction even when one side is a placeholder.
+# Only these identity fields are compared then; a placeholder has no start time and
+# its parent link is weaker. Core writes 0 and "<unknown>" for values a placeholder
+# does not know (endpoint-core graph.py:67, :115-116); those count as missing.
+PLACEHOLDER_IDENTITY_FIELDS = ("pid", "binary")
+UNKNOWN_PLACEHOLDER_VALUES = {"pid": 0, "binary": "<unknown>"}
+
+
+def process_values(node: Any, fields: tuple[str, ...]) -> list[Any]:
+    values = []
+    for name in fields:
+        value = getattr(node, name)
+        if node.placeholder and value == UNKNOWN_PLACEHOLDER_VALUES.get(name, object()):
+            value = None
+        values.append(value)
+    return values
+
+
 def differing(fields: list[tuple[str, Any, Any]]) -> list[str]:
     return [name for name, a, b in fields if a is not None and b is not None and a != b]
 
@@ -56,10 +76,22 @@ def cross_conflicts(members: list[Incident]) -> dict[str, Any]:
             nodes = {node.process_instance_id: node for node in second.process_nodes}
             for node in first.process_nodes:
                 other = nodes.get(node.process_instance_id)
-                if other is None or node.placeholder or other.placeholder:
+                if other is None:
                     continue
+                compared = (
+                    PLACEHOLDER_IDENTITY_FIELDS
+                    if node.placeholder or other.placeholder
+                    else PROCESS_FIELDS
+                )
                 fields = differing(
-                    [(name, getattr(node, name), getattr(other, name)) for name in PROCESS_FIELDS]
+                    list(
+                        zip(
+                            compared,
+                            process_values(node, compared),
+                            process_values(other, compared),
+                            strict=True,
+                        )
+                    )
                 )
                 if fields:
                     processes.add(node.process_instance_id)
