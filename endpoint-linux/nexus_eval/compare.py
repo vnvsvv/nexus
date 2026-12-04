@@ -1018,7 +1018,7 @@ def evaluate(
     records: "RecordFile | None" = None,
 ) -> dict[str, Any]:
     # context.py builds on this module, so it is imported here, not at the top.
-    from .context import apply_context_records, detection_rates
+    from .context import apply_context_records, detection_rates, resolve_context
 
     rule_steps()
     evidence_by_identity = {
@@ -1124,6 +1124,19 @@ def evaluate(
     for index in sorted(members_by_run):
         for key in members_by_run[index]:
             sharing[key].append(index)
+    scored = {latest_identity[key] for key in sharing}
+    # Design §6: C1-C5 are decided before scoring. A CONTEXT_ONLY run joins its context
+    # incident's sharing runs (§5), so the detected run excludes edges proven for it.
+    resolution = resolve_context(
+        runs,
+        groups,
+        records,
+        anchored={index for matches in associations.values() for index in matches},
+        evaluated=set(members_by_run),
+    )
+    context_only = resolution.context_only()
+    for index, key in context_only.items():
+        sharing[key] = sorted([*sharing[key], index])
     parts: dict[int, dict[str, Any]] = {}
     for index, members in members_by_run.items():
         run = runs[index]
@@ -1158,13 +1171,26 @@ def evaluate(
             "conflicts": conflicts,
             "rows": {key: compare_edges(run, evidence, matched) for key, evidence in found},
         }
+    for index, key in context_only.items():
+        evidence = evidence_by_identity[latest_identity[key]]
+        processes = match_processes(runs[index], evidence)
+        matched = {
+            p["manifest_step"]: p["process_instance_id"]
+            for p in processes
+            if p["classification"] == "VERIFIED"
+        }
+        parts[index] = {
+            "processes": processes,
+            "matched": matched,
+            "conflicts": None,
+            "rows": {key: compare_edges(runs[index], evidence, matched)},
+        }
     rows_by_key = {
         key: {index: parts[index]["rows"][key] for index in group}
         for key, group in sharing.items()
     }
     non_anchoring: set[str] = set()
     results = []
-    scored = {latest_identity[key] for key in sharing}
     for index, run in enumerate(runs):
         candidates = [key for key, matches in associations.items() if index in matches]
         members = members_by_run.get(index)
@@ -1469,12 +1495,43 @@ def evaluate(
             ),
         )
         results.append(row)
+    reconstruction = {}
+    for index, key in context_only.items():
+        # Informational only (§6): M13 never reads it, and it earns no credit.
+        run, part = runs[index], parts[index]
+        edges, excluded, differ = part["rows"][key], [], False
+        if len(sharing[key]) > 1:
+            edges, excluded, differ = shared_edges(index, sharing[key], rows_by_key[key], runs)
+        edge_precision = precision(edges)
+        if excluded:
+            edge_precision["excluded_edges"] = len(excluded)
+        missing_edges = unverified_relationships(run, edges)
+        expected_total = len(unverified_relationships(run, []))
+        block: dict[str, Any] = {
+            "incident": version_ref(groups[key][-1]),
+            "process_recall": fraction(len(part["matched"]), len(run.processes)),
+            "edge_precision": edge_precision,
+            "expected_edge_coverage": fraction(
+                expected_total - len(missing_edges), expected_total
+            ),
+            "processes": part["processes"],
+            "relationships": edges,
+            "unverified_expected_relationships": missing_edges,
+        }
+        if len(sharing[key]) > 1:
+            block["sharing_runs"] = [runs[i].source["name"] for i in sharing[key]]
+        if excluded:
+            block["edges_attributed_to_other_runs"] = excluded
+        if differ:
+            block["edge_verdicts_differ_across_runs"] = True
+        reconstruction[index] = block
     apply_context_records(
         runs,
         results,
         groups,
         [evidence_by_identity[latest_identity[key]] for key in groups],
-        records,
+        resolution,
+        reconstruction,
     )
     statuses = {row["status"] for row in results}
     report: dict[str, Any] = {

@@ -987,3 +987,99 @@ def test_two_placeholders_with_different_pids_conflict():
     result = cross_conflicts([Incident.model_validate(incident), Incident.model_validate(successor)])
     assert result["processes"] == {"linux-vm-01:exec-cat01"}
     assert [e["fields"] for e in result["entries"]] == [["pid"]]
+
+
+# --- Controls without a test before commit 5 (design §4, §6, §7, §9) ---
+
+
+def test_socket_present_in_both_members_counts_once(tmp_path):
+    """§4 control 4: I2 repeats port 15 (exact copy, same event_id) and adds 16-29. (A4a
+    refuses a 16th connect as a suppressed repeat, so each member has 15.)"""
+    first = l3_incident(range(1, 16), I1)
+    second = l3_incident(range(15, 30), I2, related=[I1])
+    row = evaluate_cli(tmp_path, [first, second], l3_chain()[2])
+    assert row["status"] == "EVALUATED" and "LINKED_INCIDENTS" in row["diagnostics"]
+    assert row["expected_edge_coverage"]["numerator"] == 29  # not 30: port 15 counted once
+    p = row["edge_precision"]
+    assert (p["numerator"], p["denominator"]) == (29, 29)  # the shared claim once
+    assert [m["expected_edge_coverage"]["numerator"] for m in row["member_metrics"]] == [15, 15]
+
+
+def test_linked_successor_anchoring_a_different_run_is_not_merged(tmp_path):
+    """§4 control 5: I2 links to I1 but anchors only an L2 run; each run is scored alone."""
+    first, _, l3_manifest = l3_chain()
+    other, l2_manifest = l2_run(1)
+    other = other | {"incident_id": I2, "related_incident_ids": [I1]}
+    rows = by_manifest(evaluate_cli(tmp_path, [first, other], [l3_manifest, l2_manifest]))
+    l3_row, l2_row = rows["0.json"], rows["1.json"]
+    assert l3_row["status"] == l2_row["status"] == "EVALUATED"
+    assert "LINKED_INCIDENTS" not in l3_row["diagnostics"] + l2_row["diagnostics"]
+    assert (l3_row["incident"]["incident_id"], l2_row["incident"]["incident_id"]) == (I1, I2)
+    assert l3_row["expected_edge_coverage"]["numerator"] == 15
+
+
+def test_root_is_unchanged_by_order_and_by_an_earliest_successor_match(tmp_path):
+    """§4 control 9 (second half): the successor's matched_at_utc made the earliest."""
+    incident, successor, manifest = l1_chain()
+    successor["root_process_instance_id"] = "linux-vm-01:exec-bash01"
+    successor["rule_matches"][0]["matched_at_utc"] = "2026-11-15T10:30:06.000Z"
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    a = evaluate_cli(tmp_path / "a", [incident, successor], manifest)
+    b = evaluate_cli(tmp_path / "b", [successor, incident], manifest)
+    for row in (a, b):
+        assert row["root"]["classification"] == "MIXED"
+        assert [(r["incident_id"], r["classification"]) for r in row["member_roots"]] == [
+            (incident["incident_id"], "CORRECT"),
+            (successor["incident_id"], "INCORRECT"),
+        ]
+
+
+def test_non_anchoring_linked_incident_with_a_wrong_root_leaves_the_root(tmp_path):
+    """§4 control 10: a middle incident (an L2 incident, wrong root) is not consulted."""
+    incident, successor, manifest = l1_chain()
+    middle, _ = l2_run(5)
+    middle["incident_id"] = f"{ENDPOINT}:INC-mid"
+    middle["related_incident_ids"] = [incident["incident_id"]]
+    successor["related_incident_ids"] = [middle["incident_id"]]
+    row = evaluate_cli(tmp_path, [incident, middle, successor], manifest)
+    assert [m["incident_id"] for m in row["linked_non_anchoring_incidents"]] == [middle["incident_id"]]
+    assert row["root"]["classification"] == "CORRECT"
+    assert len(row["member_roots"]) == 2
+
+
+def test_anchors_with_an_unsupplied_predecessor_and_an_unrelated_incident_stay_ambiguous(tmp_path):
+    """§7: one incident names a predecessor that was not supplied, the other is unrelated.
+    Every metric is N/A."""
+    first, second, manifest = l3_chain()
+    second["related_incident_ids"] = [f"{ENDPOINT}:INC-not-supplied"]
+    row = evaluate_cli(tmp_path, [first, second], manifest)
+    assert row["status"] == "AMBIGUOUS_INCIDENT"
+    assert row["process_recall"]["value"] is None
+    assert row["expected_edge_coverage"]["value"] is None
+    assert row["edge_precision"]["denominator"] == 0
+    assert row["verified_correct_with_passing_edge_audit"] is None
+
+
+def test_renormalized_copy_with_equal_content_is_neither_a_conflict_nor_counted_twice(tmp_path):
+    """§9 re-normalization: same key and content under a new event_id."""
+    first, second, manifest = l3_chain()
+    connect = next(i for i in first["evidence"] if i["event"]["event_type"] == "network_connect")
+    second["evidence"].append(renormalized(connect))
+    row = evaluate_cli(tmp_path, [first, second], manifest)
+    assert "CONFLICTING_LINKED_REPRESENTATION" not in row["diagnostics"]
+    assert "cross_incident_conflicts" not in row
+    assert row["expected_edge_coverage"]["numerator"] == 30
+    assert row["edge_precision"]["denominator"] == 30
+
+
+def test_duplicate_rule_match_anchors_only_its_own_run(tmp_path):
+    """§5 control 2 (and §6 control 10 in one incident): a second rule match with the same
+    detection key anchors R1 again, never a second manifest."""
+    incident, m1 = l2_run(1)
+    incident["rule_matches"].append(deepcopy(incident["rule_matches"][0]))
+    _, m2 = l2_run(2)
+    rows = by_manifest(evaluate_cli(tmp_path, incident, [m1, m2]))
+    assert rows["0.json"]["status"] == "EVALUATED"
+    assert "SHARED_INCIDENT" not in rows["0.json"]["diagnostics"]
+    assert rows["1.json"]["status"] in ("MISSING_INCIDENT", "UNASSOCIATED")

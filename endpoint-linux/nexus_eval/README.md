@@ -376,8 +376,23 @@ anchored run. A record tying only a detected run is counted in its
 A `CONTEXT_ONLY` row has `detection_credit: false`, `context_incident`,
 `context_records`, `suppression_records` (file, line, occurrence and match details),
 `context_tie` (checked version, context steps, reused matched steps) and root
-`UNVERIFIABLE` with `reason_code: CONTEXT_ONLY_RUN`. Its recall, precision and coverage
-stay N/A. `context_reconstruction` (design §6) is not built yet.
+`UNVERIFIABLE` with `reason_code: CONTEXT_ONLY_RUN`. Its top-level recall, precision
+and coverage stay N/A.
+
+`context_reconstruction` is **informational** and never counted (M13 reads only
+`EVALUATED` rows). It scores the run's manifest against the latest version of its
+context incident: `process_recall`, `edge_precision`, `expected_edge_coverage`,
+`processes`, `relationships` and `unverified_expected_relationships`, plus
+`sharing_runs`, `edges_attributed_to_other_runs` and `edge_verdicts_differ_across_runs`
+when they apply.
+
+A `CONTEXT_ONLY` run is one of its context incident's sharing runs (design §5). The
+detected run in that incident therefore gets `SHARED_INCIDENT` and `sharing_runs`. Its
+precision excludes the edges that are `UNVERIFIABLE` for it and `VERIFIED_CORRECT` for
+the context-only run, listed in `edges_attributed_to_other_runs`. The context-only
+run's precision likewise excludes the detected run's proven edges. The detected run's
+status, recall, coverage and root never change. An edge incorrect for the context-only
+run stays `UNVERIFIABLE` in the detected run's precision.
 
 **`POSSIBLE_CONTEXT_REPEAT`.** An unassociated or missing run whose verified process
 has `context` evidence in a supplied incident keeps its status and gets this

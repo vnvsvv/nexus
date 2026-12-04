@@ -133,6 +133,14 @@ def render_summary(report: dict[str, Any]) -> str:
                 f"Represented only as context in **{inline(context['incident_id'])}** version {context['version']}, "
                 f"tied by {run['context_records']} suppression record(s); no detection credit.",
             ]
+            if "context_reconstruction" in run:
+                block = run["context_reconstruction"]
+                excluded = block["edge_precision"].get("excluded_edges")
+                note = f", {excluded} edges excluded as proven for another run" if excluded else ""
+                lines.append(
+                    f"Context reconstruction (informational, never counted): recall {metric(block['process_recall'])}, "
+                    f"precision {metric(block['edge_precision'])}{note}, coverage {metric(block['expected_edge_coverage'])}."
+                )
         if "possible_context_repeat_reason" in run:
             lines += [
                 "",

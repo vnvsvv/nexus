@@ -214,34 +214,80 @@ def unresolved_row(row: dict[str, Any], status: str, diagnostic: str) -> None:
     )
 
 
-def apply_context_records(
+@dataclass
+class Resolution:
+    """C1-C5 decided before any run is scored, because a CONTEXT_ONLY run joins its
+    incident's sharing runs (§5) and so changes the detected run's precision."""
+
+    records: RecordFile | None
+    placements: list[Placement]
+    levels: list[list[int]]  # per record, per run
+    unanchored: set[int]
+    context: dict[int, list[int]]  # run -> records tying it alone
+    competing: dict[int, list[int]]
+    own_repeats: Counter[int]
+
+    def context_only(self) -> dict[int, str]:
+        """Run -> its single context incident (C5 compatible records only)."""
+        assert self.records is not None or not self.context
+        result = {}
+        for index, positions in self.context.items():
+            incidents = {self.records.entries[p].record.incident_id for p in positions}  # type: ignore[union-attr]
+            if positions and index not in self.competing and len(incidents) == 1:
+                (key,) = incidents
+                assert key is not None
+                result[index] = key
+        return result
+
+
+def resolve_context(
     runs: list[Run],
-    results: list[dict[str, Any]],
     groups: dict[str, list[Version]],
-    latest: list[Evidence],
     records: RecordFile | None,
-) -> None:
-    """Design §6 C1-C5 and POSSIBLE_CONTEXT_REPEAT, applied to the rows `evaluate` built."""
+    anchored: set[int],
+    evaluated: set[int],
+) -> Resolution:
+    """C1-C5 per record and run. `anchored` holds every run some rule match anchors (C4
+    fails); `evaluated` the runs that are EVALUATED."""
     entries = records.entries if records else []
     placements = [place(entry.record, groups) for entry in entries]
     levels = [
         [tie(entry.record, placement, run) for run in runs]
         for entry, placement in zip(entries, placements, strict=True)
     ]
-    unresolved = {i for i, row in enumerate(results) if row["status"] in UNRESOLVED}
+    unanchored = set(range(len(runs))) - anchored
     context: dict[int, list[int]] = defaultdict(list)
     competing: dict[int, list[int]] = defaultdict(list)
     own_repeats: Counter[int] = Counter()
     for position, row_levels in enumerate(levels):
         tied = {i for i, level in enumerate(row_levels) if level == TIED}
-        loose = tied & unresolved
+        loose = tied & unanchored
         if len(loose) > 1 or (loose and tied - loose):
             for i in loose:
                 competing[i].append(position)
         elif loose:
             context[next(iter(loose))].append(position)
-        elif len(tied) == 1 and results[next(iter(tied))]["status"] == "EVALUATED":
+        elif len(tied) == 1 and next(iter(tied)) in evaluated:
             own_repeats[next(iter(tied))] += 1
+    return Resolution(
+        records, placements, levels, unanchored, dict(context), dict(competing), own_repeats
+    )
+
+
+def apply_context_records(
+    runs: list[Run],
+    results: list[dict[str, Any]],
+    groups: dict[str, list[Version]],
+    latest: list[Evidence],
+    resolution: Resolution,
+    reconstruction: dict[int, dict[str, Any]],
+) -> None:
+    """Write the C1-C5 outcome and POSSIBLE_CONTEXT_REPEAT into the rows `evaluate` built."""
+    records, placements, levels = resolution.records, resolution.placements, resolution.levels
+    entries = records.entries if records else []
+    context, competing = resolution.context, resolution.competing
+    unresolved = {i for i, row in enumerate(results) if row["status"] in UNRESOLVED}
+    assert unresolved == resolution.unanchored
 
     def refs(positions: list[int]) -> list[dict[str, Any]]:
         assert records is not None
@@ -249,7 +295,7 @@ def apply_context_records(
 
     for index in sorted(unresolved):
         row = results[index]
-        if competing[index]:
+        if competing.get(index):
             unresolved_row(row, "AMBIGUOUS_INCIDENT", "CONTEXT_RECORD_TIES_MULTIPLE_RUNS")
             row.update(
                 association="AMBIGUOUS",
@@ -260,7 +306,7 @@ def apply_context_records(
                 },
             )
             continue
-        if not context[index]:
+        if not context.get(index):
             continue
         incidents = {entries[p].record.incident_id for p in context[index]}
         if len(incidents) > 1:
@@ -299,7 +345,9 @@ def apply_context_records(
                 "reason": "The incident's root belongs to the detection that opened it.",
             },
         )
-    for index, count in own_repeats.items():
+        if index in reconstruction:
+            row["context_reconstruction"] = reconstruction[index]
+    for index, count in resolution.own_repeats.items():
         results[index]["own_repeat_records"] = count
     for index, (run, row) in enumerate(zip(runs, results, strict=True)):
         if row["status"] in UNRESOLVED and context_present(run, latest):
