@@ -17,7 +17,16 @@ from .evidence import (
     rule_steps,
     target_tuple,
 )
-from .links import first_anchoring_version, version_anchor_changes
+from .linked import combine_claims, combine_processes, combine_roots, cross_conflicts, mark_conflicts
+from .links import (
+    build_links,
+    chain_order,
+    detection_key,
+    first_anchoring_version,
+    path_between,
+    predecessors,
+    version_anchor_changes,
+)
 from .inputs import (
     SINGLE_PROCESS_SCENARIOS,
     Connection,
@@ -271,7 +280,12 @@ def single_process_run_supported(
     return len(set(corroborated.values())) >= 2
 
 
-def match_processes(run: Run, evidence: Evidence) -> list[dict[str, Any]]:
+def match_processes(
+    run: Run, evidence: Evidence, causes: dict[int, set[str]] | None = None
+) -> list[dict[str, Any]]:
+    """`causes`, when given, receives for each generic UNVERIFIABLE step the reasons
+    that applied (placeholder, unknown_timing, disputed_by_audit,
+    conflicting_ancestry). The returned rows are the same either way."""
     nodes = evidence.incident.process_nodes
     id_counts = Counter(node.process_instance_id for node in nodes)
     possible: dict[int, list[tuple[ProcessNode, str, set[int]]]] = defaultdict(list)
@@ -395,6 +409,17 @@ def match_processes(run: Run, evidence: Evidence) -> list[dict[str, Any]]:
                 classification="UNVERIFIABLE",
                 reason="Candidate is a placeholder, lacks positive timing, or has conflicting ancestry observations.",
             )
+            if causes is not None:
+                causes[index] = {
+                    cause
+                    for cause, applies in (
+                        ("placeholder", candidates[0][0].placeholder),
+                        ("disputed_by_audit", ids[0] in evidence.conflicted_processes),
+                        ("unknown_timing", candidates[0][1] == "unknown"),
+                        ("conflicting_ancestry", len(candidates[0][2]) > 1),
+                    )
+                    if applies
+                }
         else:
             row.update(
                 classification="VERIFIED",
@@ -956,6 +981,25 @@ def manifest_observation_gaps(run: Run) -> list[dict[str, Any]]:
     return gaps
 
 
+def single_metrics(run: Run, evidence: Evidence) -> dict[str, Any]:
+    """Today's single-incident figures of a run against one incident alone."""
+    found = match_processes(run, evidence)
+    verified = {
+        p["manifest_step"]: p["process_instance_id"]
+        for p in found
+        if p["classification"] == "VERIFIED"
+    }
+    edges = compare_edges(run, evidence, verified)
+    missing = unverified_relationships(run, edges)
+    total = len(unverified_relationships(run, []))
+    return {
+        "process_recall": fraction(len(verified), len(run.processes)),
+        "edge_precision": precision(edges),
+        "expected_edge_coverage": fraction(total - len(missing), total),
+        "root": root_result(run, evidence, verified),
+    }
+
+
 def evaluate(
     runs: list[Run],
     groups: dict[str, list[Version]],
@@ -981,6 +1025,7 @@ def evaluate(
     def per_version(key: str) -> list[Any]:
         return [(key, version.incident.incident_version) for version in groups[key]]
 
+    latest_identity = {key: per_version(key)[-1] for key in groups}
     associations: dict[str, set[int]] = {
         key: {index for identity in per_version(key) for index in anchors_by_identity[identity]}
         for key in groups
@@ -991,53 +1036,126 @@ def evaluate(
         )
         for key in groups
     }
-    # Association (design §3): one incident ID, stable across its versions, whose
-    # latest version anchors the run through rule matches no other run shares.
-    selected_by_run: dict[int, tuple[str, int]] = {}
+    links, incident_links = build_links(groups)
+    # Design §2.4: a rule match whose detection key an earlier incident of the same
+    # usable chain already carries is a copy and anchors nothing.
+    detection_keys = {
+        key: [detection_key(rule, groups[key][-1].incident) for rule in groups[key][-1].incident.rule_matches]
+        for key in groups
+    }
+    copies = {
+        key: {
+            position
+            for position, found in enumerate(detection_keys[key])
+            if found is not None
+            and any(found in detection_keys[earlier] for earlier in predecessors(key, links))
+        }
+        for key in groups
+    }
+    independent = {
+        key: {
+            index: positions - copies[key]
+            for index, positions in anchors_by_identity[latest_identity[key]].items()
+            if positions - copies[key]
+        }
+        for key in groups
+    }
+    unusable = {
+        entry["incident_id"]
+        for entry in (incident_links or {"links": []})["links"]
+        if not entry["usable"]
+    }
+    # Association (design §3): each run's members are the incidents holding an
+    # exclusive, independent anchor of it, stable across versions, on one usable path.
+    members_by_run: dict[int, list[str]] = {}
     reasons: dict[int, list[str]] = defaultdict(list)
     for index in range(len(runs)):
         candidates = [key for key, matches in associations.items() if index in matches]
         if any(version_changes[key] for key in candidates):
             reasons[index].append("VERSION_ANCHORS_CHANGED")
-        if len(candidates) != 1 or version_changes[candidates[0]]:
             continue
-        key = candidates[0]
-        identity = per_version(key)[-1]
-        latest = anchors_by_identity[identity]
-        positions = latest.get(index)
-        if not positions:
+        strong, blocked = [], False
+        for key in candidates:
+            raw = anchors_by_identity[latest_identity[key]].get(index, set())
+            if raw & copies[key]:
+                reasons[index].append("REPEATED_DETECTION_IN_LINKED_INCIDENT")
+            positions = independent[key].get(index)
+            if not positions:
+                blocked = blocked or not raw & copies[key]
+                continue
+            others = [rules for other, rules in independent[key].items() if other != index]
+            if any(positions & rules for rules in others):
+                reasons[index].append("RULE_MATCH_ANCHORS_MULTIPLE_RUNS")
+                blocked = True
+                continue
+            evidence = evidence_by_identity[latest_identity[key]]
+            mine = anchor_processes(evidence, positions)
+            if any(mine & anchor_processes(evidence, rules) for rules in others):
+                reasons[index].append("RUN_ANCHORS_SHARE_PROCESSES")
+                blocked = True
+                continue
+            strong.append(key)
+        if blocked or not strong:
             continue
-        others = [rules for other, rules in latest.items() if other != index]
-        if any(positions & rules for rules in others):
-            reasons[index].append("RULE_MATCH_ANCHORS_MULTIPLE_RUNS")
+        ordered = strong if len(strong) == 1 else chain_order(strong, links)
+        if ordered is None:
+            heads = {(predecessors(key, links) or [key])[-1] for key in strong}
+            if len(heads) == 1:
+                reasons[index].append("LINKED_ANCHORS_ON_DIVERGENT_BRANCHES")
+            elif unusable & set(strong):
+                reasons[index].append("UNUSABLE_INCIDENT_LINK")
             continue
-        evidence = evidence_by_identity[identity]
-        mine = anchor_processes(evidence, positions)
-        if any(mine & anchor_processes(evidence, rules) for rules in others):
-            reasons[index].append("RUN_ANCHORS_SHARE_PROCESSES")
-            continue
-        selected_by_run[index] = identity
-    sharing: dict[tuple[str, int], list[int]] = defaultdict(list)
-    for index, identity in selected_by_run.items():
-        sharing[identity].append(index)
-    scored_parts: dict[int, tuple[list[Any], dict[int, str], list[Any]]] = {}
-    for index, identity in selected_by_run.items():
-        evidence = evidence_by_identity[identity]
-        found = match_processes(runs[index], evidence)
-        verified = {
+        members_by_run[index] = ordered
+    sharing: dict[str, list[int]] = defaultdict(list)
+    for index in sorted(members_by_run):
+        for key in members_by_run[index]:
+            sharing[key].append(index)
+    parts: dict[int, dict[str, Any]] = {}
+    for index, members in members_by_run.items():
+        run = runs[index]
+        found = [
+            (key, evidence_by_identity[latest_identity[key]])
+            for key in members
+        ]
+        causes: list[dict[int, set[str]]] = [{} for _ in found]
+        rows = [
+            (key, evidence, match_processes(run, evidence, member_causes))
+            for (key, evidence), member_causes in zip(found, causes, strict=True)
+        ]
+        conflicts = None
+        if len(members) == 1:
+            processes = rows[0][2]
+        else:
+            conflicts = cross_conflicts([evidence.incident for _, evidence in found])
+            processes = combine_processes(
+                run,
+                [(evidence.incident, evidence, result) for _, evidence, result in rows],
+                conflicts["processes"],
+                causes,
+            )
+        matched = {
             p["manifest_step"]: p["process_instance_id"]
-            for p in found
+            for p in processes
             if p["classification"] == "VERIFIED"
         }
-        scored_parts[index] = (found, verified, compare_edges(runs[index], evidence, verified))
-    edges_by_run = {index: parts[2] for index, parts in scored_parts.items()}
+        parts[index] = {
+            "processes": processes,
+            "matched": matched,
+            "conflicts": conflicts,
+            "rows": {key: compare_edges(run, evidence, matched) for key, evidence in found},
+        }
+    rows_by_key = {
+        key: {index: parts[index]["rows"][key] for index in group}
+        for key, group in sharing.items()
+    }
+    non_anchoring: set[str] = set()
     results = []
-    scored = set(selected_by_run.values())
+    scored = {latest_identity[key] for key in sharing}
     for index, run in enumerate(runs):
         candidates = [key for key, matches in associations.items() if index in matches]
-        selected = selected_by_run.get(index)
+        members = members_by_run.get(index)
         diagnostics = []
-        if selected and len(groups[selected[0]]) > 1:
+        if members and any(len(groups[key]) > 1 for key in members):
             diagnostics.append("SUPERSEDED_INCIDENT_VERSIONS")
         manifest = run.manifest
         row: dict[str, Any] = {
@@ -1073,47 +1191,154 @@ def evaluate(
             }
             row["manifest_observation_gaps"] = manifest_observation_gaps(run)
         processes, edges, matched = [], [], {}
-        if selected:
-            evidence = evidence_by_identity[selected]
-            processes, matched, edges = scored_parts[index]
-            key = selected[0]
-            if len(associations[key]) > 1:
-                added = first_anchoring_version(
-                    groups[key], [anchors_by_identity[i] for i in per_version(key)], index
-                )
-                if added != groups[key][0].incident.incident_version:
-                    diagnostics.append("ANCHOR_ADDED_IN_LATER_VERSION")
-                    row["anchor_added_in_version"] = added
-            group = sharing[selected]
-            if len(group) > 1:
+        supported: set[tuple[int, ...]] = set()
+        if members:
+            linked = len(members) > 1
+            part = parts[index]
+            processes, matched = part["processes"], part["matched"]
+            added_in = {}
+            for key in members:
+                if len(associations[key]) > 1:
+                    added = first_anchoring_version(
+                        groups[key], [anchors_by_identity[i] for i in per_version(key)], index
+                    )
+                    if added != groups[key][0].incident.incident_version:
+                        added_in[key] = added
+            if added_in:
+                diagnostics.append("ANCHOR_ADDED_IN_LATER_VERSION")
+                if not linked:
+                    row["anchor_added_in_version"] = added_in[members[0]]
+            kept: dict[str, list[dict[str, Any]]] = {}
+            excluded_all, differ, shared_with = [], False, set()
+            for key in members:
+                group = sharing[key]
+                kept[key] = part["rows"][key]
+                if len(group) > 1:
+                    shared_with.update(group)
+                    kept[key], excluded, found_differ = shared_edges(
+                        index, group, rows_by_key[key], runs
+                    )
+                    differ = differ or found_differ
+                    excluded_all += [
+                        ({"incident_id": key} if linked else {}) | edge for edge in excluded
+                    ]
+            if shared_with:
                 diagnostics.append("SHARED_INCIDENT")
-                row["sharing_runs"] = [runs[i].source["name"] for i in group]
-                edges, excluded, differ = shared_edges(index, group, edges_by_run, runs)
+                row["sharing_runs"] = [runs[i].source["name"] for i in sorted(shared_with)]
                 if differ:
                     diagnostics.append("EDGE_VERDICTS_DIFFER_ACROSS_RUNS")
-                if excluded:
-                    row["edges_attributed_to_other_runs"] = excluded
+                if excluded_all:
+                    row["edges_attributed_to_other_runs"] = excluded_all
                 shared = sorted(
                     {
                         identity
-                        for other in group
-                        if other != index
-                        for identity in set(scored_parts[other][1].values())
+                        for other in shared_with - {index}
+                        for identity in set(parts[other]["matched"].values())
                         & set(matched.values())
                     }
                 )
                 if shared:
                     diagnostics.append("SHARED_PROCESS")
                     row["shared_processes"] = shared
-                row["shared_incident_precision"] = shared_incident_precision(
-                    group, edges_by_run
+            if not linked:
+                key = members[0]
+                identity = latest_identity[key]
+                evidence = evidence_by_identity[identity]
+                edges = kept[key]
+                if len(sharing[key]) > 1:
+                    row["shared_incident_precision"] = shared_incident_precision(
+                        sharing[key], rows_by_key[key]
+                    )
+                passed = set(audits[identity]["passed_relationship_indices"])
+                supported = {
+                    tuple(edge["manifest_steps"])
+                    for edge in edges
+                    if edge["classification"] == CORRECT
+                    and edge["relationship_index"] in passed
+                }
+                row.update(
+                    status="EVALUATED",
+                    root=root_result(run, evidence, matched),
+                    incident=version_ref(groups[key][-1]),
+                    evidence_integrity=audits[identity],
                 )
-            row.update(
-                status="EVALUATED",
-                root=root_result(run, evidence, matched),
-                incident=version_ref(groups[selected[0]][-1]),
-                evidence_integrity=audits[selected],
-            )
+            else:
+                conflicts = part["conflicts"]
+                member_evidence = [
+                    evidence_by_identity[latest_identity[key]] for key in members
+                ]
+                edges = combine_claims(
+                    [
+                        (evidence.incident, mark_conflicts(kept[key], conflicts))
+                        for key, evidence in zip(members, member_evidence, strict=True)
+                    ]
+                )
+                root, member_roots, root_diagnostics = combine_roots(
+                    run,
+                    [(evidence.incident, evidence) for evidence in member_evidence],
+                    matched,
+                    conflicts["processes"],
+                )
+                diagnostics.insert(0, "LINKED_INCIDENTS")
+                diagnostics += root_diagnostics
+                if any(entry["code"] == "CROSS_INCIDENT_CONFLICT" for entry in conflicts["entries"]):
+                    diagnostics.append("CONFLICTING_LINKED_REPRESENTATION")
+                if any(entry["code"] == "EVENT_ID_CONTENT_CONFLICT" for entry in conflicts["entries"]):
+                    diagnostics.append("EVENT_ID_CONTENT_CONFLICT")
+                if conflicts["collisions"]:
+                    diagnostics.append("OBSERVATION_KEY_COLLISION")
+                if any(edge.get("linked_verdicts_differ") for edge in edges):
+                    diagnostics.append("LINKED_CLAIM_VERDICTS_DIFFER")
+                if conflicts["entries"]:
+                    row["cross_incident_conflicts"] = conflicts["entries"]
+                passed = {
+                    key: set(audits[latest_identity[key]]["passed_relationship_indices"])
+                    for key in members
+                }
+                supported = {
+                    tuple(edge["manifest_steps"])
+                    for edge in edges
+                    if edge["classification"] == CORRECT
+                    and any(
+                        member["classification"] == CORRECT
+                        and member["relationship_index"] in passed[member["incident_id"]]
+                        for member in edge["member_rows"]
+                    )
+                }
+                between = [
+                    key
+                    for key in path_between(members[0], members[-1], links)
+                    if key not in members
+                ]
+                non_anchoring.update(between)
+                member_incidents = []
+                for key in members:
+                    entry = version_ref(groups[key][-1]) | {
+                        "evidence_integrity": audits[latest_identity[key]]
+                    }
+                    if key in added_in:
+                        entry["anchor_added_in_version"] = added_in[key]
+                    if len(sharing[key]) > 1:
+                        entry["shared_incident_precision"] = shared_incident_precision(
+                            sharing[key], rows_by_key[key]
+                        )
+                    member_incidents.append(entry)
+                row.update(
+                    status="EVALUATED",
+                    root=root,
+                    incident=version_ref(groups[members[0]][-1]),
+                    member_incidents=member_incidents,
+                    member_roots=member_roots,
+                    member_metrics=[
+                        version_ref(groups[key][-1])
+                        | single_metrics(run, evidence)
+                        for key, evidence in zip(members, member_evidence, strict=True)
+                    ],
+                )
+                if between:
+                    row["linked_non_anchoring_incidents"] = [
+                        version_ref(groups[key][-1]) for key in between
+                    ]
         elif candidates:
             code = (
                 "AMBIGUOUS_RUN_ASSOCIATION"
@@ -1121,7 +1346,7 @@ def evaluate(
                 else "LATEST_VERSION_HAS_NO_RUN_ANCHOR"
             )
             diagnostics.append(code)
-            diagnostics.extend(reasons[index])
+            diagnostics.extend(dict.fromkeys(reasons[index]))
             changes = [
                 change | {"runs": [runs[i].source["name"] for i in change["runs"]]}
                 for key in candidates
@@ -1173,10 +1398,14 @@ def evaluate(
                 | {"classification": "MISSING", "reason": "No associated incident."}
                 for step in run.processes
             ]
+        if members and reasons[index]:
+            diagnostics.extend(
+                reason for reason in dict.fromkeys(reasons[index]) if reason not in diagnostics
+            )
         if not run.processes:
             diagnostics.append("NO_EXPECTED_PROCESSES")
         recall = fraction(len(matched), len(run.processes))
-        if selected is None:
+        if not members:
             recall["value"] = None
         edge_precision = precision(edges)
         if row.get("edges_attributed_to_other_runs"):
@@ -1184,28 +1413,19 @@ def evaluate(
         missing_edges = unverified_relationships(run, edges)
         expected_total = len(unverified_relationships(run, []))
         coverage = fraction(expected_total - len(missing_edges), expected_total)
-        if selected is None:
+        if not members:
             coverage["value"] = None
-        passed = (
-            set(audits[selected]["passed_relationship_indices"]) if selected else set()
-        )
-        supported = {
-            tuple(edge["manifest_steps"])
-            for edge in edges
-            if edge["classification"] == CORRECT
-            and edge["relationship_index"] in passed
-        }
         row.update(
             expected_edge_coverage=coverage,
             verified_correct_with_passing_edge_audit=(
-                len(supported) if selected else None
+                len(supported) if members else None
             ),
             duplicate_relationship_indices=[
                 edge["relationship_index"] for edge in edges if "duplicate_of" in edge
             ],
             association=(
                 "ASSOCIATED"
-                if selected
+                if members
                 else "AMBIGUOUS" if candidates else "UNASSOCIATED"
             ),
             diagnostics=diagnostics,
@@ -1235,8 +1455,8 @@ def evaluate(
             ),
         )
         results.append(row)
-    return {
-        "report_format_version": "2.0",
+    report: dict[str, Any] = {
+        "report_format_version": "3.0",
         "status": (
             "COMPLETED"
             if all(row["status"] == "EVALUATED" for row in results)
@@ -1251,6 +1471,8 @@ def evaluate(
                 "status": (
                     "SUPERSEDED"
                     if version is not versions[-1]
+                    else "LINKED_NO_RUN_ANCHOR"
+                    if key in non_anchoring
                     else "NOT_SELECTED" if associations[key] else "NO_MATCHING_MANIFEST"
                 ),
                 "evidence_integrity": audits[(key, version.incident.incident_version)],
@@ -1261,3 +1483,6 @@ def evaluate(
         ],
         "limitations": LIMITATIONS,
     }
+    if incident_links is not None:
+        report["incident_links"] = incident_links
+    return report

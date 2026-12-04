@@ -9,6 +9,7 @@ import pytest
 from nexus_endpoint_core import ProcessGraph, RuleEngine, load_rules
 from nexus_endpoint_core.incident import IncidentBuilder
 from nexus_eval.compare import (
+    match_processes,
     precision,
     rule_anchors,
     run_supported,
@@ -17,6 +18,7 @@ from nexus_eval.compare import (
 )
 from nexus_eval.evidence import Evidence
 from nexus_eval.inputs import load_incidents, load_runs
+from nexus_eval.linked import combine_processes
 from test_eval import run as evaluate_cli
 from test_eval_m8 import ENDPOINT, fixture, stamp
 
@@ -413,6 +415,7 @@ def test_markdown_reports_excluded_edges_sharing_and_version_changes(tmp_path):
     text = (tmp_path / "report.md").read_text()
     assert text.count("1 edges excluded, proven correct for another supplied run.") == 2
     assert text.count("Shared incident — runs 0.json, 1.json.") == 2
+    assert text.count("each counted once across its runs: 2 correct, 0 incorrect, 0 unverifiable of 2") == 2
     assert "VERIFIED_CORRECT for 1.json (SHA-256 `" in text
     (tmp_path / "v").mkdir()
     newer = as_version(a, 2)
@@ -420,3 +423,511 @@ def test_markdown_reports_excluded_edges_sharing_and_version_changes(tmp_path):
     evaluate_cli(tmp_path / "v", [a, newer], ma)
     text = (tmp_path / "v" / "report.md").read_text()
     assert "version 1 → 2 — ANCHOR_CONTRADICTED for NX-LIN-003 rule match 0" in text
+
+
+# --- Case A: one run across linked incidents (design §2-§4). SYNTHETIC L3 chains. ---
+
+
+def l3_incident(offsets, incident_id, related=()):
+    """SYNTHETIC: the M8 L3 scanner (same event IDs and tuples as test_eval_m8.fixture),
+    built by A4a from its start plus the connects at `offsets` (1-based, port 9099+n)."""
+    start = {
+        "event_id": f"{ENDPOINT}:evt-000000000000",
+        "endpoint_id": ENDPOINT,
+        "os": "linux",
+        "timestamp_utc": stamp(0),
+        "event_type": "process_start",
+        "process_instance_id": f"{ENDPOINT}:m8",
+        "process_start_time_utc": stamp(0),
+        "pid": 900,
+        "binary": "/usr/bin/python3.11",
+    }
+    events = [start] + [
+        start
+        | {
+            "event_type": "network_connect",
+            "event_id": f"{ENDPOINT}:evt-{n:012x}",
+            "timestamp_utc": stamp(n / 5),
+            "network": {
+                "protocol": "TCP",
+                "direction": "outbound",
+                "src_ip": "192.168.10.10",
+                "src_port": 50000 + n,
+                "dst_ip": "192.168.20.10",
+                "dst_port": 9099 + n,
+            },
+        }
+        for n in offsets
+    ]
+    rules = load_rules(ROOT / "contracts/rules", strict=True)
+    graph, engine = ProcessGraph(), RuleEngine(rules, endpoint_id=ENDPOINT)
+    builder = IncidentBuilder(engine, os="linux", id_factory=lambda _: incident_id)
+    for raw in events:
+        event = HostEvent.model_validate(raw)
+        graph.apply(event)
+        builder.process(graph, event, engine.evaluate(graph, event))
+    (pending,) = builder.flush()
+    incident = pending.to_dict()
+    assert incident["rule_matches"][0]["rule_id"] == "NX-LIN-002"
+    incident["related_incident_ids"] = list(related)
+    return incident
+
+
+I1, I2, I3 = (f"{ENDPOINT}:INC-l3-{n}" for n in (1, 2, 3))
+
+
+def l3_chain():
+    first = l3_incident(range(1, 16), I1)
+    second = l3_incident(range(16, 31), I2, related=[I1])
+    return first, second, fixture("L3")[1]
+
+
+def test_case_a_combines_linked_members_and_counts_each_observation_once(tmp_path):
+    first, second, manifest = l3_chain()
+    report = evaluate_cli(tmp_path, [first, second], {"m": manifest}["m"])
+    row = report if "runs" not in report else report["runs"][0]
+    assert row["status"] == "EVALUATED"
+    assert row["diagnostics"][0] == "LINKED_INCIDENTS"
+    assert row["incident"]["incident_id"] == I1
+    assert [m["incident_id"] for m in row["member_incidents"]] == [I1, I2]
+    assert row["process_recall"]["value"] == 1
+    assert row["expected_edge_coverage"] == {"numerator": 30, "denominator": 30, "value": 1.0}
+    precision_ = row["edge_precision"]
+    assert (precision_["numerator"], precision_["denominator"], precision_["value"]) == (30, 30, 1.0)
+    assert [m["expected_edge_coverage"]["numerator"] for m in row["member_metrics"]] == [15, 15]
+    assert row["root"]["classification"] == "UNVERIFIABLE"
+    assert [r["classification"] for r in row["member_roots"]] == ["UNVERIFIABLE"] * 2
+    assert "evidence_integrity" not in row
+    assert "cross_incident_conflicts" not in row
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["report_format_version"] == "3.0"
+    assert report["other_incident_audits"] == []
+    assert report["incident_links"] == {
+        "links": [{"incident_id": I2, "related_incident_ids": [I1], "usable": True}]
+    }
+
+
+def test_case_a_is_independent_of_input_order(tmp_path):
+    first, second, manifest = l3_chain()
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    a = evaluate_cli(tmp_path / "a", [first, second], manifest)
+    b = evaluate_cli(tmp_path / "b", [second, first], manifest)
+    for row in (a, b):
+        for member in row["member_incidents"]:
+            member.pop("input_indices")
+        row["incident"].pop("input_indices")
+        for item in [*row["member_metrics"], *row["incident_candidates"]]:
+            item.pop("input_indices")
+    assert a == b
+
+
+def test_unlinked_incidents_that_both_anchor_stay_ambiguous(tmp_path):
+    first, second, manifest = l3_chain()
+    second["related_incident_ids"] = []
+    row = evaluate_cli(tmp_path, [first, second], manifest)
+    assert row["status"] == "AMBIGUOUS_INCIDENT"
+    assert row["diagnostics"] == ["AMBIGUOUS_RUN_ASSOCIATION"]
+
+
+def test_missing_predecessor_leaves_the_successor_on_its_own(tmp_path):
+    _, second, manifest = l3_chain()
+    row = evaluate_cli(tmp_path, second, manifest)
+    assert row["status"] == "EVALUATED"
+    assert "LINKED_INCIDENTS" not in row["diagnostics"]
+    assert row["expected_edge_coverage"]["numerator"] == 15
+    report = json.loads((tmp_path / "report.json").read_text())
+    (link,) = report["incident_links"]["links"]
+    assert link["diagnostic"] == "RELATED_INCIDENT_NOT_SUPPLIED" and not link["usable"]
+
+
+@pytest.mark.parametrize(
+    "change,code",
+    [
+        ("multiple", "MULTIPLE_RELATED_INCIDENTS"),
+        ("cycle", "RELATED_INCIDENT_CYCLE"),
+        ("self", "RELATED_INCIDENT_CYCLE"),
+    ],
+)
+def test_unusable_links_leave_both_anchors_ambiguous(tmp_path, change, code):
+    first, second, manifest = l3_chain()
+    if change == "multiple":
+        second["related_incident_ids"] = [I1, f"{ENDPOINT}:INC-other"]
+    elif change == "cycle":
+        first["related_incident_ids"] = [I2]
+    else:
+        second["related_incident_ids"] = [I2]
+    row = evaluate_cli(tmp_path, [first, second], manifest)
+    assert row["status"] == "AMBIGUOUS_INCIDENT"
+    assert "UNUSABLE_INCIDENT_LINK" in row["diagnostics"]
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert code in {link.get("diagnostic") for link in report["incident_links"]["links"]}
+
+
+def test_foreign_endpoint_predecessor_is_not_linked(tmp_path):
+    first, second, manifest = l3_chain()
+    first["endpoint_id"] = "linux-vm-02"
+    row = evaluate_cli(tmp_path, [first, second], manifest)
+    assert row["status"] == "EVALUATED" and row["incident"]["incident_id"] == I2
+    report = json.loads((tmp_path / "report.json").read_text())
+    (link,) = report["incident_links"]["links"]
+    assert link["diagnostic"] == "RELATED_INCIDENT_ENDPOINT_MISMATCH"
+
+
+def test_provisional_link_added_in_a_later_version_is_unusable(tmp_path):
+    first, second, manifest = l3_chain()
+    unlinked = deepcopy(second) | {"related_incident_ids": []}
+    row = evaluate_cli(tmp_path, [first, unlinked, as_version(second, 2)], manifest)
+    assert row["status"] == "AMBIGUOUS_INCIDENT"
+    report = json.loads((tmp_path / "report.json").read_text())
+    (link,) = report["incident_links"]["links"]
+    assert link["diagnostic"] == "RELATED_INCIDENT_LINK_CHANGED" and not link["usable"]
+
+
+def test_successor_detected_before_its_predecessor_stays_linked(tmp_path):
+    first, second, manifest = l3_chain()
+    second["detected_at_utc"] = stamp(-60)
+    row = evaluate_cli(tmp_path, [first, second], manifest)
+    assert row["status"] == "EVALUATED" and "LINKED_INCIDENTS" in row["diagnostics"]
+
+
+def test_copied_detection_in_successor_earns_no_anchor(tmp_path):
+    first, _, manifest = l3_chain()
+    copy = deepcopy(first) | {"incident_id": I2, "related_incident_ids": [I1]}
+    row = evaluate_cli(tmp_path, [first, copy], manifest)
+    assert row["status"] == "EVALUATED"
+    assert "REPEATED_DETECTION_IN_LINKED_INCIDENT" in row["diagnostics"]
+    assert "LINKED_INCIDENTS" not in row["diagnostics"]
+    assert row["incident"]["incident_id"] == I1
+    assert row["expected_edge_coverage"]["numerator"] == 15
+
+
+def test_anchors_on_two_branches_stay_ambiguous(tmp_path):
+    first, second, manifest = l3_chain()
+    third = deepcopy(second) | {"incident_id": I3}
+    row = evaluate_cli(tmp_path, [first, second, third], manifest)
+    assert row["status"] == "AMBIGUOUS_INCIDENT"
+    assert "LINKED_ANCHORS_ON_DIVERGENT_BRANCHES" in row["diagnostics"]
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert {link.get("diagnostic") for link in report["incident_links"]["links"]} == {
+        "RELATED_INCIDENT_BRANCH"
+    }
+
+
+def test_non_anchoring_incident_between_members_earns_nothing(tmp_path):
+    first, second, manifest = l3_chain()
+    middle, _ = l2_run(5)
+    middle["incident_id"] = f"{ENDPOINT}:INC-mid"
+    middle["related_incident_ids"] = [I1]
+    second["related_incident_ids"] = [middle["incident_id"]]
+    report = evaluate_cli(tmp_path, [first, middle, second], manifest)
+    row = report
+    assert row["status"] == "EVALUATED"
+    assert [m["incident_id"] for m in row["linked_non_anchoring_incidents"]] == [middle["incident_id"]]
+    assert row["expected_edge_coverage"]["numerator"] == 30
+    full = json.loads((tmp_path / "report.json").read_text())
+    assert [(a["incident_id"], a["status"]) for a in full["other_incident_audits"]] == [
+        (middle["incident_id"], "LINKED_NO_RUN_ANCHOR")
+    ]
+
+
+def test_same_event_id_with_different_content_gets_no_credit(tmp_path):
+    first, second, manifest = l3_chain()
+    second["evidence"][0]["event"]["command_line"] = "edited"
+    assert second["evidence"][0]["event"]["event_type"] == "process_start"
+    row = evaluate_cli(tmp_path, [first, second], manifest)
+    assert row["status"] == "EVALUATED"
+    assert "EVENT_ID_CONTENT_CONFLICT" in row["diagnostics"]
+    assert row["processes"][0]["reason_code"] == "CROSS_INCIDENT_CONFLICT"
+    assert row["process_recall"]["numerator"] == 0
+
+
+def renormalized(item, **changes):
+    event = deepcopy(item["event"]) | {"event_id": item["event_id"][:-4] + "beef"}
+    event["network"] = event["network"] | changes.pop("network", {})
+    event |= changes
+    return {"event_id": event["event_id"], "role": "context", "event": event}
+
+
+def test_changed_tuple_under_a_new_event_id_is_a_different_observation(tmp_path):
+    first, second, manifest = l3_chain()
+    connect = next(i for i in first["evidence"] if i["event"]["event_type"] == "network_connect")
+    second["evidence"].append(renormalized(connect, network={"src_port": 40000}))
+    row = evaluate_cli(tmp_path, [first, second], manifest)
+    assert "CONFLICTING_LINKED_REPRESENTATION" not in row["diagnostics"]
+    assert row["expected_edge_coverage"]["numerator"] == 30
+
+
+def test_same_key_with_different_ppid_is_a_conflict_and_withholds_that_socket(tmp_path):
+    first, second, manifest = l3_chain()
+    connect = next(i for i in first["evidence"] if i["event"]["event_type"] == "network_connect")
+    # Both copies must give the field: a field missing from one copy is not a conflict.
+    connect["event"]["ppid"] = 1
+    second["evidence"].append(renormalized(connect, ppid=2))
+    row = evaluate_cli(tmp_path, [first, second], manifest)
+    assert "CONFLICTING_LINKED_REPRESENTATION" in row["diagnostics"]
+    assert row["expected_edge_coverage"]["numerator"] == 29
+    (conflict,) = row["cross_incident_conflicts"]
+    assert conflict["fields"] == ["ppid"]
+
+
+def test_key_collision_inside_a_member_is_not_merged(tmp_path):
+    first, second, manifest = l3_chain()
+    connect = next(i for i in second["evidence"] if i["event"]["event_type"] == "network_connect")
+    second["evidence"].append(renormalized(connect))
+    row = evaluate_cli(tmp_path, [first, second], manifest)
+    assert "OBSERVATION_KEY_COLLISION" in row["diagnostics"]
+    assert "CONFLICTING_LINKED_REPRESENTATION" not in row["diagnostics"]
+
+
+# --- Case A root (design §4) on the canonical L1 fixture (SYNTHETIC copies) ---
+
+
+def l1_chain():
+    incident, manifest = l1()
+    successor = deepcopy(incident)
+    successor["incident_id"] = incident["incident_id"] + "-next"
+    successor["related_incident_ids"] = [incident["incident_id"]]
+    match = successor["rule_matches"][0]
+    match["matched_at_utc"] = match["matched_at_utc"].replace(".000Z", ".001Z")  # its own detection
+    return incident, successor, manifest
+
+
+def test_root_correct_in_both_members(tmp_path):
+    incident, successor, manifest = l1_chain()
+    row = evaluate_cli(tmp_path, [incident, successor], manifest)
+    assert row["status"] == "EVALUATED" and "LINKED_INCIDENTS" in row["diagnostics"]
+    assert row["root"]["classification"] == "CORRECT"
+    assert [r["classification"] for r in row["member_roots"]] == ["CORRECT", "CORRECT"]
+
+
+def test_root_correct_and_incorrect_is_mixed(tmp_path):
+    incident, successor, manifest = l1_chain()
+    successor["root_process_instance_id"] = "linux-vm-01:exec-bash01"
+    row = evaluate_cli(tmp_path, [incident, successor], manifest)
+    assert row["root"]["classification"] == "MIXED"
+    assert "LINKED_INCIDENT_ROOTS_DISAGREE" in row["diagnostics"]
+    assert row["member_metrics"][1]["root"]["classification"] == "INCORRECT"
+
+
+def test_member_without_the_expected_root_process_is_unverifiable():
+    from nexus_contracts import Incident
+    from nexus_eval.linked import combine_roots
+
+    incident, successor, manifest = l1_chain()
+    successor["process_nodes"] = successor["process_nodes"][1:]
+    successor["root_process_instance_id"] = "linux-vm-01:exec-bash01"
+    tmp = Path(__import__("tempfile").mkdtemp())
+    (tmp / "m.json").write_text(json.dumps(manifest))
+    (run,) = load_runs([tmp / "m.json"])
+    members = [
+        (model, Evidence(model))
+        for model in (Incident.model_validate(incident), Incident.model_validate(successor))
+    ]
+    result, member_roots, diagnostics = combine_roots(
+        run, members, {run.root: "linux-vm-01:exec-py01"}, set()
+    )
+    assert [r["classification"] for r in member_roots] == ["CORRECT", "UNVERIFIABLE"]
+    assert member_roots[1]["reason_code"] == "EXPECTED_ROOT_NOT_IN_INCIDENT"
+    assert result["classification"] == "CORRECT"
+    assert diagnostics == ["ROOT_UNVERIFIABLE_IN_SOME_MEMBERS"]
+
+
+# --- §4 worked example, as pure verdict rows (SYNTHETIC) ---
+
+
+def claim_rows(spec):
+    return [
+        {
+            "relationship_index": i,
+            "type": kind,
+            "from": source,
+            "to": target,
+            "basis": "observed",
+            "evidence_event_ids": [f"{source}-{i}"],
+            "classification": verdict,
+            "reason": "synthetic",
+            "manifest_steps": steps if verdict == C else [],
+        }
+        for i, (kind, source, target, verdict, steps) in enumerate(spec)
+    ]
+
+
+class FakeIncident:
+    def __init__(self, name):
+        self.incident_id, self.incident_version = name, 1
+
+
+def test_section4_worked_example():
+    from nexus_eval.linked import combine_claims
+
+    t1, t3, t9 = "net:10.0.0.1:1/TCP", "net:10.0.0.3:3/TCP", "net:10.0.0.9:9/TCP"
+    i1 = claim_rows(
+        [
+            ("PARENT_OF", "p1", "p2", C, [1, 2]),
+            ("PARENT_OF", "p2", "p3", C, [2, 3]),
+            ("CONNECTED_TO", "p3", t1, C, [5]),
+        ]
+    )
+    i2 = claim_rows(
+        [
+            ("PARENT_OF", "p3", "p4", C, [3, 4]),
+            ("PARENT_OF", "p4", "p5", C, [4, 5]),
+            ("CONNECTED_TO", "p5", t3, C, [6]),
+            ("CONNECTED_TO", "p3", t1, X, []),
+            ("CONNECTED_TO", "p5", t9, U, []),
+        ]
+    )
+    combined = combine_claims([(FakeIncident("I1"), i1), (FakeIncident("I2"), i2)])
+    assert len(combined) == 7
+    p = precision(deepcopy(combined))
+    assert (p["numerator"], p["incorrect"], p["unverifiable"], p["denominator"]) == (5, 1, 1, 7)
+    assert p["value"] is None and p["lower_bound"] == pytest.approx(5 / 7)
+    differ = [row for row in combined if row.get("linked_verdicts_differ")]
+    assert [(row["from"], row["classification"]) for row in differ] == [("p3", X)]
+    covered = {tuple(row["manifest_steps"]) for row in combined if row["classification"] == C}
+    assert len(covered) == 5 and (5,) not in covered            # L5 withheld: 5/6
+    without_g = combine_claims([(FakeIncident("I1"), i1), (FakeIncident("I2"), i2[:3] + i2[4:])])
+    p = precision(deepcopy(without_g))
+    assert (p["numerator"], p["denominator"]) == (6, 7) and p["lower_bound"] == pytest.approx(6 / 7)
+
+
+def test_same_correct_claim_in_both_members_counts_once():
+    from nexus_eval.linked import combine_claims
+
+    rows = claim_rows([("PARENT_OF", "p1", "p2", C, [1, 2])])
+    combined = combine_claims([(FakeIncident("I1"), rows), (FakeIncident("I2"), deepcopy(rows))])
+    p = precision(combined)
+    assert (p["numerator"], p["denominator"]) == (1, 1)
+
+
+def test_markdown_lists_linked_members(tmp_path):
+    first, second, manifest = l3_chain()
+    evaluate_cli(tmp_path, [first, second], manifest)
+    text = (tmp_path / "report.md").read_text()
+    assert f"Linked incidents, predecessor first — **{I1}** version 1; **{I2}** version 1." in text
+    assert f"- Alone, {I1}: recall 1/1 (100.0%)" in text
+    assert "## Incident links" in text
+
+
+def test_continuation_that_is_one_runs_member_and_another_runs_anchor(tmp_path):
+    first, second, l3_manifest = l3_chain()
+    l2_incident, l2_manifest = l2_run(1)
+    second = merged(second, l2_incident) | {"related_incident_ids": [I1]}
+    report = evaluate_cli(tmp_path, [first, second], [l3_manifest, l2_manifest])
+    rows = by_manifest(report)
+    linked, shared = rows["0.json"], rows["1.json"]
+    assert linked["status"] == shared["status"] == "EVALUATED"
+    assert linked["diagnostics"][0] == "LINKED_INCIDENTS"
+    assert "SHARED_INCIDENT" in linked["diagnostics"] and "SHARED_INCIDENT" in shared["diagnostics"]
+    assert linked["expected_edge_coverage"]["numerator"] == 30
+    (excluded,) = linked["edges_attributed_to_other_runs"]
+    assert excluded["incident_id"] == I2
+    assert excluded["justified_by"][0]["manifest"]["name"] == "1.json"
+    assert linked["edge_precision"]["value"] == 1.0
+    assert shared["incident"]["incident_id"] == I2
+    assert shared["edge_precision"]["excluded_edges"] == 15
+    assert shared["edge_precision"]["value"] == 1.0
+    text = (tmp_path / "report.md").read_text()
+    assert f"Edges of {I2}, each counted once across its runs:" in text
+
+
+# --- §4 recall: a member may fail to verify X ONLY for placeholder or unknown timing ---
+
+
+def l1_members():
+    """SYNTHETIC: real Evidence for the L1 chain; the successor's rows start as I1's."""
+    from nexus_contracts import Incident
+
+    incident, successor, manifest = l1_chain()
+    tmp = Path(__import__("tempfile").mkdtemp())
+    (tmp / "m.json").write_text(json.dumps(manifest))
+    (run,) = load_runs([tmp / "m.json"])
+    first = Incident.model_validate(incident)
+    second = Incident.model_validate(successor)
+    evidence = [Evidence(first), Evidence(second)]
+    rows = [match_processes(run, e) for e in evidence]
+    return run, [first, second], evidence, rows
+
+
+def generic_unverifiable(row):
+    return {k: v for k, v in row.items() if k not in ("process_instance_id", "parent_pid_conflict")} | {
+        "classification": "UNVERIFIABLE",
+        "reason": "Candidate is a placeholder, lacks positive timing, or has conflicting ancestry observations.",
+    }
+
+
+@pytest.mark.parametrize(
+    "causes",
+    [{"conflicting_ancestry"}, {"disputed_by_audit"}, {"placeholder", "conflicting_ancestry"}, None],
+)
+def test_member_unverifiable_for_a_contradiction_blocks_the_step(causes):
+    run, incidents, evidence, rows = l1_members()
+    cat = next(i for i, r in enumerate(rows[1]) if r["binary"] == "/usr/bin/cat")
+    rows[1][cat] = generic_unverifiable(rows[1][cat])
+    assert not evidence[1].conflicted_processes          # the member's own audit is clean
+    member_causes = [{}, {} if causes is None else {rows[1][cat]["manifest_step"]: causes}]
+    combined = combine_processes(
+        run, list(zip(incidents, evidence, rows, strict=True)), set(), member_causes
+    )
+    step = combined[cat]
+    assert step["classification"] == "UNVERIFIABLE"
+    assert step["reason_code"] == "CROSS_INCIDENT_CONFLICT"
+
+
+@pytest.mark.parametrize("causes", [{"placeholder"}, {"unknown_timing"}, {"placeholder", "unknown_timing"}])
+def test_member_unverifiable_only_for_placeholder_or_unknown_timing_is_accepted(causes):
+    run, incidents, evidence, rows = l1_members()
+    cat = next(i for i, r in enumerate(rows[1]) if r["binary"] == "/usr/bin/cat")
+    rows[1][cat] = generic_unverifiable(rows[1][cat])
+    member_causes = [{}, {rows[1][cat]["manifest_step"]: causes}]
+    combined = combine_processes(
+        run, list(zip(incidents, evidence, rows, strict=True)), set(), member_causes
+    )
+    assert combined[cat]["classification"] == "VERIFIED"
+    assert combined[cat]["process_instance_id"] == "linux-vm-01:exec-cat01"
+
+
+def cat_node(incident):
+    return next(n for n in incident["process_nodes"] if n["process_instance_id"].endswith("cat01"))
+
+
+def test_placeholder_in_successor_still_verifies_end_to_end(tmp_path):
+    incident, successor, manifest = l1_chain()
+    cat_node(successor)["placeholder"] = True
+    row = evaluate_cli(tmp_path, [incident, successor], manifest)
+    assert "LINKED_INCIDENTS" in row["diagnostics"]
+    step = next(p for p in row["processes"] if p["binary"] == "/usr/bin/cat")
+    assert step["classification"] == "VERIFIED"
+    assert [m["classification"] for m in step["member_classifications"]] == ["VERIFIED", "UNVERIFIABLE"]
+
+
+def test_unknown_timing_in_successor_still_verifies_end_to_end(tmp_path):
+    incident, successor, manifest = l1_chain()
+    node = cat_node(successor)
+    node.pop("start_time_utc"), node.pop("end_time_utc")
+    gone = {e["event_id"] for e in successor["evidence"] if e["event"]["process_instance_id"] == node["process_instance_id"]}
+    successor["evidence"] = [e for e in successor["evidence"] if e["event_id"] not in gone]
+    row = evaluate_cli(tmp_path, [incident, successor], manifest)
+    assert "LINKED_INCIDENTS" in row["diagnostics"]
+    step = next(p for p in row["processes"] if p["binary"] == "/usr/bin/cat")
+    assert step["classification"] == "VERIFIED"
+    assert [m["classification"] for m in step["member_classifications"]] == ["VERIFIED", "UNVERIFIABLE"]
+
+
+def test_conflicting_parent_pids_in_successor_block_the_step_end_to_end(tmp_path):
+    incident, successor, manifest = l1_chain()
+    extra = deepcopy(next(e for e in successor["evidence"] if e["event"]["event_type"] == "file_access"))
+    extra["event_id"] = extra["event"]["event_id"] = "linux-vm-01:evt-0000000000aa"
+    extra["role"] = "context"
+    extra["event"] |= {
+        "timestamp_utc": "2026-11-15T10:30:02.050Z",
+        "file": {"path": "/tmp/other", "operation": "read"},
+        "ppid": 9999,
+    }
+    successor["evidence"].append(extra)
+    row = evaluate_cli(tmp_path, [incident, successor], manifest)
+    assert "LINKED_INCIDENTS" in row["diagnostics"]
+    step = next(p for p in row["processes"] if p["binary"] == "/usr/bin/cat")
+    assert step["classification"] == "UNVERIFIABLE"
+    assert step["reason_code"] == "CROSS_INCIDENT_CONFLICT"

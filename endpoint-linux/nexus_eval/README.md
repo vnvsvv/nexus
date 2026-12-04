@@ -67,7 +67,9 @@ Keep the reports with their original inputs when archiving a comparison.
   names its incident version and zero-based input index when a unique incident
   is selected. `manifest_step` and `manifest_steps` refer to zero-based indices
   in the manifest's `steps` array. Relationship indices refer to the incident's
-  `relationships` array. Evidence findings identify the affected location and,
+  `relationships` array, except in a linked run (below), where `relationships`
+  holds combined claims: `relationship_index` is the claim's position and
+  `member_rows` gives each member incident's own relationship index and verdict. Evidence findings identify the affected location and,
   when available, the event ID. A metric value of `null` corresponds to N/A.
 - The Markdown report summarizes each run and includes unresolved observations,
   evidence findings, and input provenance. Evidence defects remain reviewable
@@ -216,6 +218,80 @@ ambiguous identity and activity outside observed slots. Unrepresented manifest
 links appear in a separate list so missing edges remain visible even when
 reported-edge precision is 100%.
 
+### Report format 3.0 (M7)
+
+Format 3.0 adds enumeration values that a 2.0 consumer switching exhaustively
+would misread: root classification `MIXED` and other-audit status
+`LINKED_NO_RUN_ANCHOR`. Every report carries `"3.0"`. Single-incident results are
+otherwise unchanged; new fields appear only when non-empty.
+
+### Linked incidents (M7)
+
+Core may continue an incident in a successor that names its predecessor in
+`related_incident_ids`. Each incident is still audited on its own.
+
+**Usable links.** A link is usable only if the successor names exactly one supplied
+predecessor other than itself, on the same endpoint and OS, not on a cycle, and
+every supplied version of the successor carries the same `related_incident_ids`.
+The last condition is **provisional** until the Core owner confirms it: `[]` in one
+version and `[P]` in another makes the link unusable
+(`RELATED_INCIDENT_LINK_CHANGED`). Detection times never decide link order. Other
+anomalies: `RELATED_INCIDENT_NOT_SUPPLIED`, `MULTIPLE_RELATED_INCIDENTS`,
+`RELATED_INCIDENT_CYCLE`, `RELATED_INCIDENT_ENDPOINT_MISMATCH`, and the
+informational `RELATED_INCIDENT_BRANCH`. They are listed in the top-level
+`incident_links` section, present only when some supplied version names a
+related incident.
+
+**Identities.** Observation, claim, detection and grouping identities are kept
+apart. An event observation's key is (process instance, event type, timestamp,
+discriminator): the normalized 6-tuple, (path, operation), (PID, executable) or
+the DNS query. A rule match's detection key is (rule, version, `matched_at_utc`,
+bound observation keys). Copied events must match by `event_id` and content
+exactly; the same `event_id` with different content is
+`EVENT_ID_CONTENT_CONFLICT`. Keys are not rounded. A key held by two event IDs in
+one incident is a collision (`OBSERVATION_KEY_COLLISION`) and is never used to
+compare across incidents.
+
+**Members.** A run's members are the incidents whose latest version holds an
+*independent* anchor of it: a rule match whose detection key no earlier incident
+of the same chain carries (`REPEATED_DETECTION_IN_LINKED_INCIDENT` otherwise). With
+two or more members on one path of a usable chain, the run is `EVALUATED` with
+`LINKED_INCIDENTS`; `incident` is the earliest member, for display only, and
+`member_incidents` lists each member's version and audit. A link alone earns
+nothing. Linked incidents between members that do not anchor the run are listed
+in `linked_non_anchoring_incidents` and audited as `LINKED_NO_RUN_ANCHOR`. Anchors
+on different branches (`LINKED_ANCHORS_ON_DIVERGENT_BRANCHES`) or joined only by
+unusable links (`UNUSABLE_INCIDENT_LINK`) stay `AMBIGUOUS_INCIDENT`.
+
+**Conflicts.** Two members conflict on a process, event or host connection only when
+both give a value for the same identity and the values differ. Missing fields,
+placeholders, absent objects and different random IDs are not conflicts. A
+conflicting object gives its dependent manifest step or claim no credit
+(`CROSS_INCIDENT_CONFLICT`, run diagnostic `CONFLICTING_LINKED_REPRESENTATION`,
+details in `cross_incident_conflicts`).
+
+**Combined figures.** A manifest process step is verified at run level when one
+member verifies it as X and every other member verifies X, misses it, or cannot
+verify it **only** because X is a placeholder or has unknown timing there. Any
+other reason (conflicting parent PIDs, a dispute in that member's own audit, a
+lifetime conflict, an ambiguous candidate) makes the step unverifiable with
+`CROSS_INCIDENT_CONFLICT`. Each member's edges are
+compared against that run-level identity map, then grouped into claims (type,
+source, normalized target). A claim correct in one member and incorrect in
+another is `VERIFIED_INCORRECT` with `LINKED_CLAIM_VERDICTS_DIFFER` and earns no
+coverage. Precision and coverage count each claim and each manifest link once.
+`member_metrics` shows each member evaluated alone with today's rules; those
+figures are informational and are not summed.
+
+**Root.** Every member's root is graded against the run-level expected root
+(`member_roots`). A member that does not contain the expected process is
+`UNVERIFIABLE` (`EXPECTED_ROOT_NOT_IN_INCIDENT`); a disputed reported root is
+`UNVERIFIABLE` (`ROOT_DISPUTED`). The run root is `CORRECT` only if some member is
+correct and none incorrect (`ROOT_UNVERIFIABLE_IN_SOME_MEMBERS` when others are
+unverifiable), `MIXED` when correct and incorrect members coexist
+(`LINKED_INCIDENT_ROOTS_DISAGREE`), `INCORRECT` when only incorrect, otherwise
+`UNVERIFIABLE`. `MIXED` never counts as correct.
+
 ### Shared incidents (M7)
 
 When one incident version is selected for several runs, each run is scored
@@ -338,4 +414,4 @@ path. Manifest launch and wait bounds describe windows on the endpoint clock.
 The current writer sometimes omits socket data and does not provide a
 wall-clock conversion for `start_ticks`.
 
-Report format 2.0 records caller-declared provenance and acquisition verification separately. Live measurements require retained independent manifest and sensor acquisitions, run-to-export linkage, endpoint and clock records, and capture hashes with a trusted acquisition record. M7 computes input hashes and does not authenticate the acquisition.
+Report format 3.0 records caller-declared provenance and acquisition verification separately. Live measurements require retained independent manifest and sensor acquisitions, run-to-export linkage, endpoint and clock records, and capture hashes with a trusted acquisition record. M7 computes input hashes and does not authenticate the acquisition.

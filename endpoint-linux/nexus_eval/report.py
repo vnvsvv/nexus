@@ -48,6 +48,10 @@ def render_summary(report: dict[str, Any]) -> str:
     for run in report["runs"]:
         precision = run["edge_precision"]
         evidence = run.get("evidence_integrity", {}).get("status", "N/A")
+        if "member_incidents" in run:
+            evidence = "/".join(
+                member["evidence_integrity"]["status"] for member in run["member_incidents"]
+            )
         cells = [
             inline(run["scenario"]),
             inline(run["endpoint_id"]),
@@ -75,7 +79,31 @@ def render_summary(report: dict[str, Any]) -> str:
             f"Manifest **{inline(manifest['name'])}** (SHA-256 `{manifest['sha256']}`).",
             f"Run window {run['start_utc']} to {run['end_utc']}.",
         ]
-        if "incident" in run:
+        if "member_incidents" in run:
+            lines.append(
+                "Linked incidents, predecessor first — "
+                + "; ".join(
+                    f"**{inline(member['incident_id'])}** version {member['version']}"
+                    for member in run["member_incidents"]
+                )
+                + ". Figures above combine them, counting each observation and claim once."
+            )
+            for metrics in run["member_metrics"]:
+                lines.append(
+                    f"- Alone, {inline(metrics['incident_id'])}: recall {metric(metrics['process_recall'])}, "
+                    f"precision {metric(metrics['edge_precision'])}, coverage {metric(metrics['expected_edge_coverage'])}, "
+                    f"root {metrics['root']['classification']}."
+                )
+            for member in run["member_roots"]:
+                code = f" ({member['reason_code']})" if "reason_code" in member else ""
+                lines.append(
+                    f"- Root in {inline(member['incident_id'])}: {member['classification']}{code}."
+                )
+            for between in run.get("linked_non_anchoring_incidents", []):
+                lines.append(
+                    f"- {inline(between['incident_id'])} lies between members but does not anchor this run; it earns nothing."
+                )
+        elif "incident" in run:
             incident = run["incident"]
             lines.append(
                 f"Incident **{inline(incident['incident_id'])}** version {incident['version']}, input indices {incident['input_indices']}."
@@ -115,14 +143,27 @@ def render_summary(report: dict[str, Any]) -> str:
                 f"{precision['excluded_edges']} edges excluded, proven correct for another supplied run."
             )
         if "sharing_runs" in run:
-            shared = run["shared_incident_precision"]
             lines.append(
                 "Shared incident — runs "
                 + ", ".join(inline(name) for name in run["sharing_runs"])
-                + f". Each edge counted once: {shared['numerator']} correct, {shared['incorrect']} incorrect, "
-                f"{shared['unverifiable']} unverifiable of {shared['denominator']}"
-                f" ({metric(shared)}, lower bound {percent(shared['lower_bound'])})."
+                + "."
             )
+            shared_figures = (
+                [(run["incident"], run["shared_incident_precision"])]
+                if "shared_incident_precision" in run
+                else [
+                    (member, member["shared_incident_precision"])
+                    for member in run.get("member_incidents", [])
+                    if "shared_incident_precision" in member
+                ]
+            )
+            for incident, shared in shared_figures:
+                lines.append(
+                    f"Edges of {inline(incident['incident_id'])}, each counted once across its runs: "
+                    f"{shared['numerator']} correct, {shared['incorrect']} incorrect, "
+                    f"{shared['unverifiable']} unverifiable of {shared['denominator']}"
+                    f" ({metric(shared)}, lower bound {percent(shared['lower_bound'])})."
+                )
         if "anchor_added_in_version" in run:
             lines.append(
                 f"This run's anchor was added in incident version {run['anchor_added_in_version']}; earlier anchors are unchanged."
@@ -140,6 +181,12 @@ def render_summary(report: dict[str, Any]) -> str:
             details.append(
                 f"- Edge {edge['relationship_index']} ({edge['type']}, {inline(edge['from'])} → {inline(edge['to'])}) — "
                 f"UNVERIFIABLE for this run and VERIFIED_CORRECT for {names}; excluded from this run's precision."
+            )
+        for conflict in run.get("cross_incident_conflicts", []):
+            where = ", ".join(inline(item["incident_id"]) for item in conflict["incidents"])
+            fields = f" ({', '.join(conflict['fields'])})" if "fields" in conflict else ""
+            details.append(
+                f"- {conflict['code']} on {conflict['kind']} {inline(conflict['key'])}{fields} between {where}."
             )
         for change in run.get("version_anchor_changes", []):
             details.append(
@@ -187,11 +234,28 @@ def render_summary(report: dict[str, Any]) -> str:
             ]
         )
         lines += ["", "### Evidence integrity", ""]
-        if "evidence_integrity" not in run:
+        if "member_incidents" in run:
+            for member in run["member_incidents"]:
+                lines += [
+                    f"{inline(member['incident_id'])} version {member['version']}:",
+                    *audit_lines(member["evidence_integrity"]),
+                    "",
+                ]
+        elif "evidence_integrity" not in run:
             lines.append("No associated incident version to audit for this run.")
         else:
             lines.extend(audit_lines(run["evidence_integrity"]))
 
+    if "incident_links" in report:
+        lines += ["", "## Incident links", ""]
+        for link in report["incident_links"]["links"]:
+            state = "usable" if link["usable"] else "unusable"
+            note = f", {link['diagnostic']}" if "diagnostic" in link else ""
+            lines.append(
+                f"- {inline(link['incident_id'])} → "
+                + (", ".join(map(inline, link["related_incident_ids"])) or "none")
+                + f" ({state}{note})."
+            )
     if report["other_incident_audits"]:
         lines += ["", "## Other incident versions audited", ""]
         for incident in report["other_incident_audits"]:
