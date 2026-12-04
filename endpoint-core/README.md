@@ -18,9 +18,10 @@ working agent or a complete detection pipeline**.
   ([Sequence rules](#sequence-rules-a3b-phase-1)).
 * A3b phase 2, `engine.py`: evaluation of `kind: threshold` rules with `scope: process`, using bounded, thinned witness
   sets ([Threshold rules](#threshold-rules-a3b-phase-2)).
-* A4a, `incident.py`: one contract-valid incident per fresh `EngineMatch`, published through frozen versions
-  ([Incident builder (A4a)](#incident-builder-a4a)). **Partial by design**: no repeat merging, no merging by root,
-  no context added after the match; not exported from the package.
+* A4a and A4b-B, `incident.py`: contract-valid incidents published through frozen versions, aggregated by root
+  (several rule matches per incident), with repeats added as context, orphan promotion and capacity rollover
+  ([Incident builder](#incident-builder-a4a), [Aggregation](#aggregation-a4b-b)). **Partial by design**: no context
+  added after the match from events that are not detections (A4b-C), no persistence; not exported from the package.
 
 **Implemented, with limitations that matter**
 * Threshold rules with `scope: lineage(N)` are disabled at startup (fail closed): the scope has no agreed meaning.
@@ -31,7 +32,7 @@ working agent or a complete detection pipeline**.
   [rule loader](#known-limitations-and-open-questions-a2) and the [engine](#known-limitations-of-the-engine).
 
 **Not implemented**
-* The incident lifecycle beyond A4a (A4b: repeats, merging by root, later context, orphan repeats), SQLite store and
+* Later context enrichment of an incident from non-detection events (A4b-C), SQLite store and
   outbox (A5), transport, response gate (A6), agent loop and configuration (A8) and replay (A9). See
   `docs/01-ARCHITECTURE.md` section 2.2 and `docs/06-SIX-WEEK-PLAN.md`.
 * **Live integration is not proven.** No test feeds a real Linux or Windows sensor's output to the engine.
@@ -392,8 +393,8 @@ and suppressed repeats are tuples in rule-id order. Results are immutable.
 `to_contract()` returns a `nexus_contracts.RuleMatch` (`rule_id`, `rule_version`, `matched_at_utc`, `bindings`).
 
 **`SuppressedMatch`** is a repeat of a detection: `rule`, `root_process_instance_id`, `matched_at`, `trigger_event_id`,
-`bindings`, `events`. It is not a new rule match and has no `to_contract()`; the incident builder is to add it to the
-incident as evidence in A4b (A4a refuses or counts it, see [Incident builder (A4a)](#incident-builder-a4a)).
+`bindings`, `events`, `match`. It is not a new rule match and has no `to_contract()`; the incident builder adds its
+events to the incident that owns its suppression key as context ([Aggregation](#aggregation-a4b-b)).
 
 A seeded placeholder `process_start` (see [Placeholders](#process-graph-nexus_endpoint_coregraph)) was not observed and
 never matches. `placeholder_starts_skipped` counts the refused (rule, event) pairs, not processes.
@@ -714,10 +715,10 @@ began loses that call's results, and a retry may not recover them. Recovery is l
   repeats stamped at or after the latest hit are then reported as new matches. The shipped rules use 60 and 120 s.
 
 ## Incident builder (A4a)
-`incident.py` turns each fresh `EngineMatch` into one contract-valid `Incident` and publishes it through frozen,
-acknowledged versions. **It is phase A4a only and must not be wired into a live agent**: it is deliberately not
-exported from the package, and with `strict=True` (the default) it refuses any result that carries a
-`SuppressedMatch`. The module docstring is the detailed reference.
+`incident.py` turns `EngineMatch`es into contract-valid `Incident`s and publishes them through frozen, acknowledged
+versions; since A4b-B it also aggregates (see [Aggregation](#aggregation-a4b-b)). **It must not be wired into a live
+agent before A5** (no durable store behind `ack()`): it is deliberately not exported from the package. The module
+docstring is the detailed reference.
 
 ```python
 from nexus_endpoint_core.incident import IncidentBuilder, IncidentLimits
@@ -918,7 +919,10 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
 `builder.stats()` returns `BuilderStats`: `incidents_created`, `incidents_released`, `versions_frozen`,
 `versions_acked`, `acks_duplicate`, `acks_rejected`, `build_errors`, `matches_unrepresentable`,
 `matches_unserializable`, `matches_dropped_capacity`, `repeats_unsupported`, `evidence_truncated`, `nodes_truncated`, `connections_omitted`,
-`threshold_values_unwitnessed`, `ids_redrawn`. `state_sizes()` and `state_bounds()` report incidents and pending
+`threshold_values_unwitnessed`, `ids_redrawn`, and (A4b-B) `merges_fresh`, `matches_duplicate`, `merges_overflowed`,
+`repeats_merged`, `repeats_duplicate`, `repeats_orphaned`, `orphans_promoted`, `context_added`, `context_truncated`,
+`context_rejected`, `late_additions`, `suppression_records_lost`; `repeats_unsupported` now counts only a
+`SuppressedMatch` without its `EngineMatch`. `state_sizes()` and `state_bounds()` report incidents and pending
 versions; `retained_sizes()` and `retained_bounds()` (A4b-A) additionally report snapshots, snapshot nodes, parent
 lookups, snapshot events, retained matches and tombstones.
 
@@ -983,12 +987,10 @@ A malformed match that A4a accepted or classified differently is now refused wit
 * A match whose document cannot be published faithfully is refused, not repaired, and its detection is lost to the
   pipeline (see Integration boundaries).
 * An incident whose build fails at every `flush()` (not expected after admission) keeps its capacity slot.
-* Every fresh match is its own incident: two rules under one root, or a re-detection, give separate incidents (A4b).
-* `SuppressedMatch` evidence is not added anywhere: strict mode refuses the result, non-strict mode counts
-  `repeats_unsupported`. Orphan repeats are unresolved (A4b). The engine now attaches the complete `EngineMatch` of the
-  repeat as `SuppressedMatch.match` (counting process, `distinct_count`, response target, placeholders; it must
-  describe the same detection as the outer fields). The builder does not read it yet.
-* Nothing is added after the match: later children, exits and connections of the process set are not attached (A4b).
+* (A4a, replaced by A4b-B) Every fresh match was its own incident and a `SuppressedMatch` was refused or counted
+  `repeats_unsupported`; see [Aggregation](#aggregation-a4b-b) for the current behaviour.
+* Nothing is added after the match except what a detection carries: later children, exits and connections of the
+  process set are not attached (A4b-C).
 * No persistence, outbox, delivery or restart handling (A5), no response gate (A6).
 * The NX-LIN-001 incident fixture (`contracts/fixtures/incident_linux_l1.json`) does not follow from the events it
   embeds: its root's parent is never observed (the builder reports `PARENT_NOT_OBSERVED`, the fixture has no gap) and
@@ -997,3 +999,67 @@ A malformed match that A4a accepted or classified differently is now refused wit
 * If the graph loses a bound process's node between its start and the match (for example PID reuse plus retention),
   the builder shows the node the graph has now, which may be a placeholder, while the real start stays as matched
   evidence.
+
+## Aggregation (A4b-B)
+Three identities are kept apart: **grouping** (the root process: one open incident per root and generation),
+**detection** (rule, trigger, bindings: one `rule_match` each) and **suppression** (the engine's key: `(rule, root)` for
+single and sequence rules, `(rule, counting process)` for threshold rules; `engine.suppression_key(match)`).
+
+| Input | What happens |
+| --- | --- |
+| Fresh match, root has an open incident (`matched_at < close_at`) | merged as one more `rule_match` (`merges_fresh`); severity = max, title of the first match of the top severity, techniques unioned, `detected_at_utc` = earliest, `close_at` = latest hit + its window; an identical detection is a no-op (`matches_duplicate`) |
+| Fresh match, no open incident | new incident, `related_incident_ids` = the root's previous incident (one id, fixed at creation; retained or remembered tombstone) |
+| Merge would exceed `max_rule_matches` (default 16), 50 protected processes or 200 bound events | **rollover**: a new related incident (`merges_overflowed`); required data is never truncated; the predecessor is not reopened or rewritten |
+| Repeat whose suppression key an open incident owns | its bound events join as `context` (no `rule_match`; an already-bound event stays `matched`), `close_at` extends (not when closing); `repeats_merged` / `repeats_duplicate` |
+| Repeat with no such owner (released, refused, dropped, past its window) | **orphan**: promoted on its own `EngineMatch` metadata (consistent, complete) as a detection, with an `OTHER` gap; refused like any unrepresentable match otherwise (`repeats_orphaned`, `orphans_promoted`) |
+| Addition for an incident that is already closing (event time before `close_at`) | another **closed** version (`late_additions`); closure is sticky; released only when the last closed version is acknowledged and nothing newer is pending |
+| Repeat without `SuppressedMatch.match` | cannot be checked or merged: strict raises, non-strict counts `repeats_unsupported` |
+
+* **Revalidation at consumption.** The engine's own repeats skip the structural check, so the builder runs, for every repeat:
+  `check_suppressed_consistency` (outer and inner detection agree, `check_match_consistency`), endpoint and OS identity,
+  the graph facts (placeholders, root parent flags), event identity against the retained evidence (`events_agree`), and for
+  every event the repeat adds: publication as observed and `host_event.schema.json`. A merge of a fresh match or an orphan gets
+  the full admission build (`_preflight`). A repeat is merged **without** a full rebuild; the body is rebuilt from the
+  snapshot once per frozen version, which is why an unpublishable event must be (and is) refused at admission.
+  Structural validation does not prove that the engine's detection was correct.
+* **Threshold counting capacity.** `check_match_consistency(match, limits)` and `check_suppressed_consistency(repeat, limits)` take
+  the engine's configured `EngineLimits`; the builder passes `engine.limits` for fresh matches, repeats and orphans. With limits a
+  threshold match is refused when `distinct_count` exceeds `max_values_per_key`, when it binds more than `max_threshold_bindings`
+  hits, or when `distinct_count` exceeds the distinct values its hits show without a legitimate cause: the only cause is a cut at
+  `max_threshold_bindings` (exactly that many hits bound, all but the trigger distinct values). A truncated match is therefore
+  valid, and a counted value without a retained witness is not an error as such. Without limits (public construction of a
+  `SuppressedMatch`) only the engine-independent checks run. This does not prove the engine's historical counting state.
+* **Evidence.** One pool per incident keyed by event id; a contradiction is refused, copies are kept verbatim. Over 200 events
+  context is dropped by class (matched never; lifecycle of the root and bound processes; lifecycle of other processes;
+  activity) then by arrival; over 50 processes the non-protected ones go, with their events. After a merge the truncation
+  gaps state the cap, not a count (a count is only a lower bound then). `context_truncated` / `context_rejected` count what was dropped.
+  Context overflow alone never starts a continuation.
+* **Response.** `local_response` never claims an outcome. One distinct (action, target): named as before. Several distinct targets:
+  **no target is named**, the candidates are listed, and `response_candidates(incident_id)` returns them. A merge never
+  retargets, and a published target is withdrawn rather than replaced. The response gate (A6) must fail closed on an ambiguous
+  target and must not use an incident's first target as authority.
+* **Optional suppression recorder** (`IncidentLimits.max_suppression_records`, default 0 = off, no state): one
+  `SuppressionOccurrence` per suppression handled (stable id, disposition, incident id, the first frozen version containing it);
+  `drain_suppression_records()`; bounded, loss counted (`suppression_records_lost`); no I/O and no influence on aggregation. The
+  exact record interface (JSONL) is still being coordinated; this is an internal, separable hook.
+* **Bounds.** `max_incidents`, `max_rule_matches` (per incident), 50 processes, 200 events, one remembered predecessor id; indexes
+  (`root -> incident`, `suppression key -> incident`, `root -> released incident`) are bounded by those and `remembered_ids`;
+  see `retained_sizes()` / `retained_bounds()`.
+* **`max_rule_matches = 16` (provisional).** Chosen as a bound, not derived from measurement: it keeps the per-incident metadata
+  that grows with each detection (rule matches, response candidates, suppression keys, the `rule_matches` list a reader must
+  review) small and fixed. Evidence is capped at 200 events regardless, so it is not what keeps the document size bounded. A
+  further detection rolls over into a related incident. To be revisited with lab data.
+* **Resource measurements (workload measurements, not bounds).** Processing one repeat cost about 0.55-1.1 ms in the measured storms
+  (300 and 3000 events of one threshold key); the A4b-A baseline measured about 8 microseconds but did not aggregate, so the figures are not comparable
+  work. A saturated incident (200 events) retained about 566 KiB including the test pipe, and a 199 KB document took about 80 ms to
+  flush. Whole-agent resource and throughput validation remains an A8 requirement.
+* **Event-schema cache.** Each event a repeat adds is checked against `host_event.schema.json`; results are remembered in a
+  process-wide `functools.lru_cache` of **2048 entries** keyed by the event's canonical JSON bytes (about 0.5 KB for a
+  typical event; the schema sets no `maxLength`, so the bound is an entry count, not a byte count). Keys keep event content
+  (command lines, paths) in memory after the incident that carried it is released, and the cache is shared by every builder
+  in the process. Open for review: key by a digest instead of the content, and a byte bound.
+* **Behaviour that replaced A4a:** a strict result with a `SuppressedMatch` is no longer refused; two matches of one root are one incident;
+  a duplicate detection is a no-op. Everything else (single-match documents, refusals of malformed matches, atomicity, frozen versions)
+  is unchanged and checked by differential against the A4b-A baseline.
+* **Limits.** A repeat adds its own bound events only (no neighbourhood of non-detection events: A4b-C). After a restart the indexes and tombstones are empty
+  (an orphan repeat then has no predecessor link). Two incidents of one root can both be open after a rollover; repeats follow their key's owner.

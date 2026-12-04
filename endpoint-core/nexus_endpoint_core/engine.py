@@ -249,7 +249,7 @@ log = logging.getLogger(__name__)
 
 __all__ = ["DEFAULT_ROOT_STOP_BINARIES", "DisabledRule", "Disposition", "EngineLimits", "EngineMatch", "EngineResult",
            "EngineStats", "IndexEntry", "RuleEngine", "RuleEngineError", "SuppressedMatch", "check_match_consistency",
-           "events_agree"]
+           "check_suppressed_consistency", "events_agree", "suppression_key"]
 
 Disposition = Literal["evaluated", "duplicate", "future", "foreign", "bad_identity", "not_in_graph", "no_rules"]
 
@@ -540,6 +540,33 @@ def _check_same_detection(repeat: SuppressedMatch, match: Any) -> None:
                          "bindings and bound events must be equal)")
 
 
+def suppression_key(match: EngineMatch) -> tuple[str, str]:
+    """The key the engine's suppression entry for ``match`` is stored under: ``(rule, counting process)`` for a threshold
+    rule, ``(rule, root)`` for a single or sequence rule. Grouping (the root), detection identity (rule, trigger,
+    bindings) and incident generation are different things; this is only the key a repeat is suppressed under."""
+    if match.rule.kind == "threshold":
+        if match.counted_process_id is None:
+            raise ValueError("a threshold match has no counted process: its suppression key is unknown")
+        return (match.rule.id, match.counted_process_id)
+    return (match.rule.id, match.root_process_instance_id)
+
+
+def check_suppressed_consistency(repeat: SuppressedMatch, limits: EngineLimits | None = None) -> EngineMatch:
+    """Revalidate ``repeat`` at the point a consumer relies on it and return its complete ``EngineMatch``.
+
+    The engine builds its own repeats through an internal path that skips the O(bindings) structural check (a threshold
+    storm builds one per event), and the objects they hold are mutable, so a consumer must run this itself: the outer
+    fields must still describe the same detection as ``match`` (same rule, root, time, trigger, bindings and the same
+    bound events), and ``match`` must be structurally consistent (``check_match_consistency``, with ``limits`` when given).
+    Raises ``ValueError``.
+    It does not prove the detection was correct; it proves the facts a consumer reads agree with each other."""
+    if repeat.match is None:
+        raise ValueError("the suppressed match carries no EngineMatch: its facts cannot be checked")
+    _check_same_detection(repeat, repeat.match)
+    check_match_consistency(repeat.match, limits)
+    return repeat.match
+
+
 def _check_detection(bindings: Mapping[str, str], events: Mapping[str, HostEvent], trigger: str, matched_at: datetime,
                      root: str) -> None:
     if not bindings:
@@ -583,8 +610,15 @@ def _canonical_event(event: HostEvent) -> str:
                       allow_nan=False, separators=(",", ":"))
 
 
-def check_match_consistency(match: EngineMatch) -> None:
+def check_match_consistency(match: EngineMatch, limits: EngineLimits | None = None) -> None:
     """Raise ``ValueError`` when ``match``'s metadata contradicts its own bound events, its rule, or itself (O-N1).
+
+    ``limits`` (the engine's configured ``EngineLimits``; a consumer that has the engine passes ``engine.limits``) adds the
+    COUNTING CAPACITY of a threshold match: ``distinct_count`` cannot exceed ``max_values_per_key`` (the engine never holds
+    more values of a key), the bindings cannot exceed ``max_threshold_bindings``, and a count that the bound hits do not
+    show (fewer distinct values than ``distinct_count``) needs a legitimate cause: the bindings were cut at
+    ``max_threshold_bindings`` (exactly that many are bound, of which all but the trigger are distinct values). Without
+    ``limits`` only the engine-independent checks run. This is not a proof of the engine's historical counting state.
 
     STRUCTURAL ONLY. It proves that the facts a consumer will rely on agree with each other and with the rule's declared
     shape: every binding has its event; step names, event types and OS follow the rule; ``process_by_step`` is the bound
@@ -597,12 +631,12 @@ def check_match_consistency(match: EngineMatch) -> None:
     sequence's order, lineage and window held, whether a threshold's count was true, and whether the listed placeholders
     are placeholders in the graph all need the original graph or the engine's state; the incident builder cross-checks
     the graph facts it can read (see ``IncidentBuilder``), and the rest is the engine's responsibility."""
-    problems = _match_problems(match)
+    problems = _match_problems(match, limits)
     if problems:
         raise ValueError("match is internally inconsistent: " + "; ".join(problems[:3]))
 
 
-def _match_problems(m: EngineMatch) -> list[str]:
+def _match_problems(m: EngineMatch, limits: EngineLimits | None = None) -> list[str]:
     rule = m.rule
     if rule.kind == "threshold" and len(m.bindings) < rule.threshold.min_distinct:
         return [f"a threshold match binds {len(m.bindings)} hits, fewer than min_distinct={rule.threshold.min_distinct}: "
@@ -662,6 +696,17 @@ def _match_problems(m: EngineMatch) -> list[str]:
                    f"min_distinct {spec.min_distinct}: the count is not supported")
     if m.distinct_count < spec.min_distinct or len(m.bindings) > m.distinct_count + 1:
         out.append("distinct_count is below min_distinct or smaller than the bound hits allow")
+    if limits is not None:
+        cap = limits.max_threshold_bindings
+        if m.distinct_count > limits.max_values_per_key:
+            out.append(f"distinct_count {m.distinct_count} exceeds max_values_per_key {limits.max_values_per_key}: "
+                       "the engine cannot count that many values of one key")
+        if len(m.bindings) > cap:
+            out.append(f"{len(m.bindings)} bindings exceed max_threshold_bindings {cap}")
+        elif None not in values and _UNUSABLE not in values and m.distinct_count > len(values) and (
+                len(m.bindings) != cap or len(values) < len(m.bindings) - 1):
+            out.append(f"distinct_count {m.distinct_count} but the {len(m.bindings)} bound hits show {len(values)} "
+                       f"distinct values, and max_threshold_bindings {cap} does not explain the missing witnesses")
     if len(groups) != 1 or _UNUSABLE in groups or (spec.group_by is not None and None in groups):
         out.append("threshold hits must share one group value")
     return out

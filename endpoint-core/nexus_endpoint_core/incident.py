@@ -1,32 +1,58 @@
-"""Incident builder, phase A4a (docs/02-CORRELATION.md section 4). NOT the complete incident lifecycle.
+"""Incident builder (docs/02-CORRELATION.md section 4): phases A4a (one incident per match, frozen versions) and A4b-B
+(aggregation: merging by root, repeats, orphans, rollover). Persistence (A5) and response execution (A6) are not here:
+this module is not exported by the package, and A4a/A4b-B stay offline (do not wire it into a live agent).
 
-What A4a does
-    Every fresh ``EngineMatch`` becomes ONE new incident. The builder copies what it needs from the process graph
-    during ``process()`` (graph nodes are live objects that ``gc`` may remove later), builds a contract-valid body,
-    and publishes it through frozen versions: ``flush()`` freezes at most one ``PendingVersion`` per incident and
-    ``ack()`` confirms it. An incident's lifecycle ends with a closed version. Normally version 1 is open and a later
-    version closes it; an incident that is already due when it is first flushed (late event, replay jump, quiet live
-    host) is published as a closed version 1 only, with no intermediate open version. The server's upsert accepts
-    that: it stores the first version it receives whatever its status.
+What the builder does
+    The builder copies what it needs from the process graph during ``process()`` (graph nodes are live objects that
+    ``gc`` may remove later), builds a contract-valid body, and publishes it through frozen versions: ``flush()`` freezes
+    at most one ``PendingVersion`` per incident and ``ack()`` confirms it. An incident's lifecycle ends with a closed
+    version. Normally version 1 is open and a later version closes it; an incident that is already due when it is first
+    flushed (late event, replay jump, quiet live host) is published as a closed version 1 only. The server's upsert
+    accepts that: it stores the first version it receives whatever its status.
 
-What A4a does NOT do (do not wire it into a live agent)
-    * No ``SuppressedMatch`` merging, no merging of several matches by root, no context added after the match, no
-      orphan-repeat handling (all A4b). With ``strict=True`` (the default) a result that carries a
-      ``SuppressedMatch`` raises ``IncidentBuilderError`` and changes nothing; with ``strict=False`` it is counted
-      in ``repeats_unsupported`` and its evidence is NOT added anywhere.
-    * No persistence, outbox or transport (A5), no response execution (A6). ``local_response`` never claims an
-      outcome: a rule that requests a response is reported as ``not_requested`` with a ``detail`` saying nothing was
-      submitted.
-    * The class is deliberately not re-exported from the package: import it from ``nexus_endpoint_core.incident``.
-
-Foundations for A4b (A4b-A, no change in what is published)
-    * ``_prepare`` is ``_collect`` (the only code that reads the process graph and the caller's objects; it copies what
-      the build needs into a ``_Snapshot``) followed by ``_build`` (the body from the snapshot alone, taking a sequence
-      of matches but refusing more than one until merging exists) and the unchanged ``_preflight``. The snapshot is
-      retained with the incident; nothing in A4a reads it again.
-    * ``EngineResult.suppressed`` entries now carry ``.match``, the complete ``EngineMatch`` of the repeat. A4a still
-      refuses (strict) or counts (non-strict) every suppressed match and does not read it.
-    * Released incidents leave a bounded tombstone ``(root, close time, last version)``.
+Aggregation (A4b-B). Three identities are kept apart: GROUPING (the root process: one incident per root and
+generation), DETECTION (rule, trigger, bindings: one ``rule_match`` each) and SUPPRESSION (the engine's key:
+``(rule, root)`` for single and sequence rules, ``(rule, counting process)`` for threshold rules).
+    * A FRESH match joins the newest incident of its root while that incident's window is open (``matched_at <
+      close_at``, half-open), as one more ``rule_match``: severity is the maximum, the title that of the first match of the
+      top severity, techniques the union in order of appearance, ``detected_at_utc`` the earliest match. Otherwise it
+      starts a new incident whose ``related_incident_ids`` names the previous incident of the root (at most one id,
+      fixed at creation, retained or remembered).
+    * A merge that would exceed a bound of REQUIRED data (``IncidentLimits.max_rule_matches`` rule matches, 50 protected
+      processes, 200 bound events) never truncates: the detection ROLLS OVER into a related incident (``merges_overflowed``).
+      The predecessor stays as it is (never reopened, never rewritten); the new incident becomes the root's newest.
+      Context overflow alone never creates a continuation.
+    * A REPEAT (``SuppressedMatch``) belongs to the incident that owns its suppression key (the incident that took the
+      fresh match with that key). Its bound events (and their processes and the chains to the processes already
+      included) are added as CONTEXT: no new ``rule_match``, an event bound by some ``rule_match`` stays ``matched``. A
+      repeat extends ``close_at`` (only detection hits do, never context, and never for a closing incident).
+    * An ORPHAN repeat has no retained owner that is still open at its time (released, refused, dropped, or past its
+      window). It is promoted as a detection of its own, from its own ``EngineMatch`` metadata, never from an old
+      detection: it joins the root's open incident or starts one, and says so in an ``OTHER`` gap. Its metadata must be
+      complete and consistent (``check_suppressed_consistency``); otherwise it is refused like any unrepresentable match.
+    * Evidence is one pool per incident keyed by event id: an event that is already there must AGREE with the new one
+      (``events_agree``); a contradiction is refused, nothing is substituted. When the pool exceeds 200, context is dropped
+      by class (matched never, lifecycle of root and bound processes, lifecycle of other processes, activity) and then
+      by arrival; the same for processes beyond 50 (protected ones never). After a merge the published truncation gaps
+      state the cap, not a count (counts are only lower bounds then).
+    * REVALIDATION. The engine's own repeats skip the structural check, and every object is mutable, so at consumption the
+      builder revalidates: outer and inner detection agree, ``check_match_consistency``, endpoint and OS, the graph facts
+      (placeholders, root parent flags), event identity against the retained evidence, and, for each event a repeat adds,
+      publication as observed and ``host_event.schema.json``. A fresh merge and an orphan also get the full admission
+      build (``_preflight``). A repeat is merged WITHOUT a full rebuild: the body is rebuilt from the snapshot once per
+      frozen version (``stale``), so an unpublishable repeat event must be (and is) refused at admission.
+    * LATE events: an addition with event time before ``close_at`` joins a closing (not yet released) incident and makes
+      another CLOSED version (``late_additions``); closure is sticky and the incident is released only when its last
+      closed version is acknowledged and nothing newer is pending. After release a late repeat is an orphan with the
+      remembered predecessor.
+    * RESPONSE. ``local_response`` never claims an outcome. With one distinct (action, target) it names it as before. With
+      several distinct targets it names NONE and lists the candidates; ``response_candidates()`` returns every
+      candidate. A merge never retargets, and a published target is withdrawn rather than replaced. The gate (A6)
+      must fail closed on an ambiguous target and must not derive a response from an incident's first target.
+    * Optional lab SUPPRESSION RECORDER (off by default, ``max_suppression_records``): one ``SuppressionOccurrence`` per
+      suppression handled, with a stable id (retry deduplication), the disposition and the first FROZEN version that
+      contains it. Bounded; a full buffer discards the oldest and counts ``suppression_records_lost``. It never
+      influences detection or aggregation, performs no I/O, and a refused (strict) call leaves no record.
 
 Publishing protocol (frozen versions)
     * ``flush()`` returns, per incident, the existing pending version unchanged, or freezes a new one when the
@@ -143,8 +169,8 @@ Integration boundaries (for the caller: A5, A8)
       report that detection again (the same event is a duplicate). It survives only if the caller still holds
       ``result`` and calls ``process()`` with it again, before the next ``apply`` or ``gc``, after removing the cause.
       For capacity that means acknowledging a closed version; an incident that is not yet due cannot be released, and
-      a refused call does not advance the watermark. In strict mode a result mixing fresh and suppressed matches is
-      refused as a whole, and retrying it is refused again.
+      a refused call does not advance the watermark. In strict mode a result is refused as a whole when any item cannot
+      be represented (fresh, repeat or orphan), and retrying it is refused again.
     * Incident id protection is in memory and bounded (retained ids plus ``remembered_ids`` released ones). Durable
       uniqueness, across restarts or beyond that horizon, belongs to the store (A5).
     * ``EVIDENCE_TRUNCATED`` from a threshold match means counted values without a bound witness, nothing else. Other
@@ -194,12 +220,14 @@ import json
 import logging
 import re
 import secrets
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import Any, Final, Literal
+
+from functools import lru_cache
 
 from nexus_contracts import HostConnection, HostEvent, Incident, validate_against_schema
 from nexus_contracts import ProcessNode as ContractProcessNode
@@ -208,8 +236,8 @@ from pydantic import ValidationError
 
 # The engine's own value canonicalization (IP fields as addresses, Windows strings case-folded): A4a must count a
 # threshold match's witnessed values exactly as the engine counted distinct_count. Private to the package, read-only.
-from .engine import (_UNUSABLE, EngineMatch, EngineResult, RuleEngine, _canonical_value, check_match_consistency,
-                     events_agree)
+from .engine import (_UNUSABLE, EngineMatch, EngineResult, RuleEngine, SuppressedMatch, _canonical_value,
+                     check_match_consistency, check_suppressed_consistency, events_agree, suppression_key)
 from .graph import ProcessGraph, format_utc, parse_utc
 from .graph import ProcessNode as GraphNode
 from .rules import MAX_LINEAGE_DEPTH, Rule
@@ -217,7 +245,7 @@ from .rules import MAX_LINEAGE_DEPTH, Rule
 log = logging.getLogger(__name__)
 
 __all__ = ["BuilderStats", "IncidentBuilder", "IncidentBuilderError", "IncidentFlushError", "IncidentLimits",
-           "PendingVersion", "MAX_EVIDENCE", "MAX_PROCESS_NODES"]
+           "PendingVersion", "ResponseCandidate", "SuppressionOccurrence", "MAX_EVIDENCE", "MAX_PROCESS_NODES"]
 
 MAX_PROCESS_NODES: Final = 50          # incident.schema.json: process_nodes maxItems
 MAX_EVIDENCE: Final = 200              # incident.schema.json: evidence maxItems
@@ -227,6 +255,8 @@ _ALL_TYPES: Final = ("process_start", "process_exit", "file_access", "network_co
 _LIFECYCLE: Final = ("process_start", "process_exit")
 _NOT_ACCEPTED: Final = frozenset({"bad_identity", "foreign", "future"})   # events that never advance the watermark
 _WARN_EVERY: Final = 1000
+_SEVERITY_RANK: Final = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+_MAX_LISTED_CANDIDATES: Final = 8       # response candidates named in local_response.detail
 
 
 class IncidentBuilderError(ValueError):
@@ -268,18 +298,23 @@ _EVIDENCE_EVENT_PATH: Final = re.compile(r"^evidence/\d+/event(/|:)")   # a prob
 
 @dataclass(frozen=True)
 class IncidentLimits:
-    """Bounds of the A4a builder. ``max_incidents`` counts every retained incident, open or waiting for the
+    """Bounds of the builder. ``max_incidents`` counts every retained incident, open or waiting for the
     acknowledgement of its closed version. ``remembered_ids`` is how many released incident ids are still refused for
     a new incident (a bounded horizon, not a lifetime registry). The grace and idle values are provisional until
-    measured in the lab."""
+    measured in the lab. ``max_rule_matches`` bounds the rule matches (and so the response candidates and suppression
+    keys) of one incident (16 is a provisional bound, not a measurement: it keeps what grows per detection small and
+    fixed; evidence is capped at 200 events anyway). ``max_suppression_records`` bounds the optional suppression-occurrence buffer (0 = off)."""
 
     max_incidents: int = 64
     remembered_ids: int = 4096
     close_grace_seconds: float = 5.0
     idle_close_seconds: float = 60.0
+    max_rule_matches: int = 16            # A4b-B: rule matches one incident holds; a further fresh detection rolls over
+    max_suppression_records: int = 0      # A4b-B: optional lab recorder buffer; 0 = recording off, no state kept
 
     def __post_init__(self) -> None:
-        for name, low in (("max_incidents", 1), ("remembered_ids", 0)):
+        for name, low in (("max_incidents", 1), ("remembered_ids", 0), ("max_rule_matches", 1),
+                          ("max_suppression_records", 0)):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= 1_000_000:
                 raise ValueError(f"invalid IncidentLimits: {name} must be an integer from {low} to 1000000, "
@@ -324,12 +359,24 @@ class BuilderStats:
     matches_unrepresentable: int = 0     # non-strict: a match that could not be represented (never published)
     matches_unserializable: int = 0      # non-strict: a match whose incident could not be published faithfully
     matches_dropped_capacity: int = 0    # non-strict: a match arrived while max_incidents incidents were retained
-    repeats_unsupported: int = 0         # non-strict: SuppressedMatch evidence not handled (A4b)
+    repeats_unsupported: int = 0         # non-strict: a SuppressedMatch without its EngineMatch (cannot be checked or merged)
     evidence_truncated: int = 0          # incidents whose context evidence hit the 200 cap
     nodes_truncated: int = 0             # incidents whose process set hit the 50 cap
     connections_omitted: int = 0         # network events whose addresses do not parse
     threshold_values_unwitnessed: int = 0   # threshold matches where a counted value has no bound witness
     ids_redrawn: int = 0                 # default ids drawn again because the first draw was in use
+    merges_fresh: int = 0                # a fresh detection merged into an incident of its root
+    matches_duplicate: int = 0           # a fresh detection already recorded in the incident (nothing changed)
+    merges_overflowed: int = 0           # a merge would exceed a bound: the detection started a related incident
+    repeats_merged: int = 0              # a repeat that added evidence to the incident that owns its suppression key
+    repeats_duplicate: int = 0           # a repeat that added nothing (its evidence was already there)
+    repeats_orphaned: int = 0            # a repeat whose suppression key has no retained, open owner
+    orphans_promoted: int = 0            # orphans that became (or joined) an incident, as a detection of their own
+    context_added: int = 0               # context events a repeat added
+    context_truncated: int = 0           # events dropped by the 200-event cap during a merge
+    context_rejected: int = 0            # events dropped because their process could not be included (50-node cap)
+    late_additions: int = 0              # a detection or repeat added to an incident that was already closing
+    suppression_records_lost: int = 0    # recorder buffer overflowed: an occurrence record was discarded
 
 
 @dataclass(eq=False)
@@ -345,7 +392,12 @@ class _State:
     acked_fingerprint: str | None = None
     acked_identity: tuple | None = None  # (status, fingerprint, sha256 of the bytes): recognises a duplicate ack
     last_updated_at: datetime | None = None
-    snapshot: _Snapshot | None = None    # A4b-A: what a later rebuild needs, detached from the graph (not used by A4a)
+    snapshot: _Snapshot | None = None    # what a later rebuild needs, detached from the graph
+    related: tuple[str, ...] = ()        # A4b-B: the immediate predecessor (at most one id), fixed at creation
+    stale: bool = False                  # body is older than snapshot: rebuilt when the next version is frozen
+    keys: frozenset = frozenset()        # suppression keys this incident owns (repeats with them come here)
+    omitted: int = 0                     # connections omitted in the last build (for the counter delta)
+    unversioned: list = field(default_factory=list)   # recorder occurrences waiting for their frozen version
 
 
 def _identity(pending: PendingVersion) -> tuple:
@@ -379,8 +431,8 @@ class _Snapshot:
     read-only views, the copied events and nodes are private to the builder).
 
     Bounds: at most ``MAX_PROCESS_NODES`` nodes in ``nodes`` and ``MAX_PROCESS_NODES`` in ``parents`` (one lookup per
-    process on the matched path), ``MAX_EVIDENCE`` events in ``chosen``, one match in A4b-A (the build interface takes a
-    sequence, merging is not enabled). ``dropped_nodes`` and ``dropped_events`` are counts, not objects."""
+    process on the matched path), ``MAX_EVIDENCE`` events in ``chosen``, at most ``IncidentLimits.max_rule_matches`` matches (A4b-B merges
+    snapshots with ``_merge``). ``dropped_nodes`` and ``dropped_events`` are counts, not objects."""
 
     matches: tuple[EngineMatch, ...]           # isolated copies: events are the copies in ``chosen``
     order: tuple[str, ...]                     # published process order, at most MAX_PROCESS_NODES
@@ -393,16 +445,111 @@ class _Snapshot:
     matched_ids: frozenset[str]
     dropped_nodes: int
     dropped_events: int
+    origins: tuple[str, ...] = ()              # per match: "fresh", or "orphan" (promoted from a repeat)
+    skipped: int = 0                           # new context a repeat could not have kept (counted, never copied or checked)
+    inexact: bool = False                      # after a merge the dropped counts are lower bounds, so they are not published
 
 
 @dataclass(frozen=True)
 class _Released:
     """What is remembered of a released incident (bounded by ``IncidentLimits.remembered_ids``): enough to find the
-    predecessor of a later incident of the same root in A4b. A4b-A only records it."""
+    predecessor of a later incident of the same root (A4b-B: the one id in ``related_incident_ids``)."""
 
     root_process_instance_id: str
     close_at: datetime
     last_version: int
+
+
+@dataclass(frozen=True)
+class ResponseCandidate:
+    """A response a rule match of an incident asked for. The builder keeps every distinct candidate and never picks one:
+    an incident whose candidates name more than one distinct target is ambiguous, and the response gate (A6) must refuse
+    it. Reading candidates is not authorisation; nothing here is submitted or executed."""
+
+    rule_id: str
+    action: str
+    target_process_instance_id: str | None
+    trigger_event_id: str
+    matched_at: datetime
+
+
+@dataclass(frozen=True)
+class SuppressionOccurrence:
+    """One suppressed detection the builder handled, for an optional lab recorder (``max_suppression_records > 0``).
+
+    ``occurrence_id`` is a stable hash of the detection (endpoint, rule, trigger, time, bindings), so handling the same
+    one twice yields one record. ``incident_version`` is the first FROZEN version published at or after the occurrence
+    was handled (``None`` while that version is not frozen, and for dispositions without an incident). ``disposition``:
+    merged (evidence added), duplicate (nothing new), promoted (an orphan became or joined an incident), rejected (not
+    represented; ``reason`` says why), dropped_capacity, unsupported (no EngineMatch). Recording never changes what is
+    detected or published; a full buffer discards the oldest record and counts ``suppression_records_lost``. A refused
+    call (strict mode) leaves no record."""
+
+    occurrence_id: str
+    rule_id: str
+    trigger_event_id: str
+    matched_at: str
+    root_process_instance_id: str
+    suppression_key: tuple[str, str] | None
+    disposition: Literal["merged", "duplicate", "promoted", "rejected", "dropped_capacity", "unsupported"]
+    incident_id: str | None = None
+    incident_version: int | None = None
+    reason: str | None = None
+
+
+class _Overflow(Exception):
+    """A merge would exceed a bound of one incident (rule matches, protected processes, bound events)."""
+
+
+@dataclass(eq=False)
+class _Work:
+    """One incident as staged by ``process()``: the changes a call would make, applied only at commit. ``state`` is the
+    retained incident it changes, or None for a new one."""
+
+    root: str
+    snapshot: _Snapshot
+    detected_at: datetime
+    close_at: datetime
+    state: _State | None = None
+    body: dict[str, Any] | None = None         # built body without incident_id/related_incident_ids; None when stale
+    stale: bool = False
+    dirty: bool = False
+    keys: set = field(default_factory=set)
+    omitted: int = 0
+    predecessor: Any = None                    # new incidents only: a _Work, a _State, or an id string
+    closing: bool = False
+    occurrences: list = field(default_factory=list)
+    incident_id: str | None = None
+    touched: bool = False                      # a retained incident whose state this call changes
+
+
+class _Unsupported(Exception):
+    """A suppressed match that cannot be checked or merged (it carries no EngineMatch)."""
+
+
+@dataclass(eq=False)
+class _Stage:
+    """Everything one ``process()`` call would change, applied only when every item succeeded (overlay over the builder:
+    a repeat in the same call sees an incident that a fresh match of that call staged)."""
+
+    works: dict = field(default_factory=dict)          # id(state) -> _Work for retained incidents read or changed
+    created: list = field(default_factory=list)        # new incidents, creation order
+    by_root: dict = field(default_factory=dict)        # root -> latest staged _Work
+    by_key: dict = field(default_factory=dict)         # suppression key -> staged owner
+    counts: dict = field(default_factory=lambda: defaultdict(int))
+    dropped: list = field(default_factory=list)        # matches refused for capacity: (match, occurrence or None)
+    unrepresentable: int = 0
+    unserializable: int = 0
+    records: list = field(default_factory=list)        # (SuppressionOccurrence, _Work or None)
+
+
+@dataclass
+class _Merged:
+    snapshot: _Snapshot
+    changed: bool
+    added: int          # events new to the incident
+    truncated: int      # events dropped by the evidence cap
+    rejected: int       # events dropped because their process did not fit the node cap
 
 
 @dataclass
@@ -424,6 +571,24 @@ def _reduced(node: GraphNode) -> GraphNode:
     """A private copy of a graph node for a snapshot: every field the build reads, none of the lists that grow with a
     process's activity (cached event ids, children, rule hits), which stay empty."""
     return replace(node, children=set(), file_events=[], network_events=[], dns_events=[], rule_hits=[])
+
+
+@lru_cache(maxsize=2048)
+def _event_schema_problems(canonical: bytes) -> tuple[str, ...]:
+    """host_event.schema.json problems of one serialized event. A repeat storm re-presents the same events, and the
+    contract loader reads the schema from disk on every call, so results are remembered by content (at most 2048
+    entries, a process-wide cache keyed by the canonical JSON: a different event is a different key)."""
+    return tuple(validate_against_schema("host_event", json.loads(canonical)))
+
+
+def _class_of(event: HostEvent, matched: Iterable[str] | frozenset[str], protected: frozenset[str]) -> int:
+    """Eviction class of an evidence event: 0 bound by a rule match (never dropped), 1 lifecycle of a root or bound
+    process, 2 lifecycle of any other process, 3 activity (file, network, DNS)."""
+    if event.event_id in matched:
+        return 0
+    if event.event_type in _LIFECYCLE:
+        return 1 if event.process_instance_id in protected else 2
+    return 3
 
 
 def _first_error(exc: ValidationError) -> str:
@@ -502,12 +667,17 @@ class IncidentBuilder:
         self.limits: Final = limits or IncidentLimits()
         self.strict: Final = bool(strict)
         self._engine_binding_cap: Final = engine.limits.max_threshold_bindings
+        self._engine_limits: Final = engine.limits
         self._id_factory = id_factory
         self._clock = clock
         self._agent_version = agent_version
         self._check_capacity(engine.enabled_rules)
         self._incidents: dict[str, _State] = {}     # insertion order = creation order
         self._released: OrderedDict[str, _Released] = OrderedDict()   # the last ``remembered_ids`` released ids
+        self._released_by_root: dict[str, str] = {}   # root -> its newest released incident (bounded with _released)
+        self._by_root: dict[str, str] = {}            # root -> latest retained incident (at most max_incidents)
+        self._keys: dict[tuple[str, str], str] = {}   # suppression key -> owning retained incident
+        self._occ: OrderedDict[str, SuppressionOccurrence] = OrderedDict()   # optional recorder buffer (bounded)
         self._newest: datetime | None = None
         self._counters = {f.name: 0 for f in fields(BuilderStats)}
 
@@ -529,92 +699,471 @@ class IncidentBuilder:
         return MappingProxyType({"snapshots": len(snaps), "nodes": sum(len(s.nodes) for s in snaps),
                                  "parent_lookups": sum(len(s.parents) for s in snaps),
                                  "events": sum(len(s.chosen) for s in snaps),
-                                 "matches": sum(len(s.matches) for s in snaps), "tombstones": len(self._released)})
+                                 "matches": sum(len(s.matches) for s in snaps), "tombstones": len(self._released),
+                                 "suppression_keys": len(self._keys), "root_index": len(self._by_root),
+                                 "released_roots": len(self._released_by_root), "occurrence_records": len(self._occ)})
 
     def retained_bounds(self) -> Mapping[str, int]:
         """The most ``retained_sizes`` can reach with these limits (every retained incident at its contract maximum)."""
         n = self.limits.max_incidents
         return MappingProxyType({"snapshots": n, "nodes": n * MAX_PROCESS_NODES, "parent_lookups": n * MAX_PROCESS_NODES,
-                                 "events": n * MAX_EVIDENCE, "matches": n, "tombstones": self.limits.remembered_ids})
+                                 "events": n * MAX_EVIDENCE, "matches": n * self.limits.max_rule_matches,
+                                 "tombstones": self.limits.remembered_ids,
+                                 "suppression_keys": n * self.limits.max_rule_matches, "root_index": n,
+                                 "released_roots": self.limits.remembered_ids,
+                                 "occurrence_records": self.limits.max_suppression_records})
 
     def incident_ids(self) -> tuple[str, ...]:
         return tuple(self._incidents)
 
     # ------------------------------------------------------------------ input
     def process(self, graph: ProcessGraph, event: HostEvent, result: EngineResult) -> None:
-        """Turn the fresh matches of one ``evaluate`` result into new incidents. Call it right after ``evaluate``.
+        """Fold the fresh matches and the suppressed repeats of one ``evaluate`` result into incidents. Call it right
+        after ``evaluate``.
 
-        All-or-nothing: an exception (strict refusal, invalid input, a failed build) leaves the builder unchanged."""
+        A fresh match is merged into the latest incident of its root while that incident's window is open, otherwise it
+        starts a new incident (linked to the previous one). A repeat is added as context to the incident that owns its
+        suppression key, or, when there is none that is open, promoted as a detection of its own (orphan).
+
+        All-or-nothing: everything is staged and committed with plain assignments at the end. An exception (strict
+        refusal, invalid input, a failed build) leaves the builder unchanged."""
         if not isinstance(graph, ProcessGraph) or not isinstance(event, HostEvent) or not isinstance(result, EngineResult):
             raise TypeError("process(graph, event, result) needs a ProcessGraph, a HostEvent and an EngineResult")
-        if result.suppressed and self.strict:
-            raise IncidentBuilderError(
-                f"{len(result.suppressed)} suppressed match(es) received: A4a does not add repeat evidence to incidents "
-                "(A4b); this builder must not be used as a live pipeline")
         moment = parse_utc(event.timestamp_utc) if result.disposition not in _NOT_ACCEPTED else None
-
-        drafts: list[_Draft] = []
-        unrepresentable = unserializable = 0
+        stage = _Stage()
         for match in result.matches:
-            try:
-                drafts.append(self._prepare(graph, match))
-            except ValidationError as exc:       # a contract sub-model (node, relationship, connection) refused its data
-                raise IncidentBuilderError(f"incident for {match.rule.id} violates the contract models: "
-                                           f"{_first_error(exc)}") from exc
-            except _Unrepresentable as exc:
-                serial = isinstance(exc, _Unserializable)
-                if self.strict:
-                    what = "cannot be published faithfully" if serial else "cannot be represented"
-                    raise IncidentBuilderError(f"match of {match.rule.id} {what}: {exc}") from exc
-                counter = "matches_unserializable" if serial else "matches_unrepresentable"
-                if serial:
-                    unserializable += 1
-                else:
-                    unrepresentable += 1
-                self._log(logging.ERROR, counter,
-                          "match of %s (root %s, trigger %s) is rejected and not published: %s",
-                          match.rule.id, match.root_process_instance_id, match.trigger_event_id, exc)
-        room = max(0, self.limits.max_incidents - len(self._incidents))
-        accepted, dropped = drafts[:room], drafts[room:]
-        if dropped and self.strict:
+            self._guarded(stage, match.rule, match.root_process_instance_id, match.trigger_event_id, None,
+                          lambda m=match: self._admit_fresh(stage, graph, m))
+        for repeat in result.suppressed:
+            self._guarded(stage, repeat.rule, repeat.root_process_instance_id, repeat.trigger_event_id, repeat,
+                          lambda r=repeat: self._admit_repeat(stage, graph, r))
+        if stage.dropped and self.strict:
             raise IncidentBuilderError(
-                f"{len(dropped)} detection(s) refused: {len(self._incidents)} incidents are retained "
+                f"{len(stage.dropped)} detection(s) refused: {len(self._incidents)} incidents are retained "
                 f"(max_incidents={self.limits.max_incidents}); acknowledge closed versions to release them")
+
         taken = set(self._incidents)
-        states = []
         redrawn = 0
-        for draft in accepted:
-            incident_id, draws = self._new_id(draft.detected_at, taken)
+        for work in stage.created:                      # ids are drawn only now: nothing above consumed the factory
+            work.incident_id, draws = self._new_id(work.detected_at, taken)
             redrawn += draws
-            taken.add(incident_id)
-            # the body passed the serialization preflight in _prepare; the id is ASCII by its pattern and changes nothing
-            body = {**draft.body, "incident_id": incident_id}
-            states.append(_State(incident_id, MappingProxyType(body), draft.detected_at, draft.close_at,
-                                 snapshot=draft.snapshot))
+            taken.add(work.incident_id)
 
         # commit: plain assignments only
-        for state, draft in zip(states, accepted):
-            self._incidents[state.incident_id] = state
+        for work in stage.created:
+            related = () if work.predecessor is None else (self._predecessor_id(work.predecessor),)
+            body = {**work.body, "incident_id": work.incident_id, "related_incident_ids": list(related)}
+            state = _State(work.incident_id, MappingProxyType(body), work.detected_at, work.close_at,
+                           snapshot=work.snapshot, related=related, keys=frozenset(work.keys), omitted=work.omitted,
+                           unversioned=list(work.occurrences))
+            self._incidents[work.incident_id] = state
+            self._by_root[work.root] = work.incident_id
             self._counters["incidents_created"] += 1
-            self._counters["evidence_truncated"] += draft.truncated_evidence
-            self._counters["nodes_truncated"] += draft.truncated_nodes
-            self._counters["connections_omitted"] += draft.omitted_connections
-            self._counters["threshold_values_unwitnessed"] += draft.unwitnessed
+            work.state = state
+        for work in stage.works.values():
+            if not work.touched:
+                continue
+            state = work.state
+            state.snapshot, state.close_at, state.detected_at = work.snapshot, work.close_at, work.detected_at
+            state.dirty = state.dirty or work.dirty
+            state.keys, state.omitted = frozenset(work.keys), work.omitted
+            if work.stale:
+                state.stale = True
+            elif work.body is not None:
+                state.body = MappingProxyType({**work.body, "incident_id": state.incident_id,
+                                               "related_incident_ids": list(state.related)})
+                state.stale = False
+            state.unversioned.extend(work.occurrences)
+        for key, work in stage.by_key.items():
+            self._keys[key] = work.state.incident_id
+        for name, count in stage.counts.items():
+            self._counters[name] += count
         self._counters["ids_redrawn"] += redrawn
-        self._counters["matches_unrepresentable"] += unrepresentable
-        self._counters["matches_unserializable"] += unserializable
-        self._counters["matches_dropped_capacity"] += len(dropped)
-        self._counters["repeats_unsupported"] += len(result.suppressed)
+        self._counters["matches_unrepresentable"] += stage.unrepresentable
+        self._counters["matches_unserializable"] += stage.unserializable
+        self._counters["matches_dropped_capacity"] += len(stage.dropped)
+        for occurrence, work in stage.records:
+            self._record(occurrence if work is None else replace(occurrence, incident_id=work.state.incident_id))
         if moment is not None:
             self._newest = moment if self._newest is None else max(self._newest, moment)
 
-        for draft in dropped:
+        for match, _ in stage.dropped:
             self._log(logging.ERROR, "matches_dropped_capacity",
                       "match of %s (root %s) dropped: %d incidents retained (max_incidents); acknowledge closed versions",
-                      draft.match.rule.id, draft.match.root_process_instance_id, len(self._incidents))
-        if result.suppressed:
-            self._log(logging.WARNING, "repeats_unsupported",
-                      "%d suppressed match(es) ignored: repeat evidence is not added in A4a", len(result.suppressed))
+                      match.rule.id, match.root_process_instance_id, len(self._incidents))
+
+    def _guarded(self, stage: _Stage, rule: Rule, root: str, trigger: str, repeat: SuppressedMatch | None,
+                 action: Callable[[], None]) -> None:
+        """Run one item of a result. A contract-model failure is a builder defect and always raises; an item that cannot
+        be represented raises in strict mode and is counted (and, for a repeat, recorded) in non-strict mode."""
+        what = "suppressed match" if repeat is not None else "match"
+        try:
+            action()
+        except ValidationError as exc:       # a contract sub-model (node, relationship, connection) refused its data
+            raise IncidentBuilderError(f"incident for {rule.id} violates the contract models: "
+                                       f"{_first_error(exc)}") from exc
+        except _Unsupported as exc:
+            if self.strict:
+                raise IncidentBuilderError(f"{what} of {rule.id} cannot be handled: {exc}") from exc
+            stage.counts["repeats_unsupported"] += 1
+            self._stage_record(stage, repeat, "unsupported", None, str(exc))
+        except _Unrepresentable as exc:
+            serial = isinstance(exc, _Unserializable)
+            if self.strict:
+                text = "cannot be published faithfully" if serial else "cannot be represented"
+                raise IncidentBuilderError(f"{what} of {rule.id} {text}: {exc}") from exc
+            if serial:
+                stage.unserializable += 1
+            else:
+                stage.unrepresentable += 1
+            self._stage_record(stage, repeat, "rejected", None, str(exc))
+            self._log(logging.ERROR, "matches_unserializable" if serial else "matches_unrepresentable",
+                      "%s of %s (root %s, trigger %s) is rejected and not published: %s", what, rule.id, root, trigger, exc)
+
+    # ------------------------------------------------------------------ internals: staging and aggregation
+    def _shadow(self, stage: _Stage, state: _State) -> _Work:
+        work = stage.works.get(id(state))
+        if work is None:
+            assert state.snapshot is not None
+            work = _Work(state.body["root_process_instance_id"], state.snapshot, state.detected_at, state.close_at,
+                         state=state, stale=state.stale, keys=set(state.keys), omitted=state.omitted,
+                         closing=state.closing)
+            stage.works[id(state)] = work
+        return work
+
+    def _latest(self, stage: _Stage, root: str) -> _Work | None:
+        """The newest incident of ``root`` (staged by this call, or retained), whether or not it can still take more."""
+        work = stage.by_root.get(root)
+        if work is not None:
+            return work
+        incident_id = self._by_root.get(root)
+        state = self._incidents.get(incident_id) if incident_id is not None else None
+        return None if state is None else self._shadow(stage, state)
+
+    def _owner(self, stage: _Stage, key: tuple[str, str]) -> _Work | None:
+        work = stage.by_key.get(key)
+        if work is not None:
+            return work
+        incident_id = self._keys.get(key)
+        state = self._incidents.get(incident_id) if incident_id is not None else None
+        return None if state is None else self._shadow(stage, state)
+
+    def _predecessor_id(self, predecessor: Any) -> str:
+        if isinstance(predecessor, str):
+            return predecessor
+        return predecessor.incident_id if predecessor.state is None else predecessor.state.incident_id
+
+    @staticmethod
+    def _same_detection(snapshot: _Snapshot, match: EngineMatch) -> bool:
+        return any(m.rule.id == match.rule.id and m.trigger_event_id == match.trigger_event_id
+                   and m.matched_at == match.matched_at and dict(m.bindings) == dict(match.bindings)
+                   for m in snapshot.matches)
+
+    def _admit_fresh(self, stage: _Stage, graph: ProcessGraph, match: EngineMatch, *, orphan: bool = False,
+                     repeat: SuppressedMatch | None = None) -> str:
+        """A detection that is its own rule match: a fresh match, or an orphan repeat promoted on its own metadata.
+        Returns what happened: merged, created, duplicate or dropped."""
+        root = match.root_process_instance_id
+        latest = self._latest(stage, root)
+        mergeable = latest is not None and match.matched_at < latest.close_at     # half-open: the window is [.., close_at)
+        known = {e.event_id: e for e in latest.snapshot.chosen} if mergeable else None
+        snap, observed = self._collect(graph, match, known=known)    # validates first: a duplicate is not exempt from that
+        if mergeable and self._same_detection(latest.snapshot, match):
+            stage.counts["repeats_duplicate" if orphan else "matches_duplicate"] += 1
+            self._stage_record(stage, repeat, "duplicate", latest)
+            return "duplicate"
+        snap = replace(snap, origins=("orphan" if orphan else "fresh",))
+        if mergeable:
+            try:
+                merged = self._merge(latest.snapshot, snap, fresh=True)
+            except _Overflow:
+                stage.counts["merges_overflowed"] += 1       # roll over: the detection starts a related incident
+            else:
+                draft = self._build(merged.snapshot)
+                self._preflight(draft.body, self._observed(merged.snapshot, latest.snapshot, observed), match.matched_at)
+                self._account(stage, latest, merged, draft)
+                stage.counts["threshold_values_unwitnessed"] += bool(self._unwitnessed_values(match, self._bound_events(match)))
+                latest.touched = latest.dirty = True
+                latest.snapshot, latest.body, latest.stale = merged.snapshot, draft.body, False
+                latest.detected_at = draft.detected_at
+                if not latest.closing:
+                    latest.close_at = max(latest.close_at, draft.close_at)
+                else:
+                    stage.counts["late_additions"] += 1
+                latest.omitted = draft.omitted_connections
+                self._own(stage, latest, match)
+                stage.counts["orphans_promoted" if orphan else "merges_fresh"] += 1
+                self._stage_record(stage, repeat, "promoted" if orphan else None, latest)
+                return "merged"
+        full = len(self._incidents) + len(stage.created) >= self.limits.max_incidents
+        if full and orphan:             # a storm of orphans must not cost a full build each: it is dropped, counted and recorded
+            stage.dropped.append((match, None))
+            self._stage_record(stage, repeat, "dropped_capacity", None)
+            return "dropped"
+        draft = self._build(snap)
+        self._preflight(draft.body, observed, match.matched_at)
+        if full:
+            stage.dropped.append((match, None))
+            self._stage_record(stage, repeat, "dropped_capacity", None)
+            return "dropped"
+        predecessor: Any = latest if latest is not None else self._released_by_root.get(root)
+        work = _Work(root, snap, draft.detected_at, draft.close_at, body=draft.body, dirty=True, touched=True,
+                     omitted=draft.omitted_connections, predecessor=predecessor)
+        stage.created.append(work)
+        stage.by_root[root] = work
+        self._own(stage, work, match)
+        stage.counts["evidence_truncated"] += draft.truncated_evidence
+        stage.counts["nodes_truncated"] += draft.truncated_nodes
+        stage.counts["connections_omitted"] += draft.omitted_connections
+        stage.counts["threshold_values_unwitnessed"] += draft.unwitnessed
+        if orphan:
+            stage.counts["orphans_promoted"] += 1
+        self._stage_record(stage, repeat, "promoted" if orphan else None, work)
+        return "created"
+
+    def _own(self, stage: _Stage, work: _Work, match: EngineMatch) -> None:
+        key = suppression_key(match)
+        work.keys.add(key)
+        stage.by_key[key] = work
+
+    def _admit_repeat(self, stage: _Stage, graph: ProcessGraph, repeat: SuppressedMatch) -> None:
+        """Add a repeat's evidence, as CONTEXT, to the incident that owns its suppression key.
+
+        The repeat is revalidated here (the engine's own repeats skip the structural check): outer and inner detection,
+        structural consistency, endpoint and OS, the graph facts, event identity against the retained evidence, and
+        publication of every event that is new. The owner must still be open at the repeat's time; otherwise the repeat
+        belongs to no retained generation and is promoted as an orphan on its own metadata."""
+        if repeat.match is None:
+            raise _Unsupported("it carries no EngineMatch, so neither its facts nor its detection can be checked")
+        try:
+            match = check_suppressed_consistency(repeat, self._engine_limits)
+            key = suppression_key(match)
+        except ValueError as exc:
+            raise _Unrepresentable(str(exc)) from exc
+        owner = self._owner(stage, key)
+        if owner is None or owner.root != match.root_process_instance_id or not match.matched_at < owner.close_at:
+            stage.counts["repeats_orphaned"] += 1
+            self._admit_fresh(stage, graph, match, orphan=True, repeat=repeat)
+            return
+        base = owner.snapshot
+        known = {e.event_id: e for e in base.chosen}
+        droppable = None
+        if len(base.chosen) >= MAX_EVIDENCE:       # full: a new event only matters if it outranks something that is kept
+            worst = max(_class_of(e, base.matched_ids, base.protected) for e in base.chosen)
+            droppable = lambda e: _class_of(e, base.matched_ids, base.protected) >= worst   # noqa: E731
+        snap, _ = self._collect(graph, match, known=known, context_only=True, droppable=droppable)
+        merged = self._merge(owner.snapshot, snap, fresh=False)
+        if not owner.closing:       # only detection hits extend the window, and a closing incident never reopens
+            window = timedelta(seconds=match.rule.context.incident_window_seconds)
+            if match.matched_at + window > owner.close_at:
+                owner.close_at, owner.touched = match.matched_at + window, True
+        stage.by_key[key] = owner
+        if not merged.changed:
+            stage.counts["repeats_duplicate"] += 1
+            stage.counts["context_truncated"] += merged.truncated + snap.skipped    # still observable when nothing else changed
+            self._stage_record(stage, repeat, "duplicate", owner)
+            return
+        owner.snapshot, owner.body, owner.stale = merged.snapshot, None, True
+        owner.touched = owner.dirty = True
+        stage.counts["repeats_merged"] += 1
+        stage.counts["context_added"] += merged.added
+        stage.counts["context_truncated"] += merged.truncated + snap.skipped
+        stage.counts["context_rejected"] += merged.rejected
+        if owner.closing:
+            stage.counts["late_additions"] += 1
+        self._stage_record(stage, repeat, "merged", owner)
+
+    @staticmethod
+    def _account(stage: _Stage, work: _Work, merged: _Merged, draft: _Draft) -> None:
+        """Counters for what a rebuilt merge newly shows (a cap reached, connections omitted, unwitnessed values)."""
+        before = work.snapshot
+        stage.counts["evidence_truncated"] += draft.truncated_evidence and not before.dropped_events
+        stage.counts["nodes_truncated"] += draft.truncated_nodes and not before.dropped_nodes
+        stage.counts["connections_omitted"] += max(0, draft.omitted_connections - work.omitted)
+        stage.counts["context_truncated"] += merged.truncated
+        stage.counts["context_rejected"] += merged.rejected
+
+    @staticmethod
+    def _observed(merged: _Snapshot, base: _Snapshot, observed: list[HostEvent]) -> list[HostEvent]:
+        """The events to compare with the published evidence: the caller's originals where they were supplied now, the
+        retained copies (checked when they were admitted) otherwise, in published order."""
+        by_id = {e.event_id: e for e in base.chosen}
+        by_id.update((e.event_id, e) for e in observed)
+        return [by_id[e.event_id] for e in merged.chosen]
+
+    def _merge(self, base: _Snapshot, add: _Snapshot, *, fresh: bool) -> _Merged:
+        """Pure: the snapshot of ``base`` plus ``add``. ``fresh`` adds ``add``'s match as a rule match of its own (its bound
+        events become ``matched``, its processes protected); otherwise only its events and processes join, as context.
+
+        Bounds, never exceeded: ``max_rule_matches`` rule matches, 50 processes, 200 events. A fresh merge that would
+        exceed a bound for REQUIRED data (rule matches, protected processes, bound events) raises ``_Overflow``: the caller
+        starts a related incident instead, nothing is truncated. Context overflow never does: context is dropped by class
+        (matched, lifecycle of protected processes, lifecycle of others, activity), then by arrival, and counted.
+        Raises ``_Unrepresentable`` when one event id has two different contents."""
+        if fresh:
+            matches = base.matches + add.matches
+            if len(matches) > self.limits.max_rule_matches:
+                raise _Overflow("rule matches")
+            origins = (base.origins or ("fresh",) * len(base.matches)) + add.origins
+        else:
+            matches, origins = base.matches, base.origins
+        matched: dict[str, None] = {}
+        for m in matches:
+            for e in self._bound_events(m):
+                matched[e.event_id] = None
+        if len(matched) > MAX_EVIDENCE:
+            raise _Overflow("bound events")
+
+        protected = [pid for pid in base.order if pid in base.protected]
+        bound_pids = list(base.bound_pids)
+        path = set(base.path)
+        if fresh:
+            protected += [pid for pid in add.order if pid in add.protected and pid not in protected]
+            bound_pids += [pid for pid in add.bound_pids if pid not in bound_pids]
+            path |= add.path
+        if len(protected) > MAX_PROCESS_NODES:
+            raise _Overflow("protected processes")
+        protected_set = set(protected)
+        others = [pid for pid in dict.fromkeys([*base.order, *add.order]) if pid not in protected_set]
+        others.sort(key=lambda pid: pid not in path)                 # chains between protected processes first (stable)
+        full = [*protected, *others]
+        order = full[:MAX_PROCESS_NODES]
+        order_set = set(order)
+        dropped_nodes_now = len(full) - len(order)
+        path &= order_set
+
+        # a path process takes the newer read only when the lookups its ancestry check needs are known
+        parents: dict[str, GraphNode | None] = {}
+        nodes: dict[str, GraphNode] = {}
+        for pid in order:
+            node = base.nodes.get(pid)
+            newer = add.nodes.get(pid)
+            if newer is not None:
+                parent = newer.parent_process_instance_id
+                usable = (pid not in path or parent is None or parent in add.parents
+                          or (node is not None and node.parent_process_instance_id == parent and parent in base.parents))
+                node = newer if usable or node is None else node
+            assert node is not None
+            nodes[pid] = node
+            parent = node.parent_process_instance_id
+            if pid in path and parent is not None and parent not in parents:
+                parents[parent] = add.parents[parent] if parent in add.parents else base.parents.get(parent)
+        if fresh is False:
+            for pid in order:                       # a context process is added as it is: validate what a rebuild builds
+                if pid not in base.nodes:
+                    self._node(nodes[pid], "context")
+
+        events: dict[str, HostEvent] = {}
+        pos: dict[str, int] = {}
+        for e in (*base.chosen, *add.chosen):
+            prior = events.get(e.event_id)
+            if prior is None:
+                events[e.event_id] = e
+                pos[e.event_id] = len(pos)
+            elif prior is not e and not events_agree(prior, e):
+                raise _Unrepresentable(f"event {e.event_id} differs from the retained evidence of the incident; "
+                                       "one event id is one event")
+        kept = []
+        rejected = 0
+        for e in events.values():
+            if e.process_instance_id in order_set:
+                kept.append(e)
+            elif e.event_id in matched:
+                raise _Unrepresentable(f"bound event {e.event_id} belongs to a process the incident cannot include")
+            else:
+                rejected += 1
+
+        def rank(e: HostEvent) -> tuple[int, int]:
+            return _class_of(e, matched, frozenset(protected_set)), pos[e.event_id]
+
+        ranked = sorted(kept, key=rank)
+        keep = ranked[:MAX_EVIDENCE]
+        truncated = len(ranked) - len(keep)
+        chosen = sorted(keep, key=lambda e: (parse_utc(e.timestamp_utc), pos[e.event_id]))
+        base_ids = {e.event_id for e in base.chosen}
+        added = sum(1 for e in chosen if e.event_id not in base_ids)
+
+        dropped_events = base.dropped_events + add.dropped_events + truncated + rejected
+        dropped_nodes = base.dropped_nodes + add.dropped_nodes + dropped_nodes_now
+
+        def shape(n: GraphNode) -> tuple:
+            return (n.parent_process_instance_id, n.pid, n.binary, n.command_line, n.user, n.sha256, n.start_time_utc,
+                    n.end_time_utc, n.placeholder)
+
+        content = (fresh or tuple(e.event_id for e in chosen) != tuple(e.event_id for e in base.chosen)
+                   or tuple(order) != base.order
+                   or any(pid not in base.nodes or shape(nodes[pid]) != shape(base.nodes[pid]) for pid in order))
+        counts = dropped_events != base.dropped_events or dropped_nodes != base.dropped_nodes
+        inexact = base.inexact or ((content or counts) and (dropped_events > 0 or dropped_nodes > 0))
+        # counts that are not published (an inexact snapshot states the cap only) are not a change by themselves
+        changed = content or (counts and not inexact) or (inexact and not base.inexact)
+        snapshot = _Snapshot(
+            matches=matches, order=tuple(order), bound_pids=tuple(bound_pids), protected=frozenset(protected),
+            path=frozenset(path), nodes=MappingProxyType(nodes), parents=MappingProxyType(parents), chosen=tuple(chosen),
+            matched_ids=frozenset(matched), dropped_nodes=dropped_nodes, dropped_events=dropped_events, origins=origins,
+            inexact=inexact)
+        return _Merged(snapshot, changed, added, truncated, rejected)
+
+    # ------------------------------------------------------------------ internals: optional suppression recorder
+    def _occurrence_id(self, repeat: SuppressedMatch) -> str:
+        bindings = ",".join(f"{k}={v}" for k, v in sorted(repeat.bindings.items()))
+        text = "|".join((self.endpoint_id, repeat.rule.id, repeat.root_process_instance_id, repeat.trigger_event_id,
+                         format_utc(repeat.matched_at), bindings))
+        try:
+            return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+        except UnicodeEncodeError:        # a lone surrogate in an id: the occurrence is still traceable by its other fields
+            return hashlib.sha256(text.encode("utf-8", "backslashreplace")).hexdigest()[:32]
+
+    def _stage_record(self, stage: _Stage, repeat: SuppressedMatch | None, disposition: str | None,
+                      work: _Work | None, reason: str | None = None) -> None:
+        """Stage one occurrence record; no-op unless recording is on, and for a fresh match (it is not a suppression)."""
+        if repeat is None or self.limits.max_suppression_records <= 0:
+            return
+        disposition = disposition or "merged"
+        try:
+            key = suppression_key(repeat.match) if repeat.match is not None else None
+        except ValueError:
+            key = None
+        occurrence = SuppressionOccurrence(
+            self._occurrence_id(repeat), repeat.rule.id, repeat.trigger_event_id, format_utc(repeat.matched_at),
+            repeat.root_process_instance_id, key, disposition, None, None, reason)   # type: ignore[arg-type]
+        if any(o.occurrence_id == occurrence.occurrence_id for o, _ in stage.records) \
+                or occurrence.occurrence_id in self._occ:
+            return                                           # retry or repeat of the same occurrence: one record
+        if work is not None:
+            work.occurrences.append(occurrence.occurrence_id)
+            work.touched = True
+        stage.records.append((occurrence, work))
+
+    def _record(self, occurrence: SuppressionOccurrence) -> None:
+        self._occ[occurrence.occurrence_id] = occurrence
+        while len(self._occ) > self.limits.max_suppression_records:
+            self._occ.popitem(last=False)
+            self._counters["suppression_records_lost"] += 1
+
+    def _assign_versions(self, state: _State, version: int) -> None:
+        """The first frozen version at or after the handling of these occurrences is ``version``."""
+        for occurrence_id in state.unversioned:
+            record = self._occ.get(occurrence_id)
+            if record is not None and record.incident_version is None:
+                self._occ[occurrence_id] = replace(record, incident_version=version)
+        state.unversioned.clear()
+
+    def drain_suppression_records(self) -> tuple[SuppressionOccurrence, ...]:
+        """Remove and return the records that are final: those whose incident version is frozen, and those without an
+        incident. Records waiting for their version stay. Empty unless ``max_suppression_records`` is set."""
+        out = tuple(r for r in self._occ.values() if r.incident_id is None or r.incident_version is not None)
+        for record in out:
+            del self._occ[record.occurrence_id]
+        return out
+
+    def response_candidates(self, incident_id: str) -> tuple[ResponseCandidate, ...]:
+        """Every response the rule matches of a retained incident asked for (see ``ResponseCandidate``). More than one
+        distinct target means the incident is ambiguous and must not be used to derive a response."""
+        state = self._incidents.get(incident_id)
+        if state is None or state.snapshot is None:
+            raise IncidentBuilderError(f"unknown or already released incident {incident_id!r}")
+        return self._candidates(state.snapshot.matches)
 
     # ------------------------------------------------------------------ publishing
     def flush(self) -> tuple[PendingVersion, ...]:
@@ -638,6 +1187,8 @@ class IncidentBuilder:
                 out.append(state.pending)                  # frozen: never rebuilt
                 continue
             if not state.dirty:
+                if state.unversioned and state.acked_version:
+                    self._assign_versions(state, state.acked_version)   # nothing new: already in the acknowledged version
                 continue
             try:
                 pending = self._freeze(state, watermark)
@@ -650,9 +1201,11 @@ class IncidentBuilder:
                 continue
             state.dirty = False
             if pending is None:                            # content equals the acknowledged version
+                self._assign_versions(state, state.acked_version)
                 continue
             state.pending = pending
             self._counters["versions_frozen"] += 1
+            self._assign_versions(state, pending.version)
             out.append(pending)
         if failures and self.strict:
             first_id, first = failures[0]
@@ -677,12 +1230,21 @@ class IncidentBuilder:
             state.acked_identity, state.pending = _identity(pending), None
             self._counters["versions_acked"] += 1
             if pending.status == "closed" and not state.dirty:
+                self._assign_versions(state, pending.version)       # nothing newer was added: it is in this version
                 del self._incidents[pending.incident_id]
+                root = state.body["root_process_instance_id"]
+                if self._by_root.get(root) == pending.incident_id:
+                    del self._by_root[root]
+                for key in state.keys:
+                    if self._keys.get(key) == pending.incident_id:
+                        del self._keys[key]
                 if self.limits.remembered_ids:
-                    self._released[pending.incident_id] = _Released(
-                        state.body["root_process_instance_id"], state.close_at, pending.version)
+                    self._released[pending.incident_id] = _Released(root, state.close_at, pending.version)
+                    self._released_by_root[root] = pending.incident_id
                     while len(self._released) > self.limits.remembered_ids:
-                        self._released.popitem(last=False)
+                        old_id, old = self._released.popitem(last=False)
+                        if self._released_by_root.get(old.root_process_instance_id) == old_id:
+                            del self._released_by_root[old.root_process_instance_id]
                 self._counters["incidents_released"] += 1
             return
         if state.acked_identity is not None and _identity(pending) == state.acked_identity:
@@ -711,7 +1273,17 @@ class IncidentBuilder:
         candidates = [state.detected_at, *(t for t in (state.last_updated_at, watermark) if t is not None)]
         updated_at = max(candidates)
         version = state.acked_version + 1
-        document = self._validate(state.body, version=version, status=status, updated_at=updated_at)
+        body: Mapping[str, Any] = state.body
+        draft = None
+        if state.stale:         # evidence was added since the body was built: rebuild it from the snapshot, once per version
+            draft = self._build(state.snapshot)
+            body = MappingProxyType({**draft.body, "incident_id": state.incident_id,
+                                     "related_incident_ids": list(state.related)})
+        document = self._validate(body, version=version, status=status, updated_at=updated_at)
+        if draft is not None:
+            state.body, state.stale = body, False
+            self._counters["connections_omitted"] += max(0, draft.omitted_connections - state.omitted)
+            state.omitted = draft.omitted_connections
         content = {k: v for k, v in document.items() if k not in ("incident_version", "updated_at_utc")}
         fingerprint = hashlib.sha256(_canonical(content)).hexdigest()
         if fingerprint == state.acked_fingerprint:
@@ -782,17 +1354,28 @@ class IncidentBuilder:
         self._preflight(draft.body, observed, match.matched_at)
         return draft
 
-    def _collect(self, graph: ProcessGraph, match: EngineMatch) -> tuple[_Snapshot, list[HostEvent]]:
+    def _collect(self, graph: ProcessGraph, match: EngineMatch, *, known: Mapping[str, HostEvent] | None = None,
+                 context_only: bool = False,
+                 droppable: Callable[[HostEvent], bool] | None = None) -> tuple[_Snapshot, list[HostEvent]]:
         """Everything the build needs from the graph and from ``match``, copied (see ``_Snapshot``). Also returns the
         observed (original) evidence events, aligned with ``snapshot.chosen``, for the faithfulness check; they are
-        not retained."""
+        not retained.
+
+        ``known`` maps event ids to the copies an incident already retains: an event that is already there must AGREE
+        with the newly supplied one (``events_agree``; a contradiction is refused) and the retained copy is reused
+        instead of copying it again. ``context_only`` is the cheap collection for a repeat: the bound events, their
+        processes and the chains to the processes already included, no descendants and no neighbourhood events. Events
+        that are new to the incident are checked here for publication (a repeat is merged without a full rebuild, so
+        its admission cannot wait for one). ``droppable`` (repeats only) says that a new event could not be kept anyway
+        (the pool is full and nothing it could displace is left): it is counted as dropped and not copied or checked, so a
+        storm does not pay for evidence that is thrown away."""
         rule = match.rule
         bound = self._bound_events(match, validate=True)
         if len(bound) > MAX_EVIDENCE:
             raise _Unrepresentable(f"{len(bound)} bound events exceed the incident's {MAX_EVIDENCE}")
         matched_ids = {e.event_id for e in bound}
         try:
-            check_match_consistency(match)
+            check_match_consistency(match, self._engine_limits)
         except ValueError as exc:
             raise _Unrepresentable(str(exc)) from exc
 
@@ -820,7 +1403,7 @@ class IncidentBuilder:
                 nodes[node.process_instance_id] = node
                 order.append(node.process_instance_id)
         path_set = set(order)                      # root, bound processes and the chains between them
-        depth = rule.context.max_descendant_depth
+        depth = 0 if context_only else rule.context.max_descendant_depth
         if depth:
             for pid in bound_pids:
                 for kid in graph.descendants(pid, max_depth=depth, since=low):
@@ -833,7 +1416,7 @@ class IncidentBuilder:
         path_set &= set(order)
 
         # evidence selection (pure over the cached events)
-        cached = graph.events_for(order, _ALL_TYPES)
+        cached = [] if context_only else graph.events_for(order, _ALL_TYPES)
         rank = {e.event_id: i for i, e in enumerate(cached)}
         for i, event in enumerate(bound):
             rank.setdefault(event.event_id, len(cached) + i)
@@ -857,6 +1440,14 @@ class IncidentBuilder:
         dropped_events = max(0, len(context) - room)
         chosen = bound + context[:room]
         chosen.sort(key=lambda e: (parse_utc(e.timestamp_utc), rank[e.event_id]))
+        skipped_new = 0
+        if droppable is not None:
+            skipped = [e for e in chosen if (known is None or e.event_id not in known) and droppable(e)]
+            if skipped:
+                gone = {e.event_id for e in skipped}
+                chosen = [e for e in chosen if e.event_id not in gone]
+                dropped_events += len(skipped)
+                skipped_new = len(skipped)
 
         # what the lineage and ancestry checks read about the parent of each process on the path
         parent_lookups: dict[str, GraphNode | None] = {}
@@ -866,31 +1457,62 @@ class IncidentBuilder:
                 parent_lookups[parent_id] = graph.get(parent_id)
 
         # isolate: nothing below aliases the graph, the cache, or the caller's match and events
+        copies: dict[str, HostEvent] = {}
         try:
-            copies = {e.event_id: e.model_copy(deep=True) for e in chosen}
+            for e in chosen:
+                prior = known.get(e.event_id) if known else None
+                if prior is None:
+                    if context_only:
+                        self._admit_event(e)
+                    copies[e.event_id] = e.model_copy(deep=True)
+                elif events_agree(prior, e):
+                    copies[e.event_id] = prior
+                else:
+                    self._check_publishable(e)             # an unpublishable event keeps its own reason
+                    raise _Unrepresentable(f"event {e.event_id} differs from the retained evidence of the incident; "
+                                           "one event id is one event")
         except MemoryError:
+            raise
+        except _Unrepresentable:
             raise
         except Exception as exc:  # noqa: BLE001 - an event that cannot be copied cannot be retained faithfully
             raise _Unserializable(f"an evidence event cannot be copied: {type(exc).__name__}: {exc!r}") from exc
-        isolated = replace(match, bindings=dict(match.bindings), process_by_step=dict(match.process_by_step),
-                           events={step: copies[event.event_id] for step, event in match.events.items()})
+        if context_only:
+            matches: tuple[EngineMatch, ...] = ()       # a repeat is not a rule match: only its events and processes join
+        else:
+            matches = (replace(match, bindings=dict(match.bindings), process_by_step=dict(match.process_by_step),
+                               events={step: copies[event.event_id] for step, event in match.events.items()}),)
         snapshot = _Snapshot(
-            matches=(isolated,), order=tuple(order), bound_pids=tuple(bound_pids), protected=frozenset(protected),
+            matches=matches, order=tuple(order), bound_pids=tuple(bound_pids), protected=frozenset(protected),
             path=frozenset(path_set),
             nodes=MappingProxyType({pid: _reduced(nodes[pid]) for pid in order}),
             parents=MappingProxyType({pid: None if node is None else _reduced(node) for pid, node in parent_lookups.items()}),
             chosen=tuple(copies[e.event_id] for e in chosen), matched_ids=frozenset(matched_ids),
-            dropped_nodes=dropped_nodes, dropped_events=dropped_events)
+            dropped_nodes=dropped_nodes, dropped_events=dropped_events, origins=("fresh",), skipped=skipped_new)
         return snapshot, chosen
 
+    def _admit_event(self, event: HostEvent) -> None:
+        """Admission of one event a repeat brings: it must survive the publication path as observed and satisfy the
+        event schema (the whole-document check a fresh match gets cannot run for every repeat)."""
+        self._check_publishable(event)
+        try:
+            dumped = event.model_dump(mode="json", exclude_none=True)
+        except ValueError as exc:
+            raise _Unserializable(f"event {event.event_id!r} cannot be serialized: {type(exc).__name__}: {exc!r}") from exc
+        problems = _event_schema_problems(_canonical(dumped))
+        if problems:
+            raise _Unrepresentable(f"an evidence event violates host_event.schema.json: {problems[0]!r}")
+
     def _build(self, snap: _Snapshot) -> _Draft:
-        """The incident body from a snapshot alone (no graph, no caller objects). A4b-A builds exactly one match;
-        the interface takes a sequence so that merging can use it, and refuses more than one until then."""
-        if len(snap.matches) != 1:
-            raise IncidentBuilderError("merging several matches into one incident is not available yet (A4b)")
-        match = snap.matches[0]
-        rule = match.rule
-        bound = self._bound_events(match)
+        """The incident body from a snapshot alone (no graph, no caller objects), over every rule match it holds.
+        Everything derived (gaps, relationships, confidence, header) is recomputed from the snapshot, so a rebuild after
+        a merge carries no accumulated state."""
+        matches = snap.matches
+        if not matches:
+            raise IncidentBuilderError("an incident needs at least one rule match")
+        match = matches[0]
+        bounds = [self._bound_events(m) for m in matches]
+        bound = list({e.event_id: e for group in bounds for e in group}.values())
         matched_ids = snap.matched_ids
         root_id = match.root_process_instance_id
         bound_pids = list(snap.bound_pids)
@@ -911,9 +1533,15 @@ class IncidentBuilder:
 
         gaps = _Gaps()
         connections, omitted = self._connections(chosen, gaps)
-        self._ancestry_gaps(snap.parents, match, order, nodes, path_set, bound, gaps)
+        self._ancestry_gaps(snap.parents, match, order, nodes, path_set, bound, gaps)     # every match shares the root
         relationships, contradicted = self._relationships(order, nodes, chosen, by_process, path_set, gaps)
-        lineage_unestablished = self._required_lineage(match, relationships, contradicted, gaps)
+        lineage_unestablished = False
+        for m in matches:
+            lineage_unestablished |= self._required_lineage(m, relationships, contradicted, gaps)
+        for m, origin in zip(matches, snap.origins or ("fresh",) * len(matches), strict=True):
+            if origin == "orphan":
+                gaps.add("OTHER", f"{m.rule.id} was detected again while its earlier detection was no longer available "
+                         "(released, refused or dropped); this detection was promoted on its own metadata", [m.rule.id])
         # A placeholder or fallback identity anywhere in the incident caps confidence at medium (docs/07 section 2.8,
         # docs/02 section 1), not only on the matched path.
         for event in chosen:
@@ -937,35 +1565,43 @@ class IncidentBuilder:
             gaps.add("FILE_READ_NOT_OBSERVABLE_ON_WINDOWS",
                      "file reads are not observable on Windows with the NEXUS Sysmon profiles; only file creation and "
                      "deletion are reported", file_events)
+        # After a merge the dropped counts are lower bounds (an event dropped earlier may have come back), so they are
+        # not published: the message states the cap and nothing it cannot know.
         if dropped_nodes:
             gaps.add("PROCESS_SET_TRUNCATED",
-                     f"{dropped_nodes} related process(es) not included: an incident holds {MAX_PROCESS_NODES}")
+                     (f"some related processes are not included: an incident holds {MAX_PROCESS_NODES}" if snap.inexact else
+                      f"{dropped_nodes} related process(es) not included: an incident holds {MAX_PROCESS_NODES}"))
         if dropped_events:
             gaps.add("EVIDENCE_TRUNCATED",
-                     f"{dropped_events} context event(s) not included: an incident holds {MAX_EVIDENCE} events")
-        unwitnessed = self._unwitnessed_values(match, bound)
-        if unwitnessed and match.distinct_count - unwitnessed < rule.threshold.min_distinct:
-            # Truncation may cut witnesses of counted values, but the engine's startup check keeps at least
-            # min_distinct of them. Fewer cannot prove the threshold: an invalid detection, never a low-confidence one.
-            raise _Unrepresentable(f"bound events cover {match.distinct_count - unwitnessed} values of "
-                                   f"{rule.threshold.distinct_field}, fewer than min_distinct={rule.threshold.min_distinct}: "
-                                   "the threshold is not established")
-        if unwitnessed:
-            gaps.add("EVIDENCE_TRUNCATED",
-                     f"{unwitnessed} of the {match.distinct_count} counted values of {rule.threshold.distinct_field} have "
-                     f"no witness here: the engine bound {len(bound)} events (max_threshold_bindings="
-                     f"{self._engine_binding_cap})", [rule.id])
+                     (f"some context events are not included: an incident holds {MAX_EVIDENCE} events" if snap.inexact else
+                      f"{dropped_events} context event(s) not included: an incident holds {MAX_EVIDENCE} events"))
+        unwitnessed_total = 0
+        for m, group in zip(matches, bounds, strict=True):
+            unwitnessed = self._unwitnessed_values(m, group)
+            if unwitnessed and m.distinct_count - unwitnessed < m.rule.threshold.min_distinct:
+                # Truncation may cut witnesses of counted values, but the engine's startup check keeps at least
+                # min_distinct of them. Fewer cannot prove the threshold: an invalid detection, never a low-confidence one.
+                raise _Unrepresentable(f"bound events cover {m.distinct_count - unwitnessed} values of "
+                                       f"{m.rule.threshold.distinct_field}, fewer than min_distinct="
+                                       f"{m.rule.threshold.min_distinct}: the threshold is not established")
+            if unwitnessed:
+                gaps.add("EVIDENCE_TRUNCATED",
+                         f"{unwitnessed} of the {m.distinct_count} counted values of {m.rule.threshold.distinct_field} "
+                         f"have no witness here: the engine bound {len(group)} events (max_threshold_bindings="
+                         f"{self._engine_binding_cap})", [m.rule.id])
+            unwitnessed_total += unwitnessed
+        top = max(matches, key=lambda m: _SEVERITY_RANK[m.rule.severity])   # first arrival wins a tie
 
         body: dict[str, Any] = {
             "schema_version": "1.0",
             "endpoint_id": self.endpoint_id,
             "os": self.os,
-            "detected_at_utc": format_utc(match.matched_at),
-            "severity": rule.severity,
+            "detected_at_utc": format_utc(min(m.matched_at for m in matches)),
+            "severity": top.rule.severity,
             "confidence": "low" if lineage_unestablished else "medium" if gaps.lowers_confidence else "high",
-            "title": rule.title[:200],
-            "rule_matches": [match.to_contract().model_dump(mode="json", exclude_none=True)],
-            "technique_ids": list(dict.fromkeys(rule.technique_ids)),
+            "title": top.rule.title[:200],
+            "rule_matches": [m.to_contract().model_dump(mode="json", exclude_none=True) for m in matches],
+            "technique_ids": list(dict.fromkeys(t for m in matches for t in m.rule.technique_ids)),
             "root_process_instance_id": root_id,
             "process_nodes": [self._node(nodes[pid], "root" if pid == root_id else
                                          "matched" if pid in bound_pids else "context") for pid in order],
@@ -973,14 +1609,14 @@ class IncidentBuilder:
             "evidence": evidence,
             "connections": connections,
             "gaps": gaps.items,
-            "local_response": self._local_response(match),
+            "local_response": self._local_response(matches),
             "related_incident_ids": [],
         }
         if self._agent_version is not None:
             body["agent_version"] = self._agent_version
-        close_at = match.matched_at + timedelta(seconds=rule.context.incident_window_seconds)
-        return _Draft(match, body, match.matched_at, close_at, bool(dropped_events), bool(dropped_nodes), omitted,
-                      bool(unwitnessed), snap)
+        close_at = max(m.matched_at + timedelta(seconds=m.rule.context.incident_window_seconds) for m in matches)
+        return _Draft(matches[-1], body, min(m.matched_at for m in matches), close_at, bool(dropped_events),
+                      bool(dropped_nodes), omitted, bool(unwitnessed_total), snap)
 
     @staticmethod
     def _check_publishable(event: HostEvent) -> None:
@@ -1343,13 +1979,41 @@ class IncidentBuilder:
             placeholder=node.placeholder, role=role).model_dump(mode="json", exclude_none=True)
 
     @staticmethod
-    def _local_response(match: EngineMatch) -> dict[str, Any]:
-        response = match.rule.response
-        if response is None:
+    def _candidates(matches: Iterable[EngineMatch]) -> tuple[ResponseCandidate, ...]:
+        """Every response the matches asked for, in arrival order, one per (rule, action, target)."""
+        seen: dict[tuple, ResponseCandidate] = {}
+        for m in matches:
+            response = m.rule.response
+            if response is None:
+                continue
+            seen.setdefault((m.rule.id, response.action, m.response_target_process_id),
+                            ResponseCandidate(m.rule.id, response.action, m.response_target_process_id,
+                                              m.trigger_event_id, m.matched_at))
+        return tuple(seen.values())
+
+    @staticmethod
+    def _local_response(matches: Iterable[EngineMatch]) -> dict[str, Any]:
+        """The response section. It never claims an outcome and never picks among targets: with one distinct
+        (action, target) it names it as A4a did; with several it names NONE and lists the candidates, so that nothing can
+        read a first-arrival target as authority (the gate, A6, must refuse an ambiguous target)."""
+        candidates = IncidentBuilder._candidates(matches)
+        if not candidates:
             return {"action": "none", "status": "not_requested"}
-        out = {"action": response.action, "status": "not_requested",
-               "detail": f"rule {match.rule.id} requests {response.action}; not submitted: A4a has no response gate "
-                         "(A6), nothing was executed or evaluated"}
-        if match.response_target_process_id is not None:
-            out["target_process_instance_id"] = match.response_target_process_id
-        return out
+        distinct = {(c.action, c.target_process_instance_id) for c in candidates}
+        if len(distinct) == 1:
+            action, target = next(iter(distinct))
+            rules = list(dict.fromkeys(c.rule_id for c in candidates))
+            who = f"rule {rules[0]} requests" if len(rules) == 1 else f"rules {', '.join(rules)} request"
+            out: dict[str, Any] = {
+                "action": action, "status": "not_requested",
+                "detail": f"{who} {action}; not submitted: A4a has no response gate (A6), nothing was executed or evaluated"}
+            if target is not None:
+                out["target_process_instance_id"] = target
+            return out
+        listed = "; ".join(f"{c.rule_id} -> {c.target_process_instance_id or 'no target'}"
+                           for c in candidates[:_MAX_LISTED_CANDIDATES])
+        more = len(candidates) - _MAX_LISTED_CANDIDATES
+        return {"action": "none", "status": "not_requested",
+                "detail": f"{len(distinct)} different response targets were requested ({listed}"
+                          f"{f'; {more} more' if more > 0 else ''}); no target is named, nothing was submitted, evaluated or "
+                          "executed, and a response must not be derived from this incident (ambiguous target)"}
