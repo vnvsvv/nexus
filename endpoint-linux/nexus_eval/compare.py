@@ -91,10 +91,15 @@ def timing(
 
 
 def run_supported(run: Run, evidence: Evidence) -> bool:
+    return bool(rule_anchors(run, evidence))
+
+
+def rule_anchors(run: Run, evidence: Evidence) -> set[int]:
+    """Indexes of the incident's rule matches that each associate the run."""
     incident = evidence.incident
     manifest = run.manifest
     if incident.os != "linux" or manifest.endpoint_id != incident.endpoint_id:
-        return False
+        return set()
     assignments = {
         row["manifest_step"]: row["process_instance_id"]
         for row in match_processes(run, evidence)
@@ -102,95 +107,106 @@ def run_supported(run: Run, evidence: Evidence) -> bool:
     }
     scenario_rule = SINGLE_PROCESS_SCENARIOS.get(manifest.scenario)
     if scenario_rule is not None:
-        return any(
-            single_process_run_supported(run, evidence, assignments, rule)
-            for rule in incident.rule_matches
+        return {
+            position
+            for position, rule in enumerate(incident.rule_matches)
             if rule.rule_id == scenario_rule
-        )
-    for rule in incident.rule_matches:
-        anchors = []
-        steps = rule_steps().get((rule.rule_id, rule.rule_version), {})
-        for name, ref in rule.bindings.items():
-            item = evidence.items.get(ref)
-            if not item or item.role != "matched":
+            and single_process_run_supported(run, evidence, assignments, rule)
+        }
+    return {
+        position
+        for position, rule in enumerate(incident.rule_matches)
+        if sequence_rule_supported(run, evidence, assignments, rule)
+    }
+
+
+def sequence_rule_supported(
+    run: Run, evidence: Evidence, assignments: dict[int, str], rule: RuleMatch
+) -> bool:
+    manifest = run.manifest
+    anchors = []
+    steps = rule_steps().get((rule.rule_id, rule.rule_version), {})
+    for name, ref in rule.bindings.items():
+        item = evidence.items.get(ref)
+        if not item or item.role != "matched":
+            continue
+        event = item.event
+        if (
+            inferred_identity(event)
+            or name not in steps
+            or event.event_type != steps[name].event_type
+            or utc(event.timestamp_utc) > utc(rule.matched_at_utc)
+            or any(
+                check_predicate(predicate, event) is not True
+                for predicate in steps[name].where
+            )
+            or event.process_instance_id in evidence.conflicted_processes
+        ):
+            continue
+        for index, expected in run.processes.items():
+            if assignments.get(index) != event.process_instance_id:
                 continue
-            event = item.event
+            if event.pid != expected.pid or event.binary not in expected.binaries:
+                continue
+            lo, hi = manifest.bounds(expected)
+            moment = utc(event.timestamp_utc)
+            lead = timedelta()
+            if expected.observed_at_utc:
+                lo = utc(expected.observed_at_utc)
+                if event.event_type == "process_start":
+                    lead = INTERPRETER_LEAD
+            start = (
+                utc(event.process_start_time_utc)
+                if event.process_start_time_utc
+                else None
+            )
             if (
-                inferred_identity(event)
-                or name not in steps
-                or event.event_type != steps[name].event_type
-                or utc(event.timestamp_utc) > utc(rule.matched_at_utc)
-                or any(
-                    check_predicate(predicate, event) is not True
-                    for predicate in steps[name].where
-                )
-                or event.process_instance_id in evidence.conflicted_processes
+                lo - moment <= lead
+                and moment <= hi
+                and timing(run, expected, start, None, [event]) == "supported"
+            ):
+                anchors.append((index, event))
+    # Three distinct, uniquely timed bindings can associate a run even
+    # when the incident's claims about their relationships are wrong.
+    if len({index for index, _ in anchors}) >= 3:
+        return True
+    for child, event in anchors:
+        parent_pid = run.processes[child].parent_pid
+        if not parent_pid or (
+            event.ppid is not None and event.ppid > 0 and event.ppid != parent_pid
+        ):
+            continue
+        for other, anchor in anchors:
+            if (
+                child == other
+                or event.process_instance_id == anchor.process_instance_id
             ):
                 continue
-            for index, expected in run.processes.items():
-                if assignments.get(index) != event.process_instance_id:
-                    continue
-                if event.pid != expected.pid or event.binary not in expected.binaries:
-                    continue
-                lo, hi = manifest.bounds(expected)
-                moment = utc(event.timestamp_utc)
-                lead = timedelta()
-                if expected.observed_at_utc:
-                    lo = utc(expected.observed_at_utc)
-                    if event.event_type == "process_start":
-                        lead = INTERPRETER_LEAD
-                start = (
-                    utc(event.process_start_time_utc)
-                    if event.process_start_time_utc
-                    else None
+            if run.parent_observations(child) == [other] and (
+                event.parent_process_instance_id == anchor.process_instance_id
+                or (
+                    event.parent_process_instance_id is None
+                    and event.ppid == anchor.pid
                 )
-                if (
-                    lo - moment <= lead
-                    and moment <= hi
-                    and timing(run, expected, start, None, [event]) == "supported"
-                ):
-                    anchors.append((index, event))
-        # Three distinct, uniquely timed bindings can associate a run even
-        # when the incident's claims about their relationships are wrong.
-        if len({index for index, _ in anchors}) >= 3:
-            return True
-        for child, event in anchors:
-            parent_pid = run.processes[child].parent_pid
-            if not parent_pid or (
-                event.ppid is not None and event.ppid > 0 and event.ppid != parent_pid
+            ):
+                return True
+            parents = run.parent_observations(child)
+            if len(parents) != 1 or parents != run.parent_observations(other):
+                continue
+            shared = assignments.get(parents[0])
+            if (
+                not shared
+                or event.parent_process_instance_id not in (None, shared)
+                or anchor.parent_process_instance_id not in (None, shared)
             ):
                 continue
-            for other, anchor in anchors:
-                if (
-                    child == other
-                    or event.process_instance_id == anchor.process_instance_id
-                ):
-                    continue
-                if run.parent_observations(child) == [other] and (
-                    event.parent_process_instance_id == anchor.process_instance_id
-                    or (
-                        event.parent_process_instance_id is None
-                        and event.ppid == anchor.pid
-                    )
-                ):
-                    return True
-                parents = run.parent_observations(child)
-                if len(parents) != 1 or parents != run.parent_observations(other):
-                    continue
-                shared = assignments.get(parents[0])
-                if (
-                    not shared
-                    or event.parent_process_instance_id not in (None, shared)
-                    or anchor.parent_process_instance_id not in (None, shared)
-                ):
-                    continue
-                if (
-                    event.parent_process_instance_id
-                    == anchor.parent_process_instance_id
-                    == shared
-                    or event.ppid == anchor.ppid == parent_pid
-                ):
-                    return True
+            if (
+                event.parent_process_instance_id
+                == anchor.parent_process_instance_id
+                == shared
+                or event.ppid == anchor.ppid == parent_pid
+            ):
+                return True
     return False
 
 
