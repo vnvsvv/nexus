@@ -919,7 +919,8 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
 `versions_acked`, `acks_duplicate`, `acks_rejected`, `build_errors`, `matches_unrepresentable`,
 `matches_unserializable`, `matches_dropped_capacity`, `repeats_unsupported`, `evidence_truncated`, `nodes_truncated`, `connections_omitted`,
 `threshold_values_unwitnessed`, `ids_redrawn`. `state_sizes()` and `state_bounds()` report incidents and pending
-versions.
+versions; `retained_sizes()` and `retained_bounds()` (A4b-A) additionally report snapshots, snapshot nodes, parent
+lookups, snapshot events, retained matches and tombstones.
 
 ### Measured cost (synthetic)
 One Windows machine, Python 3.13, events shaped like the Linux adapter's: an incident with 200 evidence events retains
@@ -927,6 +928,23 @@ about 285 KiB of builder state (its document is 155 KiB of JSON), so the 64-inci
 one such version (Pydantic and JSON Schema validation) took 34 to 64 ms. Admitting one such match took 44 to 59 ms,
 almost all of it the same validation; the encoding and faithfulness checks added a few milliseconds, within the
 run-to-run noise. Whole-agent memory must still be measured in A8.
+
+### Retained snapshot (A4b-A foundation, no behaviour change)
+Each retained incident also keeps a detached `_Snapshot` of what its build read from the process graph: reduced copies
+of at most 50 nodes and of the parent lookups on the matched path (the lists that grow with a process's activity are
+emptied), at most 200 deep-copied evidence events, and the match rebuilt over those copies. It aliases neither the
+graph nor the caller's objects, is released with the incident, and is not used by A4a (the document is built from it
+once, at admission; a later A4b build can use it without the graph). `released` incidents leave a tombstone (root,
+close time, last version) in the same bounded horizon as the remembered ids. `retained_sizes()` and `retained_bounds()`
+report the counts; `state_sizes()` is unchanged.
+**Measured cost (synthetic, Python 3.13 on Windows, tracemalloc after gc, median of 3 runs):** the snapshot roughly
+doubles what an incident retains: a 6-event NX-LIN-001 incident 15.4 KiB -> 30.6 KiB, a 15-port threshold incident
+35.6 KiB -> 75.6 KiB, a maximum-size incident (200 events, 50 nodes) 267 KiB -> 656 KiB. Scaled to the 64-incident
+bound that is about 16.7 MiB -> 41.0 MiB for the measured workload. These are workload measurements, not a proven
+absolute memory bound, and whole-agent memory must still be measured during A8 integration.
+The overhead is accepted provisionally for A4b-A. It is the price of a graph-free rebuild; the possible duplication
+between the stored body and the snapshot is to be reconsidered in A4b-B. Any reduction must never compromise snapshot
+isolation, evidence fidelity or admission-time validation.
 
 ### Known limitations of A4a
 * **No process is treated as known to have no parent.** Neither the contract nor the Linux adapter has a field that
@@ -946,8 +964,9 @@ run-to-run noise. Whole-agent memory must still be measured in A8.
 * An incident whose build fails at every `flush()` (not expected after admission) keeps its capacity slot.
 * Every fresh match is its own incident: two rules under one root, or a re-detection, give separate incidents (A4b).
 * `SuppressedMatch` evidence is not added anywhere: strict mode refuses the result, non-strict mode counts
-  `repeats_unsupported`. Orphan repeats are unresolved (A4b). A `SuppressedMatch` carries no `distinct_count`, so A4b
-  cannot apply the threshold witness check to repeats without more engine metadata.
+  `repeats_unsupported`. Orphan repeats are unresolved (A4b). The engine now attaches the complete `EngineMatch` of the
+  repeat as `SuppressedMatch.match` (counting process, `distinct_count`, response target, placeholders; it must
+  describe the same detection as the outer fields). The builder does not read it yet.
 * Nothing is added after the match: later children, exits and connections of the process set are not attached (A4b).
 * No persistence, outbox, delivery or restart handling (A5), no response gate (A6).
 * The NX-LIN-001 incident fixture (`contracts/fixtures/incident_linux_l1.json`) does not follow from the events it

@@ -19,6 +19,15 @@ What A4a does NOT do (do not wire it into a live agent)
       submitted.
     * The class is deliberately not re-exported from the package: import it from ``nexus_endpoint_core.incident``.
 
+Foundations for A4b (A4b-A, no change in what is published)
+    * ``_prepare`` is ``_collect`` (the only code that reads the process graph and the caller's objects; it copies what
+      the build needs into a ``_Snapshot``) followed by ``_build`` (the body from the snapshot alone, taking a sequence
+      of matches but refusing more than one until merging exists) and the unchanged ``_preflight``. The snapshot is
+      retained with the incident; nothing in A4a reads it again.
+    * ``EngineResult.suppressed`` entries now carry ``.match``, the complete ``EngineMatch`` of the repeat. A4a still
+      refuses (strict) or counts (non-strict) every suppressed match and does not read it.
+    * Released incidents leave a bounded tombstone ``(root, close time, last version)``.
+
 Publishing protocol (frozen versions)
     * ``flush()`` returns, per incident, the existing pending version unchanged, or freezes a new one when the
       content changed since the last acknowledged version. A ``PendingVersion`` is immutable: its ``document`` is
@@ -187,7 +196,7 @@ import re
 import secrets
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import Any, Final, Literal
@@ -335,6 +344,7 @@ class _State:
     acked_fingerprint: str | None = None
     acked_identity: tuple | None = None  # (status, fingerprint, sha256 of the bytes): recognises a duplicate ack
     last_updated_at: datetime | None = None
+    snapshot: _Snapshot | None = None    # A4b-A: what a later rebuild needs, detached from the graph (not used by A4a)
 
 
 def _identity(pending: PendingVersion) -> tuple:
@@ -354,6 +364,44 @@ class _Draft:
     truncated_nodes: bool
     omitted_connections: int
     unwitnessed: bool
+    snapshot: _Snapshot
+
+
+@dataclass(frozen=True, eq=False)
+class _Snapshot:
+    """Everything the build of an incident needs from the process graph, detached from it (A4b-A foundation).
+
+    Nothing here aliases the graph or an object the caller owns: nodes are reduced copies (their event-id lists and
+    children are emptied, so a long-lived process cannot make the snapshot large), events are deep copies, and the
+    match is rebuilt over those copies. Later graph updates, ``gc``, placeholder resolution or mutation of the
+    caller's events cannot change it. It is read-only by convention (the dataclass is frozen, the mappings are
+    read-only views, the copied events and nodes are private to the builder).
+
+    Bounds: at most ``MAX_PROCESS_NODES`` nodes in ``nodes`` and ``MAX_PROCESS_NODES`` in ``parents`` (one lookup per
+    process on the matched path), ``MAX_EVIDENCE`` events in ``chosen``, one match in A4b-A (the build interface takes a
+    sequence, merging is not enabled). ``dropped_nodes`` and ``dropped_events`` are counts, not objects."""
+
+    matches: tuple[EngineMatch, ...]           # isolated copies: events are the copies in ``chosen``
+    order: tuple[str, ...]                     # published process order, at most MAX_PROCESS_NODES
+    bound_pids: tuple[str, ...]
+    protected: frozenset[str]                  # root and bound processes: never dropped
+    path: frozenset[str]                       # root, bound processes and the chains between them (within ``order``)
+    nodes: Mapping[str, GraphNode]             # reduced copies of the processes in ``order``
+    parents: Mapping[str, GraphNode | None]    # the graph's answer for the parent of each process on the path (None: absent)
+    chosen: tuple[HostEvent, ...]              # evidence events in published order (deep copies), at most MAX_EVIDENCE
+    matched_ids: frozenset[str]
+    dropped_nodes: int
+    dropped_events: int
+
+
+@dataclass(frozen=True)
+class _Released:
+    """What is remembered of a released incident (bounded by ``IncidentLimits.remembered_ids``): enough to find the
+    predecessor of a later incident of the same root in A4b. A4b-A only records it."""
+
+    root_process_instance_id: str
+    close_at: datetime
+    last_version: int
 
 
 @dataclass
@@ -369,6 +417,12 @@ class _Gaps:
             self._seen.add(key)
             self.items.append({"code": code, "message": message, "related": related})
         self.lowers_confidence |= on_path
+
+
+def _reduced(node: GraphNode) -> GraphNode:
+    """A private copy of a graph node for a snapshot: every field the build reads, none of the lists that grow with a
+    process's activity (cached event ids, children, rule hits), which stay empty."""
+    return replace(node, children=set(), file_events=[], network_events=[], dns_events=[], rule_hits=[])
 
 
 def _first_error(exc: ValidationError) -> str:
@@ -452,7 +506,7 @@ class IncidentBuilder:
         self._agent_version = agent_version
         self._check_capacity(engine.enabled_rules)
         self._incidents: dict[str, _State] = {}     # insertion order = creation order
-        self._released: OrderedDict[str, None] = OrderedDict()   # the last ``remembered_ids`` released ids
+        self._released: OrderedDict[str, _Released] = OrderedDict()   # the last ``remembered_ids`` released ids
         self._newest: datetime | None = None
         self._counters = {f.name: 0 for f in fields(BuilderStats)}
 
@@ -466,6 +520,21 @@ class IncidentBuilder:
 
     def state_bounds(self) -> Mapping[str, int]:
         return MappingProxyType({"incidents": self.limits.max_incidents, "pending_versions": self.limits.max_incidents})
+
+    def retained_sizes(self) -> Mapping[str, int]:
+        """What the retained snapshots and tombstones hold right now (A4b-A). Separate from ``state_sizes`` so that
+        method keeps returning exactly what A4a documented."""
+        snaps = [state.snapshot for state in self._incidents.values() if state.snapshot is not None]
+        return MappingProxyType({"snapshots": len(snaps), "nodes": sum(len(s.nodes) for s in snaps),
+                                 "parent_lookups": sum(len(s.parents) for s in snaps),
+                                 "events": sum(len(s.chosen) for s in snaps),
+                                 "matches": sum(len(s.matches) for s in snaps), "tombstones": len(self._released)})
+
+    def retained_bounds(self) -> Mapping[str, int]:
+        """The most ``retained_sizes`` can reach with these limits (every retained incident at its contract maximum)."""
+        n = self.limits.max_incidents
+        return MappingProxyType({"snapshots": n, "nodes": n * MAX_PROCESS_NODES, "parent_lookups": n * MAX_PROCESS_NODES,
+                                 "events": n * MAX_EVIDENCE, "matches": n, "tombstones": self.limits.remembered_ids})
 
     def incident_ids(self) -> tuple[str, ...]:
         return tuple(self._incidents)
@@ -519,7 +588,8 @@ class IncidentBuilder:
             taken.add(incident_id)
             # the body passed the serialization preflight in _prepare; the id is ASCII by its pattern and changes nothing
             body = {**draft.body, "incident_id": incident_id}
-            states.append(_State(incident_id, MappingProxyType(body), draft.detected_at, draft.close_at))
+            states.append(_State(incident_id, MappingProxyType(body), draft.detected_at, draft.close_at,
+                                 snapshot=draft.snapshot))
 
         # commit: plain assignments only
         for state, draft in zip(states, accepted):
@@ -608,7 +678,8 @@ class IncidentBuilder:
             if pending.status == "closed" and not state.dirty:
                 del self._incidents[pending.incident_id]
                 if self.limits.remembered_ids:
-                    self._released[pending.incident_id] = None
+                    self._released[pending.incident_id] = _Released(
+                        state.body["root_process_instance_id"], state.close_at, pending.version)
                     while len(self._released) > self.limits.remembered_ids:
                         self._released.popitem(last=False)
                 self._counters["incidents_released"] += 1
@@ -701,16 +772,21 @@ class IncidentBuilder:
 
     # ------------------------------------------------------------------ internals: one match
     def _prepare(self, graph: ProcessGraph, match: EngineMatch) -> _Draft:
+        """One match -> a prepared incident: collect what the graph knows, build the body from that, check admission.
+
+        The two steps are separate so that a later build (A4b) needs no graph: ``_collect`` is the only code that reads
+        the graph and the caller's objects, ``_build`` only reads the snapshot."""
+        snapshot, observed = self._collect(graph, match)
+        draft = self._build(snapshot)
+        self._preflight(draft.body, observed, match.matched_at)
+        return draft
+
+    def _collect(self, graph: ProcessGraph, match: EngineMatch) -> tuple[_Snapshot, list[HostEvent]]:
+        """Everything the build needs from the graph and from ``match``, copied (see ``_Snapshot``). Also returns the
+        observed (original) evidence events, aligned with ``snapshot.chosen``, for the faithfulness check; they are
+        not retained."""
         rule = match.rule
-        bound: list[HostEvent] = []
-        for step, event_id in match.bindings.items():
-            event = match.events.get(step)
-            if event is None or event.event_id != event_id:
-                raise _Unrepresentable(f"binding {step!r} has no bound event")
-            if event.endpoint_id != self.endpoint_id or event.os != self.os:
-                raise _Unrepresentable(f"bound event {event_id} belongs to {event.endpoint_id}/{event.os}")
-            if event_id not in {e.event_id for e in bound}:
-                bound.append(event)
+        bound = self._bound_events(match, validate=True)
         if len(bound) > MAX_EVIDENCE:
             raise _Unrepresentable(f"{len(bound)} bound events exceed the incident's {MAX_EVIDENCE}")
         matched_ids = {e.event_id for e in bound}
@@ -750,7 +826,7 @@ class IncidentBuilder:
         protected_set = set(protected)
         path_set &= set(order)
 
-        # evidence
+        # evidence selection (pure over the cached events)
         cached = graph.events_for(order, _ALL_TYPES)
         rank = {e.event_id: i for i, e in enumerate(cached)}
         for i, event in enumerate(bound):
@@ -768,6 +844,49 @@ class IncidentBuilder:
         dropped_events = max(0, len(context) - room)
         chosen = bound + context[:room]
         chosen.sort(key=lambda e: (parse_utc(e.timestamp_utc), rank[e.event_id]))
+
+        # what the lineage and ancestry checks read about the parent of each process on the path
+        parent_lookups: dict[str, GraphNode | None] = {}
+        for pid in order:
+            parent_id = nodes[pid].parent_process_instance_id
+            if pid in path_set and parent_id is not None and parent_id not in parent_lookups:
+                parent_lookups[parent_id] = graph.get(parent_id)
+
+        # isolate: nothing below aliases the graph, the cache, or the caller's match and events
+        try:
+            copies = {e.event_id: e.model_copy(deep=True) for e in chosen}
+        except MemoryError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - an event that cannot be copied cannot be retained faithfully
+            raise _Unserializable(f"an evidence event cannot be copied: {type(exc).__name__}: {exc!r}") from exc
+        isolated = replace(match, bindings=dict(match.bindings), process_by_step=dict(match.process_by_step),
+                           events={step: copies[event.event_id] for step, event in match.events.items()})
+        snapshot = _Snapshot(
+            matches=(isolated,), order=tuple(order), bound_pids=tuple(bound_pids), protected=frozenset(protected),
+            path=frozenset(path_set),
+            nodes=MappingProxyType({pid: _reduced(nodes[pid]) for pid in order}),
+            parents=MappingProxyType({pid: None if node is None else _reduced(node) for pid, node in parent_lookups.items()}),
+            chosen=tuple(copies[e.event_id] for e in chosen), matched_ids=frozenset(matched_ids),
+            dropped_nodes=dropped_nodes, dropped_events=dropped_events)
+        return snapshot, chosen
+
+    def _build(self, snap: _Snapshot) -> _Draft:
+        """The incident body from a snapshot alone (no graph, no caller objects). A4b-A builds exactly one match;
+        the interface takes a sequence so that merging can use it, and refuses more than one until then."""
+        if len(snap.matches) != 1:
+            raise IncidentBuilderError("merging several matches into one incident is not available yet (A4b)")
+        match = snap.matches[0]
+        rule = match.rule
+        bound = self._bound_events(match)
+        matched_ids = snap.matched_ids
+        root_id = match.root_process_instance_id
+        bound_pids = list(snap.bound_pids)
+        order = list(snap.order)
+        nodes = snap.nodes
+        path_set = set(snap.path)
+        chosen = list(snap.chosen)
+        dropped_nodes, dropped_events = snap.dropped_nodes, snap.dropped_events
+
         try:
             evidence = [{"event_id": e.event_id, "role": "matched" if e.event_id in matched_ids else "context",
                          "event": e.model_dump(mode="json", exclude_none=True)} for e in chosen]
@@ -779,7 +898,7 @@ class IncidentBuilder:
 
         gaps = _Gaps()
         connections, omitted = self._connections(chosen, gaps)
-        self._ancestry_gaps(graph, match, order, nodes, path_set, bound, gaps)
+        self._ancestry_gaps(snap.parents, match, order, nodes, path_set, bound, gaps)
         relationships, contradicted = self._relationships(order, nodes, chosen, by_process, path_set, gaps)
         lineage_unestablished = self._required_lineage(match, relationships, contradicted, gaps)
         # A placeholder or fallback identity anywhere in the incident caps confidence at medium (docs/07 section 2.8,
@@ -846,10 +965,26 @@ class IncidentBuilder:
         }
         if self._agent_version is not None:
             body["agent_version"] = self._agent_version
-        self._preflight(body, chosen, match.matched_at)
         close_at = match.matched_at + timedelta(seconds=rule.context.incident_window_seconds)
         return _Draft(match, body, match.matched_at, close_at, bool(dropped_events), bool(dropped_nodes), omitted,
-                      bool(unwitnessed))
+                      bool(unwitnessed), snap)
+
+    def _bound_events(self, match: EngineMatch, validate: bool = False) -> list[HostEvent]:
+        """The distinct bound events of ``match`` in binding order. ``validate`` checks the match against this builder
+        (every binding has its event, the event belongs to this endpoint and OS)."""
+        bound: list[HostEvent] = []
+        seen: set[str] = set()
+        for step, event_id in match.bindings.items():
+            event = match.events.get(step)
+            if validate:
+                if event is None or event.event_id != event_id:
+                    raise _Unrepresentable(f"binding {step!r} has no bound event")
+                if event.endpoint_id != self.endpoint_id or event.os != self.os:
+                    raise _Unrepresentable(f"bound event {event_id} belongs to {event.endpoint_id}/{event.os}")
+            if event_id not in seen:
+                seen.add(event_id)
+                bound.append(event)
+        return bound
 
     def _preflight(self, body: Mapping[str, Any], chosen: list[HostEvent], detected_at: datetime) -> None:
         """Admission check: the incident must survive the exact publication path (``_validate`` and ``_canonical``),
@@ -964,8 +1099,8 @@ class IncidentBuilder:
         return []
 
     @staticmethod
-    def _ancestry_gaps(graph: ProcessGraph, match: EngineMatch, order: list[str], nodes: Mapping[str, GraphNode],
-                       path: set[str], bound: list[HostEvent], gaps: _Gaps) -> None:
+    def _ancestry_gaps(parents: Mapping[str, GraphNode | None], match: EngineMatch, order: list[str],
+                       nodes: Mapping[str, GraphNode], path: set[str], bound: list[HostEvent], gaps: _Gaps) -> None:
         """Parent gaps for the root, the bound processes and the chains between them (README, "Unresolved ancestry").
         Read right after ``evaluate``: the node keeps only the first reason, so bound events are inspected too."""
         root_id = match.root_process_instance_id
@@ -981,7 +1116,7 @@ class IncidentBuilder:
             reason = node.parent_unresolved or reasons_from_events.get(pid)
             sensor = f" (sensor reported: {reason})" if reason else ""
             parent_id = node.parent_process_instance_id
-            parent = graph.get(parent_id) if parent_id is not None else None
+            parent = parents.get(parent_id) if parent_id is not None else None
             if pid == root_id:
                 if parent_id is None:
                     if reason:
