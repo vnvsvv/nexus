@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nexus_contracts import HostEvent, ProcessNode, Relationship
 from nexus_contracts.models import RuleMatch
@@ -36,6 +36,9 @@ from .inputs import (
     Version,
     utc,
 )
+
+if TYPE_CHECKING:
+    from .records import RecordFile
 
 CORRECT = "VERIFIED_CORRECT"
 INCORRECT = "VERIFIED_INCORRECT"
@@ -221,9 +224,16 @@ def sequence_rule_supported(
 
 
 def single_process_run_supported(
-    run: Run, evidence: Evidence, assignments: dict[int, str], rule: RuleMatch
+    run: Run,
+    evidence: Evidence,
+    assignments: dict[int, str],
+    rule: RuleMatch,
+    witnesses: list[HostEvent] | None = None,
 ) -> bool:
-    witnesses, _ = evidence.single_process_witnesses(rule)
+    """`witnesses`, when given, replaces the rule's published witness set. M7 passes a
+    suppression record's context-role events only (design §6 C3)."""
+    if witnesses is None:
+        witnesses, _ = evidence.single_process_witnesses(rule)
     if not witnesses:
         return False
     owner = next(
@@ -1005,7 +1015,11 @@ def evaluate(
     groups: dict[str, list[Version]],
     source: dict[str, str],
     provenance: str,
+    records: "RecordFile | None" = None,
 ) -> dict[str, Any]:
+    # context.py builds on this module, so it is imported here, not at the top.
+    from .context import apply_context_records, detection_rates
+
     rule_steps()
     evidence_by_identity = {
         (key, version.incident.incident_version): Evidence(version.incident)
@@ -1455,11 +1469,21 @@ def evaluate(
             ),
         )
         results.append(row)
+    apply_context_records(
+        runs,
+        results,
+        groups,
+        [evidence_by_identity[latest_identity[key]] for key in groups],
+        records,
+    )
+    statuses = {row["status"] for row in results}
     report: dict[str, Any] = {
         "report_format_version": "3.0",
         "status": (
             "COMPLETED"
-            if all(row["status"] == "EVALUATED" for row in results)
+            if statuses <= {"EVALUATED"}
+            else "COMPLETED_WITH_CONTEXT_ONLY_RUNS"
+            if statuses <= {"EVALUATED", "CONTEXT_ONLY"}
             else "COMPLETED_WITH_UNRESOLVED_RUNS"
         ),
         "provenance": {"caller_declared": provenance, "acquisition_verified": False},
@@ -1481,8 +1505,11 @@ def evaluate(
             for version in versions
             if (key, version.incident.incident_version) not in scored
         ],
+        "detection_rates": detection_rates(results),
         "limitations": LIMITATIONS,
     }
+    if records is not None:
+        report["suppression_record_input"] = records.summary()
     if incident_links is not None:
         report["incident_links"] = incident_links
     return report

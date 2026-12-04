@@ -40,6 +40,9 @@ def render_summary(report: dict[str, Any]) -> str:
         "",
         f"Incident input **{inline(inputs['name'])}** (SHA-256 `{inputs['sha256']}`).",
         "",
+        *record_input_lines(report),
+        *rate_lines(report["detection_rates"]),
+        "",
         "Precision measures agreement among unique reported claims. Coverage measures how many independently expected relationships were verified. The passing-audit count requires a verified relationship with valid supporting evidence at the relationship level.",
         "",
         "| Scenario | Endpoint | Evaluation | Process recall | Edge precision | Expected-edge coverage | Verified with passing edge audit | Precision lower bound | Root | Evidence audit |",
@@ -123,7 +126,35 @@ def render_summary(report: dict[str, Any]) -> str:
             )
         if run["diagnostics"]:
             lines += ["", f"Diagnostics — {', '.join(run['diagnostics'])}."]
-        if run["status"] == "AMBIGUOUS_INCIDENT":
+        if run["status"] == "CONTEXT_ONLY":
+            context = run["context_incident"]
+            lines += [
+                "",
+                f"Represented only as context in **{inline(context['incident_id'])}** version {context['version']}, "
+                f"tied by {run['context_records']} suppression record(s); no detection credit.",
+            ]
+        if "possible_context_repeat_reason" in run:
+            lines += [
+                "",
+                f"Possible context repeat — {run['possible_context_repeat_reason']}. Not detected; no credit.",
+            ]
+        if "suppression_records" in run:
+            lines += ["", "Suppression records", ""]
+            for record in run["suppression_records"]:
+                version = (
+                    f", incident version {record['incident_version']}"
+                    if "incident_version" in record
+                    else ""
+                )
+                lines.append(
+                    f"- {inline(record['file'])} line {record['line']}, occurrence {inline(record['occurrence_id'])}, "
+                    f"{inline(record['rule_id'])} at {record['matched_at_utc']}{version}."
+                )
+        if "own_repeat_records" in run:
+            lines.append(
+                f"{run['own_repeat_records']} suppression record(s) repeat this run's own detection; informational."
+            )
+        if run["status"] == "AMBIGUOUS_INCIDENT" and run["incident_candidates"]:
             lines += ["", "Candidate incidents", ""]
             for candidate in run["incident_candidates"]:
                 options = ", ".join(
@@ -272,6 +303,40 @@ def render_summary(report: dict[str, Any]) -> str:
         *(f"- {item}" for item in report["limitations"]),
     ]
     return "\n".join(lines) + "\n"
+
+
+def record_input_lines(report: dict[str, Any]) -> list[str]:
+    records = report.get("suppression_record_input")
+    if records is None:
+        return ["Suppression records — not supplied.", ""]
+    failures = (
+        f", {records['recording_failures']} recording failures"
+        if "recording_failures" in records
+        else ", no valid summary line"
+    )
+    state = "complete" if records["records_file_complete"] else "INCOMPLETE"
+    return [
+        f"Suppression records **{inline(records['name'])}** (SHA-256 `{records['sha256']}`) — "
+        f"{records['record_lines']} record lines, {records['occurrences']} occurrences{failures}; {state}.",
+        "",
+    ]
+
+
+def rate_lines(rates: dict[str, Any]) -> list[str]:
+    """Both M13 rates, always together, with the counts (design §6)."""
+    lines = []
+    for label, block in [("Session", rates["session"])] + [
+        (f"Scenario {inline(name)}", block) for name, block in rates["per_scenario"].items()
+    ]:
+        strict = block["detection_rate_context_only_counted_as_not_detected"]
+        excluded = block["detection_rate_context_only_excluded"]
+        lines.append(
+            f"- {label}: detected {metric(strict)}, context-only counted as not detected "
+            f"({strict['label']}); {metric(excluded)} with context-only runs excluded ({excluded['label']}). "
+            f"Context-only runs {block['context_only_runs']}, possible context repeats "
+            f"{block['possible_context_repeat_runs']}, supplied runs {block['supplied_runs']}."
+        )
+    return ["Detection rates", "", *lines]
 
 
 def audit_lines(audit: dict[str, Any]) -> list[str]:

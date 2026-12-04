@@ -27,6 +27,9 @@ PYTHONPATH=endpoint-linux python -m nexus_eval compare \
   --provenance measured
 ```
 
+Add `--suppression-records records.jsonl` only for a lab evaluation run whose Core
+recorder was enabled (see "Context-only runs (M7)").
+
 Use `--provenance synthetic` for test data. The default is `unspecified`.
 `measured` is a caller declaration for inputs from a genuine recorded run.
 Keep the reports with their original inputs when archiving a comparison.
@@ -82,7 +85,7 @@ Keep the reports with their original inputs when archiving a comparison.
 | Code | Meaning |
 |---|---|
 | `0` | Both reports were written. Read their statuses to assess reconstruction and evidence, including missing or ambiguous runs. |
-| `2` | Invalid CLI usage, JSON, canonical incident, manifest, conflicting incident version, or output collision. |
+| `2` | Invalid CLI usage, JSON, canonical incident, manifest, conflicting incident version, invalid or conflicting suppression record, or output collision. |
 | `3` | File access or report writing failed. |
 
 Invalid inputs leave existing reports untouched. Both report bodies are staged
@@ -222,8 +225,13 @@ reported-edge precision is 100%.
 
 Format 3.0 adds enumeration values that a 2.0 consumer switching exhaustively
 would misread: root classification `MIXED` and other-audit status
-`LINKED_NO_RUN_ANCHOR`. Every report carries `"3.0"`. Single-incident results are
-otherwise unchanged; new fields appear only when non-empty.
+`LINKED_NO_RUN_ANCHOR`, run status `CONTEXT_ONLY` (association `CONTEXT_ONLY`) and
+report status `COMPLETED_WITH_CONTEXT_ONLY_RUNS`. Every report carries `"3.0"` and a
+`detection_rates` block. Single-incident results are otherwise unchanged; new fields
+appear only when non-empty. One exception: an unassociated run whose verified process
+has context evidence in a supplied incident now also gets `POSSIBLE_CONTEXT_REPEAT`
+(reason `RECORDS_NOT_SUPPLIED` when no record file is given). Its status and metrics do
+not change.
 
 ### Linked incidents (M7)
 
@@ -316,6 +324,81 @@ manifest therefore changes only A's unverifiable count, by the number of
 excluded edges. `shared_incident_precision` counts each edge of the incident
 once: incorrect if incorrect against any sharing run, otherwise correct if
 correct against one, otherwise unverifiable.
+
+### Context-only runs (M7)
+
+A repeated run that Core added to an existing incident only as context is
+`CONTEXT_ONLY`, never detected and never missed. It needs a **Core suppression
+record**: M7 does not judge whether the engine would have suppressed the run. Core's
+recorder does not exist yet (A4b-B). Until it does, every record in the tests is
+**synthetic**, and with no record file no run can be `CONTEXT_ONLY`.
+
+**Record file.** JSON lines, one record per suppressed match, then one summary line.
+The fields follow design §6:
+- `record_format_version` (`"1.0"` only, for now), `occurrence_id`, `producer` (copied
+  unread), `endpoint_id`, `os`, `rule_id`, `rule_version`;
+- `root_process_instance_id`, `counting_process_instance_id` (required for NX-LIN-002);
+- `trigger_event_id` (one of the bindings), `matched_at_utc` (UTC, milliseconds, `Z`; the
+  latest bound event time);
+- `bindings` and `bound_events` (the full `HostEvent` per step, its `event_id` equal to
+  the binding);
+- `disposition` (`added_as_context`, `truncated`, `refused`, `promoted`), and
+  `incident_id` and `incident_version` (required for `added_as_context`).
+
+A record that breaks any of these, or an `occurrence_id` repeated with different
+content (`CONFLICTING_SUPPRESSION_RECORD`), exits with code 2. Identical repeats count
+once.
+
+**Completeness (provisional until the Core owner confirms the format).** The file is
+complete only if its last line, and no other, is
+`{"kind": "summary", "records": n, "recording_failures": 0}`, with `n` equal to the
+number of record lines (retries included). Records in an incomplete file are still
+used; only the absence of a record is not trusted. The report lists the file under
+`suppression_record_input` (name, SHA-256, record lines, occurrences, completeness,
+failures).
+
+**C1-C5.** A run is `CONTEXT_ONLY` only if a record:
+1. names its endpoint, OS and scenario rule, with disposition `added_as_context` (C1);
+2. names a supplied incident version holding every bound event, as an exact copy, with
+   at least one in the `context` role (C2). That version is the named one if supplied,
+   otherwise the latest later one.
+3. passes today's binding checks (type, predicates, lineage, witness set) as one more
+   rule match, and the run's association test on its **context** events alone (C3);
+
+and the run has no anchor anywhere (C4). Several records may tie one run if they all
+name the same incident (C5). Records placing the run in different incidents
+(`MULTIPLE_CONTEXT_REPRESENTATIONS`), or one record tying two unanchored runs or an
+unanchored and an anchored one (`CONTEXT_RECORD_TIES_MULTIPLE_RUNS`), leave the
+unanchored runs `AMBIGUOUS_INCIDENT`. A record never anchors a run and never changes an
+anchored run. A record tying only a detected run is counted in its
+`own_repeat_records`.
+
+A `CONTEXT_ONLY` row has `detection_credit: false`, `context_incident`,
+`context_records`, `suppression_records` (file, line, occurrence and match details),
+`context_tie` (checked version, context steps, reused matched steps) and root
+`UNVERIFIABLE` with `reason_code: CONTEXT_ONLY_RUN`. Its recall, precision and coverage
+stay N/A. `context_reconstruction` (design §6) is not built yet.
+
+**`POSSIBLE_CONTEXT_REPEAT`.** An unassociated or missing run whose verified process
+has `context` evidence in a supplied incident keeps its status and gets this
+diagnostic, with `possible_context_repeat_reason`:
+- `RECORDS_NOT_SUPPLIED`;
+- `NO_SUPPRESSION_RECORD` (a complete file with no record for that rule and endpoint);
+- `RECORDS_INCOMPLETE`;
+- otherwise the furthest condition any such record reached: `RECORD_NOT_IN_INCIDENT`,
+  then `RECORD_VERSION_LACKS_EVIDENCE`, then `RECORD_NOT_TIED`.
+
+The ordering rule is **provisional** and names the reason only, never a status or
+metric.
+
+**Detection rates (M13).** `detection_rates` gives, for the session and per scenario,
+two rates side by side with their counts:
+- `detection_rate_context_only_counted_as_not_detected`, detected / supplied. This is
+  the strict rate, labelled "recommended official (pending team confirmation)".
+- `detection_rate_context_only_excluded`, detected / (supplied − context-only). This is
+  informational.
+
+Detected means `EVALUATED`. `status_counts` sums to the supplied runs.
 
 ### Evidence integrity
 
