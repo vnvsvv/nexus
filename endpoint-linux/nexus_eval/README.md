@@ -105,12 +105,27 @@ Malformed metadata produces a configuration diagnostic. Neither case writes repo
    start up to one second before that time for the L1 interpreter launch.
    A much older start with an open lifetime needs a contemporaneous event to
    verify the observed identity.
-2. Evaluate the run only when one incident ID maps to one manifest across all
-   supplied versions. Score the highest version if it still has a reliable
-   anchor. Collapse identical submissions of a version and reject conflicting
-   submissions of the same ID and version. Multiple IDs for one run, versions
-   spanning multiple runs, and latest versions with no remaining anchor are
-   ambiguous. Missing association leaves detection status unknown.
+2. Association is computed per rule match: a rule match *anchors* a run when it
+   alone satisfies the checks above. Evaluate the run only when one incident ID
+   anchors it, and score that ID's highest version. Collapse identical
+   submissions of a version and reject conflicting submissions of the same ID and
+   version. Multiple IDs for one run are ambiguous. Missing association leaves
+   detection status unknown.
+   - **Versions (M7).** A later version may *add* anchors. Every anchor of an
+     earlier version must still be present in each later version with the same
+     rule, bound event IDs, bound evidence content, `matched_at_utc`, rule version
+     and anchored runs. Otherwise every run that the incident anchored in any
+     version is `AMBIGUOUS_INCIDENT` with `VERSION_ANCHORS_CHANGED` and a
+     `version_anchor_changes` entry: `ANCHOR_DISAPPEARED` (the rule match is gone),
+     `ANCHOR_REPLACED` (it now anchors other runs, or none) or
+     `ANCHOR_CONTRADICTED` (same bindings, different content). A latest version
+     with no remaining anchor keeps `LATEST_VERSION_HAS_NO_RUN_ANCHOR`. When an
+     incident's versions anchor two or more runs, a run first anchored by a later
+     version carries `ANCHOR_ADDED_IN_LATER_VERSION` and `anchor_added_in_version`.
+   - **Shared incidents (M7).** One incident may anchor several runs when each is
+     anchored by its own rule matches. A rule match anchoring two runs
+     (`RULE_MATCH_ANCHORS_MULTIPLE_RUNS`) or two runs whose anchoring rule matches
+     bind a common process (`RUN_ANCHORS_SHARE_PROCESSES`) stay ambiguous.
 3. Match canonical nodes by PID, exact Linux executable path or explicit
    `invoked_binary` alias, and compatible node or event timing. Use the
    process-start event's PPID to distinguish candidates when available. Missing
@@ -200,6 +215,27 @@ passing relationship-level audit. Incident-wide findings are reported separately
 ambiguous identity and activity outside observed slots. Unrepresented manifest
 links appear in a separate list so missing edges remain visible even when
 reported-edge precision is 100%.
+
+### Shared incidents (M7)
+
+When one incident version is selected for several runs, each run is scored
+separately against its own manifest and gets `SHARED_INCIDENT` and
+`sharing_runs` (manifest names in input order). Recall, coverage and root are
+computed exactly as for a single run. A process verified for two of the runs is
+listed in `shared_processes` with `SHARED_PROCESS`.
+
+Edge precision for run A excludes an edge only when it is `UNVERIFIABLE` against
+A **and** `VERIFIED_CORRECT` against another supplied run sharing the incident.
+Each excluded edge is listed in `edges_attributed_to_other_runs` with every
+justifying manifest (`justified_by`: name, SHA-256, verdict, manifest steps), and
+`edge_precision.excluded_edges` gives their number (absent when zero). Incorrect
+and unverifiable edges about another run stay in A's denominator as
+`UNVERIFIABLE`. An edge incorrect for A and correct for another run stays
+incorrect for A with `EDGE_VERDICTS_DIFFER_ACROSS_RUNS`. Omitting another run's
+manifest therefore changes only A's unverifiable count, by the number of
+excluded edges. `shared_incident_precision` counts each edge of the incident
+once: incorrect if incorrect against any sharing run, otherwise correct if
+correct against one, otherwise unverifiable.
 
 ### Evidence integrity
 

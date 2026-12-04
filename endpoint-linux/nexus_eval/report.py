@@ -109,14 +109,44 @@ def render_summary(report: dict[str, Any]) -> str:
             "",
             f"Root — {run['root']['reason']}",
             f"Reported edges — {precision['numerator']} correct, {precision['incorrect']} incorrect, {precision['unverifiable']} unverifiable. {precision['reason']}",
-            "",
-            "### Reconstruction details",
-            "",
         ]
+        if precision.get("excluded_edges"):
+            lines.append(
+                f"{precision['excluded_edges']} edges excluded, proven correct for another supplied run."
+            )
+        if "sharing_runs" in run:
+            shared = run["shared_incident_precision"]
+            lines.append(
+                "Shared incident — runs "
+                + ", ".join(inline(name) for name in run["sharing_runs"])
+                + f". Each edge counted once: {shared['numerator']} correct, {shared['incorrect']} incorrect, "
+                f"{shared['unverifiable']} unverifiable of {shared['denominator']}"
+                f" ({metric(shared)}, lower bound {percent(shared['lower_bound'])})."
+            )
+        if "anchor_added_in_version" in run:
+            lines.append(
+                f"This run's anchor was added in incident version {run['anchor_added_in_version']}; earlier anchors are unchanged."
+            )
+        lines += ["", "### Reconstruction details", ""]
         details = [
             f"- Duplicate relationship {index} was excluded from precision."
             for index in run["duplicate_relationship_indices"]
         ]
+        for edge in run.get("edges_attributed_to_other_runs", []):
+            names = ", ".join(
+                f"{inline(item['manifest']['name'])} (SHA-256 `{item['manifest']['sha256']}`)"
+                for item in edge["justified_by"]
+            )
+            details.append(
+                f"- Edge {edge['relationship_index']} ({edge['type']}, {inline(edge['from'])} → {inline(edge['to'])}) — "
+                f"UNVERIFIABLE for this run and VERIFIED_CORRECT for {names}; excluded from this run's precision."
+            )
+        for change in run.get("version_anchor_changes", []):
+            details.append(
+                f"- Incident {inline(change['incident_id'])} version {change['earlier_version']} → {change['later_version']} — "
+                f"{change['reason']} for {inline(change['rule_id'])} rule match {change['earlier_rule_match_index']} "
+                f"(runs {', '.join(map(inline, change['runs']))})."
+            )
         for gap in run.get("manifest_observation_gaps", []):
             fields = ", ".join(gap["missing_fields"])
             details.append(
