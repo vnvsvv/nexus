@@ -403,6 +403,56 @@ def test_root_mismatch_ranks_between_missing_evidence_and_not_tied(tmp_path, cas
     assert VERSION_LACKS_EVIDENCE < ROOT_CONTRADICTS_INCIDENT < NOT_TIED
 
 
+def evicted_chain(host):
+    """SYNTHETIC A4b-B shape: v1 holds R2's context, v2 dropped all R2's events."""
+    v2 = without_events(host, "network_connect", "process_start") | {"incident_version": 2}
+    return [host, v2]
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"root_process_instance_id": f"{ENDPOINT}:m7-2"}, "RECORD_ROOT_CONTRADICTS_INCIDENT"),
+        ({"rule_version": "9.9"}, "RECORD_NOT_TIED"),  # C3: not today's rule version
+    ],
+)
+def test_failed_record_is_flagged_when_only_an_earlier_version_holds_the_context(
+    tmp_path, case, change, reason
+):
+    """A4b-B: the named v1 is supplied and holds R2's context, v2 dropped it, and the
+    record fails. The row is flagged; nothing else about it changes."""
+    host, second, m1, m2 = case
+    lines = [record(second, host, version=1, **change), summary(1)]
+    r1, r2 = runs(compare(tmp_path, evicted_chain(host), [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["diagnostics"] == ["INSUFFICIENT_RUN_ASSOCIATION", "POSSIBLE_CONTEXT_REPEAT"]
+    assert r2["possible_context_repeat_reason"] == reason
+    assert "POSSIBLE_CONTEXT_REPEAT" not in r1["diagnostics"]
+
+
+def test_evicted_context_is_flagged_without_a_record_file(tmp_path, case):
+    host, _, m1, m2 = case
+    report = compare(tmp_path, evicted_chain(host), [m1, m2])
+    _, r2 = runs(report)
+    assert r2["possible_context_repeat_reason"] == "RECORDS_NOT_SUPPLIED"
+    assert report["detection_rates"]["session"]["possible_context_repeat_runs"] == 1
+
+
+def test_run_with_no_repeat_is_not_flagged_by_an_earlier_version(tmp_path, case):
+    """Control: R3 never appears in any version; only R2 (evicted context) is flagged,
+    and R3's row is the same as in a report without the earlier version."""
+    host, second, m1, m2 = case
+    _, m3 = l2_run(3)
+    lines = [record(second, host, version=1, rule_version="9.9"), summary(1)]
+    chain = compare(tmp_path / "a", evicted_chain(host), [m1, m2, m3], lines)
+    alone = compare(tmp_path / "b", evicted_chain(host)[1:], [m1, m2, m3], lines)
+    rows, plain = by_manifest(chain), by_manifest(alone)
+    assert rows["2.json"]["status"] == "MISSING_INCIDENT"
+    assert "POSSIBLE_CONTEXT_REPEAT" not in rows["2.json"]["diagnostics"]
+    assert rows["2.json"] == plain["2.json"]
+    assert rows["1.json"]["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+
+
 EVICTION = Path(__file__).parent / "data/eval/a4b-context-eviction"
 
 
@@ -455,8 +505,8 @@ def test_real_builder_record_with_a_rewritten_root_does_not_tie(tmp_path):
     rows = by_manifest(compare(tmp_path, incidents, manifests, lines))
     assert rows["1.json"]["status"] == "UNASSOCIATED"
     assert "context_records" not in rows["1.json"]
-    # No POSSIBLE_CONTEXT_REPEAT here: that check reads only the latest version, and v2
-    # evicted R2's context. Reported separately; not changed by this commit.
+    # v2 evicted R2's context; the supplied v1 still holds it, so the row is flagged.
+    assert rows["1.json"]["possible_context_repeat_reason"] == "RECORD_ROOT_CONTRADICTS_INCIDENT"
 
 
 def test_record_with_only_pid_and_executable_is_not_tied(tmp_path, case):

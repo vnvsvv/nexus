@@ -1529,7 +1529,7 @@ def evaluate(
         runs,
         results,
         groups,
-        [evidence_by_identity[latest_identity[key]] for key in groups],
+        list(evidence_by_identity.values()),  # every supplied version (A4b-B can evict)
         resolution,
         reconstruction,
     )

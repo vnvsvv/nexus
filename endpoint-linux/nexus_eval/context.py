@@ -191,7 +191,9 @@ def tie(record: SuppressionRecord, placement: Placement, run: Run) -> int:
 
 
 def context_present(run: Run, evidence: list[Evidence]) -> bool:
-    """§6: some incident holds context-role evidence of a process verified for the run."""
+    """§6: some supplied incident version holds context-role evidence of a process
+    verified for the run. Every version is checked, not only the latest: under A4b-B a
+    later version can drop context an earlier one held."""
     for found in evidence:
         incident = found.incident
         if incident.os != "linux" or incident.endpoint_id != run.manifest.endpoint_id:
@@ -307,7 +309,7 @@ def apply_context_records(
     runs: list[Run],
     results: list[dict[str, Any]],
     groups: dict[str, list[Version]],
-    latest: list[Evidence],
+    supplied: list[Evidence],
     resolution: Resolution,
     reconstruction: dict[int, dict[str, Any]],
 ) -> None:
@@ -396,7 +398,7 @@ def apply_context_records(
             and holds_run_process(run, placements[p].version)
             for p, row_levels in enumerate(levels)
         )
-        if unsupplied or context_present(run, latest):
+        if unsupplied or context_present(run, supplied):
             row["diagnostics"].append("POSSIBLE_CONTEXT_REPEAT")
             row["possible_context_repeat_reason"] = possible_repeat_reason(
                 records, [row_levels[index] for row_levels in levels]

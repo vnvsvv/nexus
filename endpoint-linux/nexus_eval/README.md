@@ -402,8 +402,9 @@ status, recall, coverage and root never change. An edge incorrect for the contex
 run stays `UNVERIFIABLE` in the detected run's precision.
 
 **`POSSIBLE_CONTEXT_REPEAT`.** An unassociated or missing run whose verified process
-has `context` evidence in a supplied incident keeps its status and gets this
-diagnostic, with `possible_context_repeat_reason`. So does such a run when a record
+has `context` evidence in any supplied incident version (not only the latest: under
+A4b-B a later version can drop context an earlier one held) keeps its status and gets
+this diagnostic, with `possible_context_repeat_reason`. So does such a run when a record
 naming an unsupplied version was checked on a later version that still holds the run's
 process (its context events may have been dropped). The reasons:
 - `RECORDS_NOT_SUPPLIED`;
