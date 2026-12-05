@@ -3,11 +3,13 @@
 The contract (JSON Schema + nexus_contracts models) accepts some payloads that the server must
 still refuse, because storing them would either fail in PostgreSQL (500) or keep bad evidence:
 - timestamps that are not strict UTC (`YYYY-MM-DDTHH:MM:SS[.ffffff]Z`), anywhere in the document;
-- NUL characters (PostgreSQL text and JSONB cannot hold them);
+- NUL characters, lone UTF-16 surrogates (the JSON escape \\ud800) and non-finite numbers (NaN, Infinity,
+  1e999): Python's json accepts them, PostgreSQL text/JSONB does not;
 - ids longer than MAX_ID_LEN;
 - incident_version outside PostgreSQL `integer`;
 - connection IPs that are not plain IPv4/IPv6 addresses, and duplicate connection_ids;
-- an `endpoint_id` anywhere in the document that is not the incident's endpoint.
+- an `endpoint_id` anywhere in the document that is not the incident's endpoint, and a
+  process_instance_id outside its namespace (`<endpoint_id>:...`, docs/02-CORRELATION.md section 1).
 
 Every problem is reported as a path plus a reason. Values are never echoed back.
 """
@@ -15,6 +17,7 @@ Every problem is reported as a path plus a reason. Values are never echoed back.
 from __future__ import annotations
 
 import ipaddress
+import math
 import re
 from datetime import datetime
 from typing import Any
@@ -38,23 +41,41 @@ def _is_id_key(key: str) -> bool:
     return key.endswith(("_id", "_ids"))
 
 
+def _utf8(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # lone surrogate such as "\\ud800"
+        return False
+    return True
+
+
 def _walk(
     node: Any, path: str, key: str, errors: list[str], endpoint_id: str | None
 ) -> None:
     if isinstance(node, dict):
         for k, v in node.items():
-            sub = f"{path}/{k}" if path else str(k)
-            if isinstance(k, str) and "\x00" in k:
+            name = str(k)
+            if not _utf8(name):
+                errors.append(f"{path or '<root>'}: key is not valid UTF-8 text")
+                name = "<invalid key>"  # the path itself must stay encodable
+            elif "\x00" in name:
                 errors.append(f"{path or '<root>'}: key contains a NUL character")
-            _walk(v, sub, str(k), errors, endpoint_id)
+                name = "<invalid key>"
+            _walk(v, f"{path}/{name}" if path else name, name, errors, endpoint_id)
         return
     if isinstance(node, list):
         for i, v in enumerate(node):
             _walk(v, f"{path}/{i}", key, errors, endpoint_id)
         return
+    where = path or "<root>"
+    if isinstance(node, float) and not math.isfinite(node):
+        errors.append(f"{where}: must be a finite number")
+        return
     if not isinstance(node, str):
         return
-    where = path or "<root>"
+    if not _utf8(node):
+        errors.append(f"{where}: is not valid UTF-8 text")
+        return
     if "\x00" in node:
         errors.append(f"{where}: contains a NUL character")
     if key.endswith("_utc") and not is_utc_timestamp(node):
@@ -102,4 +123,38 @@ def check_incident(doc: dict[str, Any]) -> list[str]:
                 f"connections/{i}/connection_id: duplicate within the incident"
             )
         seen.add(cid)
+    errors.extend(_process_id_namespace(doc))
     return errors
+
+
+def _process_id_namespace(doc: dict[str, Any]) -> list[str]:
+    """Every process id the endpoint reports must be in its own namespace (review N4).
+
+    Checked: root_process_instance_id, process_nodes[].process_instance_id and
+    parent_process_instance_id, evidence[].event.process_instance_id and
+    parent_process_instance_id, connections[].process_instance_id. Free-form fields
+    (relationships[].to, related_incident_ids, event attributes) are left alone.
+    """
+    endpoint_id = doc.get("endpoint_id")
+    if not isinstance(endpoint_id, str):
+        return []
+    prefix = f"{endpoint_id}:"
+    found: list[tuple[str, Any]] = [
+        ("root_process_instance_id", doc.get("root_process_instance_id"))
+    ]
+    for i, node in enumerate(doc.get("process_nodes") or []):
+        for f in ("process_instance_id", "parent_process_instance_id"):
+            found.append((f"process_nodes/{i}/{f}", node.get(f)))
+    for i, item in enumerate(doc.get("evidence") or []):
+        event = item.get("event") or {}
+        for f in ("process_instance_id", "parent_process_instance_id"):
+            found.append((f"evidence/{i}/event/{f}", event.get(f)))
+    for i, conn in enumerate(doc.get("connections") or []):
+        found.append(
+            (f"connections/{i}/process_instance_id", conn.get("process_instance_id"))
+        )
+    return [
+        f"{path}: must start with '<endpoint_id>:'"
+        for path, value in found
+        if isinstance(value, str) and not value.startswith(prefix)
+    ]
