@@ -130,7 +130,10 @@ def create_app(
     def _api_error(_: Request, exc: ApiError) -> JSONResponse:
         body: dict[str, Any] = {"error": exc.error}
         if exc.details:
-            body["details"] = exc.details
+            # A schema message can quote a lone surrogate from the body; keep the reply encodable.
+            body["details"] = [
+                d.encode("utf-8", "replace").decode("utf-8") for d in exc.details
+            ]
         return JSONResponse(status_code=exc.status, content=body)
 
     @app.exception_handler(Exception)

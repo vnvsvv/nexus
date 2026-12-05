@@ -496,3 +496,86 @@ def test_internal_errors_do_not_echo_details() -> None:
     )  # auth hits the dead DB
     assert r.status_code == 500
     assert r.json() == {"error": "internal error"}
+
+
+# ---------- review N1: payloads Python's json accepts but PostgreSQL cannot store ----------
+def _post_raw(client, url: str, doc: dict, token: str):
+    # json.dumps writes NaN/Infinity tokens and "\ud800" escapes, exactly as a bad peer could.
+    return client.post(
+        url,
+        content=json.dumps(doc),
+        headers={**_h(token), "Content-Type": "application/json"},
+    )
+
+
+def _n1_surrogate_title(doc):
+    doc["title"] = "x\ud800"
+
+
+def _n1_surrogate_attribute(doc):
+    doc["evidence"][0]["event"]["attributes"] = {"note": "\ud800"}
+
+
+def _n1_surrogate_key(doc):
+    doc["evidence"][0]["event"]["attributes"] = {"k\ud800": "v"}
+
+
+def _n1_nan_attribute(doc):
+    doc["evidence"][0]["event"]["attributes"] = {"ratio": float("nan")}
+
+
+def _n1_infinity_attribute(doc):
+    doc["evidence"][0]["event"]["attributes"] = {"ratio": float("inf")}
+
+
+@requires_db
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _n1_surrogate_title,
+        _n1_surrogate_attribute,
+        _n1_surrogate_key,
+        _n1_nan_attribute,
+        _n1_infinity_attribute,
+    ],
+)
+def test_unstorable_text_and_numbers_are_400(client, engine, mutate) -> None:
+    doc = _incident()
+    mutate(doc)
+    pg = _listen(engine)[0]
+    try:
+        r = _post_raw(client, INC, doc, LIN_TOKEN)
+        notes = list(pg.notifies(timeout=0.3, stop_after=1))
+    finally:
+        pg.close()
+    assert r.status_code == 400, r.text
+    assert notes == [] and _state(engine) == ([], [])
+
+
+def test_1e999_parses_as_infinity() -> None:
+    # Guards the assumption behind the Infinity case above.
+    assert json.loads('{"x": 1e999}')["x"] == float("inf")
+
+
+@requires_db
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("clock_offset_ms", float("nan")),
+        ("clock_offset_ms", float("inf")),
+        ("agent_version", "0.1\ud800"),
+    ],
+    ids=["nan", "infinity", "surrogate"],
+)
+def test_heartbeat_unstorable_values_are_400(
+    client, engine, field: str, value: Any
+) -> None:
+    hb = load_fixture("heartbeat_example.json")
+    hb[field] = value
+    r = _post_raw(client, "/api/v1/endpoints/linux-vm-01/heartbeat", hb, LIN_TOKEN)
+    assert r.status_code == 400, r.text
+    with engine.connect() as conn:
+        row = conn.execute(
+            select(db.endpoints).where(db.endpoints.c.endpoint_id == "linux-vm-01")
+        ).one()
+    assert row.last_heartbeat_utc is None and row.clock_offset_ms is None

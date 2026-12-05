@@ -3,7 +3,8 @@
 The contract (JSON Schema + nexus_contracts models) accepts some payloads that the server must
 still refuse, because storing them would either fail in PostgreSQL (500) or keep bad evidence:
 - timestamps that are not strict UTC (`YYYY-MM-DDTHH:MM:SS[.ffffff]Z`), anywhere in the document;
-- NUL characters (PostgreSQL text and JSONB cannot hold them);
+- NUL characters, lone UTF-16 surrogates (the JSON escape \\ud800) and non-finite numbers (NaN, Infinity,
+  1e999): Python's json accepts them, PostgreSQL text/JSONB does not;
 - ids longer than MAX_ID_LEN;
 - incident_version outside PostgreSQL `integer`;
 - connection IPs that are not plain IPv4/IPv6 addresses, and duplicate connection_ids;
@@ -15,6 +16,7 @@ Every problem is reported as a path plus a reason. Values are never echoed back.
 from __future__ import annotations
 
 import ipaddress
+import math
 import re
 from datetime import datetime
 from typing import Any
@@ -38,23 +40,41 @@ def _is_id_key(key: str) -> bool:
     return key.endswith(("_id", "_ids"))
 
 
+def _utf8(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # lone surrogate such as "\\ud800"
+        return False
+    return True
+
+
 def _walk(
     node: Any, path: str, key: str, errors: list[str], endpoint_id: str | None
 ) -> None:
     if isinstance(node, dict):
         for k, v in node.items():
-            sub = f"{path}/{k}" if path else str(k)
-            if isinstance(k, str) and "\x00" in k:
+            name = str(k)
+            if not _utf8(name):
+                errors.append(f"{path or '<root>'}: key is not valid UTF-8 text")
+                name = "<invalid key>"  # the path itself must stay encodable
+            elif "\x00" in name:
                 errors.append(f"{path or '<root>'}: key contains a NUL character")
-            _walk(v, sub, str(k), errors, endpoint_id)
+                name = "<invalid key>"
+            _walk(v, f"{path}/{name}" if path else name, name, errors, endpoint_id)
         return
     if isinstance(node, list):
         for i, v in enumerate(node):
             _walk(v, f"{path}/{i}", key, errors, endpoint_id)
         return
+    where = path or "<root>"
+    if isinstance(node, float) and not math.isfinite(node):
+        errors.append(f"{where}: must be a finite number")
+        return
     if not isinstance(node, str):
         return
-    where = path or "<root>"
+    if not _utf8(node):
+        errors.append(f"{where}: is not valid UTF-8 text")
+        return
     if "\x00" in node:
         errors.append(f"{where}: contains a NUL character")
     if key.endswith("_utc") and not is_utc_timestamp(node):
