@@ -61,9 +61,16 @@ generation), DETECTION (rule, trigger, bindings: one ``rule_match`` each) and SU
       candidate. A merge never retargets, and a published target is withdrawn rather than replaced. The gate (A6)
       must fail closed on an ambiguous target and must not derive a response from an incident's first target.
     * Optional lab SUPPRESSION RECORDER (off by default, ``max_suppression_records``): one ``SuppressionOccurrence`` per
-      suppression handled, with a stable id (retry deduplication), the disposition and the first frozen version at or
-      after handling, in which ``evidence`` (complete, partial or none of the events it bound) was CHECKED. Bounded; a full buffer discards the oldest and counts ``suppression_records_lost``. It never
-      influences detection or aggregation, performs no I/O, and a refused (strict) call leaves no record.
+      suppression handled, with a structured full SHA-256 id (retry deduplication inside the bounded buffer), the
+      disposition, the rule version, the bindings and one SHA-256 digest per bound event (never a copy of the event), and
+      the first frozen version at or after handling, in which ``evidence`` was CHECKED by CONTENT: ``complete`` only when
+      every bound event is in that exact frozen version with the same digest as its published representation. Bounded
+      (records, bindings per record, identifier length); a record that cannot be kept faithfully (over-long identifier,
+      more bindings than the engine allows, a value that cannot be hashed) is not kept and is counted as lost
+      (``suppression_records_lost``, of which ``suppression_records_unrecordable``); a full buffer discards the oldest
+      and counts it too. ``pending_suppression_records()`` counts records still waiting for a frozen version. It never
+      influences detection or aggregation, performs no I/O, never forces a version, and a refused (strict) call is
+      outside recording scope: it is rolled back as a whole, nothing was handled, and the retry is what gets recorded.
 
 Publishing protocol (frozen versions)
     * ``flush()`` returns, per incident, the existing pending version unchanged, or freezes a new one when the
@@ -251,6 +258,7 @@ from .engine import (_UNUSABLE, EngineMatch, EngineResult, RuleEngine, Suppresse
                      suppression_key)
 from .graph import ProcessGraph, format_utc, parse_utc
 from .graph import ProcessNode as GraphNode
+from .recorder import RecorderError, check_text, event_digest, occurrence_identity
 from .rules import MAX_LINEAGE_DEPTH, Rule
 
 log = logging.getLogger(__name__)
@@ -260,6 +268,7 @@ __all__ = ["BuilderStats", "IncidentBuilder", "IncidentBuilderError", "IncidentF
 
 MAX_PROCESS_NODES: Final = 50          # incident.schema.json: process_nodes maxItems
 MAX_EVIDENCE: Final = 200              # incident.schema.json: evidence maxItems
+MAX_REASON: Final = 500                # recorder: characters of a diagnostic reason kept (it is not identity)
 _SCHEMA_CACHE_ENTRIES: Final = 2048    # digests of events that passed host_event.schema.json (see IncidentBuilder)
 INCIDENT_ID: Final = re.compile(r"^[a-z0-9-]+:INC-[0-9A-Za-z-]+$")   # incident.schema.json: incident_id pattern
 _PATH_LIMIT: Final = 2 * MAX_LINEAGE_DEPTH + 1                       # generations climbed from a bound process
@@ -388,7 +397,8 @@ class BuilderStats:
     context_truncated: int = 0           # events dropped by the 200-event cap during a merge
     context_rejected: int = 0            # events dropped because their process could not be included (50-node cap)
     late_additions: int = 0              # a detection or repeat added to an incident that was already closing
-    suppression_records_lost: int = 0    # recorder buffer overflowed: an occurrence record was discarded
+    suppression_records_lost: int = 0    # recorder: an occurrence has no record (buffer overflow, or not recordable)
+    suppression_records_unrecordable: int = 0   # subset of the lost ones that never entered the buffer (see docstring)
 
 
 @dataclass(eq=False)
@@ -409,8 +419,10 @@ class _State:
     stale: bool = False                  # body is older than snapshot: rebuilt when the next version is frozen
     keys: frozenset = frozenset()        # suppression keys this incident owns (repeats with them come here)
     omitted: int = 0                     # connections omitted in the last build (for the counter delta)
-    unversioned: dict = field(default_factory=dict)   # recorder: occurrence id -> its bound event ids, waiting for a frozen
-    #                                                   version (bounded by the recorder buffer: an evicted record leaves)
+    unversioned: dict = field(default_factory=dict)   # recorder: occurrence id -> ((event id, sha256), ...), waiting for a
+    #                                                   frozen version (bounded by the recorder buffer: an evicted record leaves)
+    frozen_version: int = 0              # recorder: the latest frozen version (pending or acknowledged) ...
+    frozen_digests: Mapping | None = None   # ... and event id -> digest of its published evidence[].event (None: unhashable)
     superseded: bool = False             # a newer incident of the same root exists: never the predecessor of a later one
     rolled: bool = False                 # closed by a rollover, not by its own window: released only once that window is due
 
@@ -492,18 +504,21 @@ class ResponseCandidate:
 class SuppressionOccurrence:
     """One suppressed detection the builder handled, for an optional lab recorder (``max_suppression_records > 0``).
 
-    ``occurrence_id`` is a stable hash of the detection (endpoint, rule, trigger, time, bindings), so handling the same
-    one twice yields one record. ``disposition``: merged (evidence added), duplicate (nothing new), promoted (an orphan
-    became or joined an incident), rejected (not represented; ``reason`` says why), dropped_capacity, unsupported (no
-    EngineMatch). ``incident_version`` is the first FROZEN version at or after the occurrence was handled, in which
-    ``evidence`` was CHECKED against the incident's retained evidence; it is not "the version that first contained the
-    evidence" (see ``already_represented``) and a frozen version says nothing about presence by itself. ``evidence``:
-    ``complete`` (every event the occurrence bound is in that version), ``partial`` (some are: the rest were truncated
-    by the evidence cap or refused a place before the version was frozen), ``none`` (none is), and ``None`` while that
-    version is not frozen and for dispositions without an incident. ``already_represented``: at handling every bound
-    event was already in the incident (so it was in an earlier version too when one had been frozen), ``None`` when not
-    applicable. Recording never changes what is detected or published; a full buffer discards the oldest record and
-    counts ``suppression_records_lost``. A refused call (strict mode) leaves no record."""
+    ``occurrence_id`` is the structured, full-length SHA-256 identity of the detection (endpoint, rule id and version,
+    root, counting process, trigger, time, bindings; see ``recorder.occurrence_identity``), so handling the same one
+    again while it is retained yields one record. ``bindings`` is ``((step, event_id), ...)`` sorted by step and
+    ``bound_events`` is ``((step, event_id, sha256), ...)``: the digest of each bound event's published representation
+    (``recorder.event_digest``); no event is copied. ``counting_process_instance_id`` is set for threshold rules.
+    ``disposition``: merged (evidence added), duplicate (nothing new), promoted (an orphan became or joined an incident),
+    rejected (not represented; ``reason`` says why), dropped_capacity, unsupported (no EngineMatch). ``incident_version``
+    is the first FROZEN version at or after the occurrence was handled and ``evidence`` says what THAT exact frozen
+    representation holds, by content: ``complete`` (every bound event is in it with the digest recorded at handling),
+    ``partial`` (some are: the rest were truncated by the evidence cap, refused a place, or differ), ``none`` (none is),
+    and ``None`` while that version is not frozen and for dispositions without an incident. A later version is never
+    assumed to keep the context. ``already_represented``: at handling time every bound event was already in the
+    incident's retained snapshot (before this occurrence's merge); it says nothing about any published version, and is
+    ``None`` when not applicable. Recording never changes what is detected or published; a full buffer discards the
+    oldest record and counts ``suppression_records_lost``. A refused call (strict mode) is outside recording scope."""
 
     occurrence_id: str
     rule_id: str
@@ -517,6 +532,17 @@ class SuppressionOccurrence:
     reason: str | None = None
     evidence: Literal["complete", "partial", "none"] | None = None
     already_represented: bool | None = None
+    endpoint_id: str = ""
+    os: str = ""
+    rule_version: str = ""
+    counting_process_instance_id: str | None = None
+    bindings: tuple[tuple[str, str], ...] = ()
+    bound_events: tuple[tuple[str, str, str], ...] = ()
+
+    def to_record(self, producer: Mapping[str, str]) -> dict[str, Any]:
+        """The record dictionary of interface revision 3 (see ``recorder.occurrence_to_record``); pure, no I/O."""
+        from .recorder import occurrence_to_record
+        return occurrence_to_record(self, producer)
 
 
 class _Overflow(Exception):
@@ -541,7 +567,7 @@ class _Work:
     predecessor: Any = None                    # new incidents only: a _Work, a _State, or an id string
     closing: bool = False
     rolled: bool = False                       # closed by a rollover (see _State.rolled)
-    occurrences: list = field(default_factory=list)       # recorder: (occurrence id, bound event ids)
+    occurrences: list = field(default_factory=list)       # recorder: (occurrence id, ((event id, sha256), ...))
     incident_id: str | None = None
     touched: bool = False                      # a retained incident whose state this call changes
 
@@ -683,6 +709,9 @@ class IncidentBuilder:
         self.strict: Final = bool(strict)
         self._engine_binding_cap: Final = engine.limits.max_threshold_bindings
         self._engine_limits: Final = engine.limits
+        # most bindings one record can hold: the engine's own limits (threshold witnesses, or the steps of a rule)
+        self._record_binding_cap: Final = min(MAX_EVIDENCE, max([engine.limits.max_threshold_bindings] + [
+            len(r.steps) for r in engine.enabled_rules if r.kind != "threshold"]))
         self._root_stop: Final = engine.root_stop_binaries
         self._id_factory = id_factory
         self._clock = clock
@@ -724,6 +753,7 @@ class IncidentBuilder:
                                  "occurrences_waiting": sum(len(st.unversioned) for st in self._incidents.values()),
                                  "occurrence_event_ids": sum(len(ids) for st in self._incidents.values()
                                                              for ids in st.unversioned.values()),
+                                 "frozen_digests": sum(len(st.frozen_digests or ()) for st in self._incidents.values()),
                                  "schema_cache": len(self._schema_ok)})
 
     def retained_bounds(self) -> Mapping[str, int]:
@@ -736,7 +766,8 @@ class IncidentBuilder:
                                  "released_roots": self.limits.remembered_ids,
                                  "occurrence_records": self.limits.max_suppression_records,
                                  "occurrences_waiting": self.limits.max_suppression_records,
-                                 "occurrence_event_ids": self.limits.max_suppression_records * MAX_EVIDENCE,
+                                 "occurrence_event_ids": self.limits.max_suppression_records * self._record_binding_cap,
+                                 "frozen_digests": (n * MAX_EVIDENCE) if self.limits.max_suppression_records > 0 else 0,
                                  "schema_cache": _SCHEMA_CACHE_ENTRIES})
 
     def incident_ids(self) -> tuple[str, ...]:
@@ -1155,37 +1186,75 @@ class IncidentBuilder:
         return _Merged(snapshot, changed, added, truncated, rejected)
 
     # ------------------------------------------------------------------ internals: optional suppression recorder
-    def _occurrence_id(self, repeat: SuppressedMatch) -> str:
-        bindings = ",".join(f"{k}={v}" for k, v in sorted(repeat.bindings.items()))
-        text = "|".join((self.endpoint_id, repeat.rule.id, repeat.root_process_instance_id, repeat.trigger_event_id,
-                         format_utc(repeat.matched_at), bindings))
-        try:
-            return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
-        except UnicodeEncodeError:        # a lone surrogate in an id: the occurrence is still traceable by its other fields
-            return hashlib.sha256(text.encode("utf-8", "backslashreplace")).hexdigest()[:32]
-
     def _stage_record(self, stage: _Stage, repeat: SuppressedMatch | None, disposition: str | None,
                       work: _Work | None, reason: str | None = None, *, represented: bool | None = None) -> None:
-        """Stage one occurrence record; no-op unless recording is on, and for a fresh match (it is not a suppression)."""
+        """Stage one occurrence record; no-op unless recording is on, and for a fresh match (it is not a suppression).
+
+        A failure to build the record (an over-long identifier, more bindings than the engine allows, a value that cannot
+        be hashed) never affects aggregation: the occurrence is counted as lost and unrecordable."""
         if repeat is None or self.limits.max_suppression_records <= 0:
             return
         disposition = disposition or "merged"
         try:
+            occurrence, bound = self._make_occurrence(repeat, disposition, reason, represented if work is not None else None,
+                                                      stage)
+        except MemoryError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - recording must never break detection; the loss is counted
+            stage.counts["suppression_records_lost"] += 1
+            stage.counts["suppression_records_unrecordable"] += 1
+            self._log(logging.WARNING, "suppression_records_unrecordable",
+                      "suppression record of %s dropped (not recordable): %s", repeat.rule.id, exc)
+            return
+        if occurrence is None:
+            return                                           # retry or repeat of the same occurrence: one record
+        if work is not None:
+            work.occurrences.append((occurrence.occurrence_id, bound))
+            work.touched = True
+        stage.records.append((occurrence, work))
+
+    def _make_occurrence(self, repeat: SuppressedMatch, disposition: str, reason: str | None, represented: bool | None,
+                         stage: _Stage) -> tuple[SuppressionOccurrence | None, tuple[tuple[str, str], ...]]:
+        rule = repeat.rule
+        try:
             key = suppression_key(repeat.match) if repeat.match is not None else None
         except ValueError:
             key = None
+        counting = key[1] if key is not None and rule.kind == "threshold" else None
+        cap = self._engine_binding_cap if rule.kind == "threshold" else len(rule.steps)
+        if len(repeat.bindings) > cap:
+            raise RecorderError(f"{len(repeat.bindings)} bindings exceed the engine's limit of {cap} for {rule.id}")
+        bindings = tuple(sorted(repeat.bindings.items()))
+        matched_at = format_utc(repeat.matched_at)
+        for name, value in (("endpoint_id", self.endpoint_id), ("rule_id", rule.id), ("rule_version", rule.version),
+                            ("root_process_instance_id", repeat.root_process_instance_id),
+                            ("trigger_event_id", repeat.trigger_event_id)):
+            check_text(name, value)
+        if counting is not None:
+            check_text("counting_process_instance_id", counting)
+        for step, event_id in bindings:
+            check_text("binding step", step)
+            check_text("bound event id", event_id)
+        if reason is not None:
+            reason = reason[:MAX_REASON]                     # a diagnostic only, not identity: truncation is stated here
+        occurrence_id = occurrence_identity(
+            endpoint_id=self.endpoint_id, rule_id=rule.id, rule_version=rule.version,
+            root_process_instance_id=repeat.root_process_instance_id, counting_process_instance_id=counting,
+            trigger_event_id=repeat.trigger_event_id, matched_at_utc=matched_at, bindings=dict(bindings))
+        if any(o.occurrence_id == occurrence_id for o, _ in stage.records) or occurrence_id in self._occ:
+            return None, ()
+        digests: dict[str, str] = {}
+        bound_events = []
+        for step, event_id in bindings:
+            if event_id not in digests:
+                digests[event_id] = event_digest(repeat.events[step])
+            bound_events.append((step, event_id, digests[event_id]))
         occurrence = SuppressionOccurrence(
-            self._occurrence_id(repeat), repeat.rule.id, repeat.trigger_event_id, format_utc(repeat.matched_at),
-            repeat.root_process_instance_id, key, disposition, None, None, reason,    # type: ignore[arg-type]
-            None, represented if work is not None else None)
-        if any(o.occurrence_id == occurrence.occurrence_id for o, _ in stage.records) \
-                or occurrence.occurrence_id in self._occ:
-            return                                           # retry or repeat of the same occurrence: one record
-        if work is not None:
-            work.occurrences.append((occurrence.occurrence_id,
-                                     tuple(dict.fromkeys(e.event_id for e in repeat.events.values()))))
-            work.touched = True
-        stage.records.append((occurrence, work))
+            occurrence_id, rule.id, repeat.trigger_event_id, matched_at, repeat.root_process_instance_id, key, disposition,
+            None, None, reason, None, represented,   # type: ignore[arg-type]
+            endpoint_id=self.endpoint_id, os=self.os, rule_version=rule.version, counting_process_instance_id=counting,
+            bindings=bindings, bound_events=tuple(bound_events))
+        return occurrence, tuple(digests.items())
 
     def _record(self, occurrence: SuppressionOccurrence) -> None:
         self._occ[occurrence.occurrence_id] = occurrence
@@ -1198,18 +1267,41 @@ class IncidentBuilder:
 
     def _assign_versions(self, state: _State, version: int) -> None:
         """Resolve the occurrences waiting on ``state``: ``version`` is the first frozen version at or after their
-        handling, and each record says how much of what it bound that version actually holds (``evidence``). A frozen
-        version is never taken as proof that the evidence is in it."""
+        handling, and each record says how much of what it bound that exact frozen representation holds (``evidence``),
+        compared by content (the digest of each published event), not by event id alone. A frozen version is never taken
+        as proof that the evidence is in it, and it is never modified or created for the recorder."""
         if not state.unversioned:
             return
-        held = {e.event_id for e in state.snapshot.chosen} if state.snapshot is not None else set()
-        for occurrence_id, event_ids in state.unversioned.items():
+        frozen = state.frozen_digests if state.frozen_version == version else None
+        for occurrence_id, bound in state.unversioned.items():
             record = self._occ.get(occurrence_id)
-            if record is not None and record.incident_version is None:
-                present = sum(1 for event_id in event_ids if event_id in held)
-                evidence = "complete" if present == len(event_ids) else "partial" if present else "none"
-                self._occ[occurrence_id] = replace(record, incident_version=version, evidence=evidence)
+            if record is None or record.incident_version is not None:
+                continue
+            if frozen is None:       # defensive: no digests for that version, so nothing can be claimed about it
+                del self._occ[occurrence_id]
+                self._counters["suppression_records_lost"] += 1
+                self._counters["suppression_records_unrecordable"] += 1
+                continue
+            present = sum(1 for event_id, digest in bound if frozen.get(event_id) == digest)
+            evidence = "complete" if present == len(bound) else "partial" if present else "none"
+            self._occ[occurrence_id] = replace(record, incident_version=version, evidence=evidence)
         state.unversioned.clear()
+
+    @staticmethod
+    def _frozen_digests(document: Mapping[str, Any]) -> dict[str, str | None]:
+        """event id -> digest of the event exactly as the frozen document publishes it (None: it cannot be hashed)."""
+        out: dict[str, str | None] = {}
+        for item in document.get("evidence", ()):
+            try:
+                out[item["event_id"]] = event_digest(item["event"])
+            except RecorderError:
+                out[item["event_id"]] = None
+        return out
+
+    def pending_suppression_records(self) -> int:
+        """Records still waiting for a frozen version. They are counted (never emitted) when the recorder is closed;
+        they are neither lost nor written, so the three never overlap. Zero unless ``max_suppression_records`` is set."""
+        return sum(1 for r in self._occ.values() if r.incident_id is not None and r.incident_version is None)
 
     def drain_suppression_records(self) -> tuple[SuppressionOccurrence, ...]:
         """Remove and return the records that are final: those whose incident version is frozen, and those without an
@@ -1367,6 +1459,8 @@ class IncidentBuilder:
         if fingerprint == state.acked_fingerprint:
             return None                                    # nothing changed since the acknowledged version
         state.last_updated_at = updated_at
+        if self.limits.max_suppression_records > 0:        # the content a recorded occurrence is checked against
+            state.frozen_version, state.frozen_digests = version, MappingProxyType(self._frozen_digests(document))
         return PendingVersion(state.incident_id, version, status, fingerprint, _canonical(document))
 
     def _validate(self, body: Mapping[str, Any], *, version: int, status: str, updated_at: datetime) -> dict[str, Any]:

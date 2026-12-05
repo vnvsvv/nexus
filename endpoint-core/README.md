@@ -922,7 +922,7 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
 `matches_unserializable`, `matches_dropped_capacity`, `repeats_unsupported`, `evidence_truncated`, `nodes_truncated`, `connections_omitted`,
 `threshold_values_unwitnessed`, `ids_redrawn`, and (A4b-B) `merges_fresh`, `matches_duplicate`, `merges_overflowed`,
 `repeats_merged`, `repeats_duplicate`, `repeats_orphaned`, `orphans_promoted`, `context_added`, `context_truncated`,
-`context_rejected`, `late_additions`, `suppression_records_lost`; `repeats_unsupported` now counts only a
+`context_rejected`, `late_additions`, `suppression_records_lost`, `suppression_records_unrecordable`; `repeats_unsupported` now counts only a
 `SuppressedMatch` without its `EngineMatch`. `state_sizes()` and `state_bounds()` report incidents and pending
 versions; `retained_sizes()` and `retained_bounds()` (A4b-A) additionally report snapshots, snapshot nodes, parent
 lookups, snapshot events, retained matches and tombstones.
@@ -1039,10 +1039,25 @@ single and sequence rules, `(rule, counting process)` for threshold rules; `engi
   **no target is named**, the candidates are listed, and `response_candidates(incident_id)` returns them. A merge never
   retargets, and a published target is withdrawn rather than replaced. The response gate (A6) must fail closed on an ambiguous
   target and must not use an incident's first target as authority.
-* **Optional suppression recorder** (`IncidentLimits.max_suppression_records`, default 0 = off, no state): one
-  `SuppressionOccurrence` per suppression handled (stable id, disposition, incident id, the first frozen version at or after handling in which `evidence` was checked: `complete`, `partial` or `none` of the events it bound are in that version, plus `already_represented`; a frozen version alone is never taken as proof of presence); waiting state is bounded by the recorder buffer;
-  `drain_suppression_records()`; bounded, loss counted (`suppression_records_lost`); no I/O and no influence on aggregation. The
-  exact record interface (JSONL) is still being coordinated; this is an internal, separable hook.
+* **Optional suppression recorder** (`IncidentLimits.max_suppression_records`, default 0 = off, no state, no I/O): one
+  `SuppressionOccurrence` per suppression handled, with a structured full SHA-256 `occurrence_id`, the rule id and version,
+  endpoint and OS, root, counting process (threshold rules), trigger, matched time, the step bindings and ONE SHA-256 digest
+  per bound event (`recorder.event_digest`, over the event's published representation; no event is copied), the
+  disposition, and the first frozen version at or after handling. `evidence` says what THAT exact frozen version holds,
+  compared by content: `complete` only when every bound event is in it with the recorded digest, otherwise `partial` or
+  `none`; it stays `None` until a version is frozen. A later version is never assumed to keep the context, an existing
+  frozen version is used when nothing new has to be published, and no version is ever created or changed for the recorder.
+  `already_represented` refers to the incident snapshot at handling time, not to any publication. `drain_suppression_records()`
+  returns the final records; `pending_suppression_records()` counts those still waiting for a version (counted, never
+  emitted, at shutdown); `occurrence.to_record(recorder.producer_metadata())` is the JSON-ready dictionary (the lab writer owns
+  the file, the summary line and all I/O). Limits: the buffer (`max_suppression_records`), at most the engine's binding limit
+  per record, 1024 characters per identifier (`recorder.MAX_RECORD_TEXT`; never truncated); an occurrence that cannot be kept
+  faithfully is counted in `suppression_records_lost` (of which `suppression_records_unrecordable`), as is every record the full
+  buffer discards. A refused strict call is outside recording scope (it is rolled back as a whole; the retry is recorded).
+  Deduplication is bounded by the buffer: reprocessing beyond it may legitimately produce another record with the same id and
+  different observed content (the reader treats conflicting duplicates as an error: fail closed in format 1.0). Digests of the
+  frozen evidence are kept (at most 200 per retained incident) only while recording is on; the cost per freeze is one
+  canonical dump of each evidence event (not measured). The canonical form is NOT the publication canonicalizer.
 * **Bounds.** `max_incidents`, `max_rule_matches` (per incident), 50 processes, 200 events, one remembered predecessor id; indexes
   (`root -> incident`, `suppression key -> incident`, `root -> released incident`) are bounded by those and `remembered_ids`;
   see `retained_sizes()` / `retained_bounds()`.
