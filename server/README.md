@@ -101,9 +101,9 @@ Routes (outside `/api/v1`, not in `openapi.yaml`):
 
 Rules:
 - Sessions expire after `NEXUS_SESSION_IDLE_MINUTES` (30) without a request, or `NEXUS_SESSION_MAX_HOURS` (8) after login, whichever is first. Every login creates a new session.
-- 5 wrong passwords in a row lock the account for 15 minutes.
+- 5 wrong passwords in a row lock the account for 15 minutes. Failed logins are logged with `analyst_ref` (sha256 prefix of the submitted username), never the raw value.
 - Cookie requests that change state need `X-CSRF-Token: <csrf_token>` **and** an `Origin` (or `Referer`) listed in `NEXUS_ALLOWED_ORIGINS`; otherwise 403 `csrf check failed`. With `NEXUS_ALLOWED_ORIGINS` empty, no cookie write and no login works (fail closed).
-- Roles: `viewer` reads; `responder` also pins correlations and requests response actions (R5/R8). Wrong role = 403 `forbidden`. Manual actions record `requested_by = user:<username>` (dashboard token: `user:dashboard-token`).
+- Roles: `viewer` reads; `responder` also pins correlations and requests response actions (R5/R8). Wrong role = 403 `forbidden`. Manual actions record `requested_by = user:<username>` (dashboard token: `user:dashboard-token`, so that username is reserved).
 - Passwords: stdlib scrypt (n=2^17, r=8, p=1, ~0.3 s), at least 12 characters, at most 2 hashed at a time.
 - Every response gets `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a CSP; `/api/v1` and `/auth` get `Cache-Control: no-store`; HSTS when `NEXUS_TLS_CERT` is set.
 

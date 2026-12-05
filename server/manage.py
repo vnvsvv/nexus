@@ -84,9 +84,10 @@ def _analyst_id(conn: Connection, username: str) -> int:
 def create_analyst(
     username: str, role: str, password: str, engine: Engine | None = None
 ) -> None:
-    if not auth.USERNAME.match(username):
+    if not auth.USERNAME.fullmatch(username) or username in auth.RESERVED_USERNAMES:
         raise SystemExit(
-            f"username must match {auth.USERNAME.pattern}, got {username!r}"
+            f"username must match {auth.USERNAME.pattern} and not be reserved "
+            f"({', '.join(sorted(auth.RESERVED_USERNAMES))}), got {username!r}"
         )
     now = datetime.now(timezone.utc)
     with (engine or db.get_engine()).begin() as conn:
