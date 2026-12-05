@@ -344,6 +344,31 @@ def test_unsupplied_named_version_needs_a_verified_process_of_the_run(tmp_path, 
     assert rows["1.json"]["possible_context_repeat_reason"] == "RECORD_NAMED_VERSION_NOT_SUPPLIED"
 
 
+@pytest.mark.parametrize(
+    "root",
+    [f"{ENDPOINT}:no-such-process", f"{ENDPOINT}:m7-2"],  # unknown; the repeat's own process
+)
+def test_record_whose_root_contradicts_the_incident_does_not_tie(tmp_path, case, root):
+    """Review item 1: the host incident's root is R1's m7-1. A record naming another root
+    establishes no attribution and says why."""
+    host, second, m1, m2 = case
+    assert host["root_process_instance_id"] == f"{ENDPOINT}:m7-1"
+    lines = [record(second, host, root_process_instance_id=root), summary(1)]
+    r1, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["diagnostics"] == ["INSUFFICIENT_RUN_ASSOCIATION", "POSSIBLE_CONTEXT_REPEAT"]
+    assert r2["possible_context_repeat_reason"] == "RECORD_ROOT_CONTRADICTS_INCIDENT"
+    assert "SHARED_INCIDENT" not in r1["diagnostics"]
+
+
+def test_root_mismatch_ranks_between_missing_evidence_and_not_tied(tmp_path, case):
+    """Provisional reason rule: a root mismatch is further than a version lacking the
+    events and not as far as a record that reached C3."""
+    from nexus_eval.context import NOT_TIED, ROOT_CONTRADICTS_INCIDENT, VERSION_LACKS_EVIDENCE
+
+    assert VERSION_LACKS_EVIDENCE < ROOT_CONTRADICTS_INCIDENT < NOT_TIED
+
+
 EVICTION = Path(__file__).parent / "data/eval/a4b-context-eviction"
 
 
@@ -384,6 +409,20 @@ def test_real_builder_context_eviction(tmp_path, supplied, status, reason):
     assert rows["1.json"]["status"] == status
     assert rows["1.json"].get("possible_context_repeat_reason") == reason
     assert rows["0.json"]["status"] == "EVALUATED"
+
+
+def test_real_builder_record_with_a_rewritten_root_does_not_tie(tmp_path):
+    """Review item 1 on real A4b-B output: the builder's record carries the incident root
+    (`sh`); rewritten to the repeat's own process it no longer ties R2."""
+    incidents, manifests, lines = eviction_fixture()
+    first = json.loads(lines[0])
+    assert first["root_process_instance_id"] == incidents[0]["root_process_instance_id"]
+    lines = [json.dumps(first | {"root_process_instance_id": f"{ENDPOINT}:p2"}), *lines[1:]]
+    rows = by_manifest(compare(tmp_path, incidents, manifests, lines))
+    assert rows["1.json"]["status"] == "UNASSOCIATED"
+    assert "context_records" not in rows["1.json"]
+    # No POSSIBLE_CONTEXT_REPEAT here: that check reads only the latest version, and v2
+    # evicted R2's context. Reported separately; not changed by this commit.
 
 
 def test_record_with_only_pid_and_executable_is_not_tied(tmp_path, case):

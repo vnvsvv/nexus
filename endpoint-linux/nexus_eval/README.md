@@ -363,7 +363,9 @@ failures).
    at least one in the `context` role (C2). That version is the named one if supplied,
    otherwise the latest later one. Under A4b-B a later version can drop context an
    earlier one held, so a failure on a later version is reported as
-   `RECORD_NAMED_VERSION_NOT_SUPPLIED`, not as the record's absence.
+   `RECORD_NAMED_VERSION_NOT_SUPPLIED`, not as the record's absence. The record's
+   `root_process_instance_id` must equal that version's root
+   (`RECORD_ROOT_CONTRADICTS_INCIDENT` otherwise).
 3. passes today's binding checks (type, predicates, lineage, witness set) as one more
    rule match, and the run's association test on its **context** events alone (C3);
 
@@ -407,7 +409,8 @@ process (its context events may have been dropped). The reasons:
 - otherwise the furthest condition any such record reached: `RECORD_NOT_IN_INCIDENT`,
   then `RECORD_NAMED_VERSION_NOT_SUPPLIED` (the record's incident is supplied, its
   named version is not, and no later version ties it), then
-  `RECORD_VERSION_LACKS_EVIDENCE`, then `RECORD_NOT_TIED`.
+  `RECORD_VERSION_LACKS_EVIDENCE`, then `RECORD_ROOT_CONTRADICTS_INCIDENT`, then
+  `RECORD_NOT_TIED`.
 
 The ordering rule is **provisional** and names the reason only, never a status or
 metric.

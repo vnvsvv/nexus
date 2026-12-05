@@ -28,13 +28,20 @@ from .records import RecordFile, SuppressionRecord
 SCENARIO_RULES = {"L1": "NX-LIN-001", **SINGLE_PROCESS_SCENARIOS}
 
 # How far a record got towards tying a run. Higher is further.
-NO_RECORD, NOT_IN_INCIDENT, NAMED_VERSION_NOT_SUPPLIED, VERSION_LACKS_EVIDENCE, NOT_TIED, TIED = (
-    range(6)
-)
+(
+    NO_RECORD,
+    NOT_IN_INCIDENT,
+    NAMED_VERSION_NOT_SUPPLIED,
+    VERSION_LACKS_EVIDENCE,
+    ROOT_CONTRADICTS_INCIDENT,
+    NOT_TIED,
+    TIED,
+) = range(7)
 REASONS = {
     NOT_IN_INCIDENT: "RECORD_NOT_IN_INCIDENT",
     NAMED_VERSION_NOT_SUPPLIED: "RECORD_NAMED_VERSION_NOT_SUPPLIED",
     VERSION_LACKS_EVIDENCE: "RECORD_VERSION_LACKS_EVIDENCE",
+    ROOT_CONTRADICTS_INCIDENT: "RECORD_ROOT_CONTRADICTS_INCIDENT",
     NOT_TIED: "RECORD_NOT_TIED",
 }
 UNRESOLVED = ("UNASSOCIATED", "MISSING_INCIDENT")
@@ -98,6 +105,10 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
             return Placement(failure, version)
     if not placement.context_steps:
         return Placement(NOT_IN_INCIDENT if named else failure, version)
+    # The record's suppression key belongs to the incident that holds the context, and a
+    # rolled-over successor keeps that root: another root contradicts the placement.
+    if record.root_process_instance_id != incident.root_process_instance_id:
+        return Placement(ROOT_CONTRADICTS_INCIDENT, version)
     placement.view = record_view(record, version, placement.context_steps)
     return placement
 
