@@ -308,7 +308,9 @@ def create_all(engine: Engine) -> None:
 
 def parse_utc(value: str) -> datetime:
     """Contract timestamp (ISO-8601, trailing Z) -> aware datetime."""
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if not value.endswith("Z"):
+        raise ValueError("timestamp must be UTC with a trailing Z")
+    return datetime.fromisoformat(value[:-1] + "+00:00")
 
 
 def iso_utc(value: datetime) -> str:

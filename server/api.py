@@ -43,6 +43,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from nexus_contracts import Heartbeat, Incident, validate_against_schema
 from server import auth, db
 from server.config import Settings, load_settings
+from server.payload import check_document, check_incident
 
 log = logging.getLogger("nexus.api")
 
@@ -257,6 +258,13 @@ def create_app(
             body["details"] = exc.details
         return JSONResponse(status_code=exc.status, content=body)
 
+    @app.exception_handler(Exception)
+    def _internal_error(_: Request, exc: Exception) -> JSONResponse:
+        # Never echo database errors (they can quote the document). Transient DB failures
+        # stay 5xx so agents retry them.
+        log.error("unhandled error", exc_info=exc)
+        return JSONResponse(status_code=500, content={"error": "internal error"})
+
     @app.exception_handler(RequestValidationError)
     def _bad_request(_: Request, exc: RequestValidationError) -> JSONResponse:
         details = [
@@ -332,6 +340,9 @@ def create_app(
     @app.post(f"{PREFIX}/incidents")
     def upsert_incident(body: JsonBody, principal: Auth) -> dict[str, Any]:
         inc: Incident = _validate("incident", Incident, body)
+        errors = check_incident(body)
+        if errors:
+            raise ApiError(400, "payload rejected", errors[:20])
         require_endpoint(principal, inc.endpoint_id)
         if not inc.incident_id.startswith(f"{inc.endpoint_id}:"):
             raise ApiError(
@@ -363,6 +374,9 @@ def create_app(
         principal: Auth,
     ) -> dict[str, Any]:
         hb: Heartbeat = _validate("heartbeat", Heartbeat, body)
+        errors = check_document(body, endpoint_id)
+        if errors:
+            raise ApiError(400, "payload rejected", errors[:20])
         require_endpoint(principal, endpoint_id)
         if hb.endpoint_id != endpoint_id:
             raise ApiError(

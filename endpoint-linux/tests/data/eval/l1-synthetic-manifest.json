@@ -1,0 +1,18 @@
+{
+  "scenario": "L1",
+  "endpoint_id": "linux-vm-01",
+  "start_utc": "2026-11-15T10:30:01.130Z",
+  "end_utc": "2026-11-15T10:30:07.100Z",
+  "root_pid": 4210,
+  "root_binary": "/usr/bin/python3",
+  "target": {"dst_ip": "192.168.20.10", "dst_port": 8443},
+  "connection_observed": true,
+  "steps": [
+    {"kind": "process", "role": "interp", "pid": 4210, "parent_pid": 1800, "binary": "/usr/bin/python3", "observed_at_utc": "2026-11-15T10:30:01.130Z"},
+    {"kind": "process", "role": "shell", "pid": 4211, "parent_pid": 4210, "binary": "/usr/bin/bash", "start_utc": "2026-11-15T10:30:02.000Z", "end_utc": "2026-11-15T10:30:07.100Z"},
+    {"kind": "process", "role": "reader", "pid": 4212, "parent_pid": 4211, "binary": "/usr/bin/cat", "start_utc": "2026-11-15T10:30:02.025Z", "end_utc": "2026-11-15T10:30:02.065Z", "wait_status": 0},
+    {"kind": "file", "pid": 4212, "path": "/lab/protected/confidential.txt", "operation": "read", "start_utc": "2026-11-15T10:30:02.025Z", "end_utc": "2026-11-15T10:30:02.065Z"},
+    {"kind": "process", "role": "client", "pid": 4215, "parent_pid": 4211, "binary": "/usr/bin/curl", "start_utc": "2026-11-15T10:30:05.890Z", "end_utc": "2026-11-15T10:30:07.100Z", "wait_status": 0},
+    {"kind": "connection", "pid": 4215, "protocol": "TCP", "direction": "outbound", "src_ip": "192.168.10.10", "src_port": 51542, "dst_ip": "192.168.20.10", "dst_port": 8443, "start_utc": "2026-11-15T10:30:05.890Z", "end_utc": "2026-11-15T10:30:07.100Z", "observed_by": "curl", "http_status": 200}
+  ]
+}

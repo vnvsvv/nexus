@@ -899,4 +899,5 @@ def test_results_keep_the_a3a_shapes(shipped):
     assert match.counted_process_id is None and match.distinct_count is None
     with pytest.raises(TypeError):
         match.bindings["x"] = "y"                                                 # still immutable
-    assert set(engine.state_sizes()) == {"seen_events", "suppression_entries", "candidate_events"}
+    assert set(engine.state_sizes()) == {"seen_events", "suppression_entries", "candidate_events", "threshold_keys",
+                                     "threshold_value_records", "threshold_witnesses"}
