@@ -28,9 +28,10 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import cache
+from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, Engine, select
 
 from server import db
 
@@ -125,7 +126,7 @@ def token_hash(token: str) -> str:
 
 
 def login(
-    conn: Connection,
+    engine: Engine,
     username: str,
     password: str,
     now: datetime,
@@ -133,57 +134,69 @@ def login(
 ) -> tuple[str, SessionInfo] | None:
     """Check the password and open a new session. None on any failure.
 
+    Three steps, so no database connection is held during the slow scrypt call:
+    1. a short read of the analyst row (connection returned to the pool right away);
+    2. scrypt verify with no connection held;
+    3. a short transaction that locks the row (SELECT ... FOR UPDATE) and re-checks
+       that the password hash is still the one verified and the analyst is still
+       enabled and unlocked, then records the outcome. A password change or disable
+       that lands during step 2 therefore makes the login fail.
+
     Every failure costs one scrypt call (a dummy one for unknown users) so the response
     time does not reveal whether a username exists, is disabled or is locked.
     """
     a = db.analysts
-    row = conn.execute(
-        select(a).where(a.c.username == username.strip().lower())
-    ).one_or_none()
+    name = username.strip().lower()
+    with engine.connect() as conn:
+        row = conn.execute(
+            select(a.c.analyst_id, a.c.password_hash).where(a.c.username == name)
+        ).one_or_none()
     if row is None or len(password) > MAX_PASSWORD_LEN:
         verify_password(password[:MAX_PASSWORD_LEN], _dummy_hash())
         return None
     ok = verify_password(password, row.password_hash)
-    locked = row.locked_until_utc is not None and row.locked_until_utc > now
-    if row.disabled or locked:
-        return None
-    if not ok:
-        # Atomic increment: two parallel wrong guesses both count.
-        failures = conn.execute(
-            a.update()
-            .where(a.c.analyst_id == row.analyst_id)
-            .values(failed_logins=a.c.failed_logins + 1)
-            .returning(a.c.failed_logins)
-        ).scalar_one()
-        if failures >= MAX_FAILED_LOGINS:
+
+    with engine.begin() as conn:
+        cur = conn.execute(
+            select(a).where(a.c.analyst_id == row.analyst_id).with_for_update()
+        ).one_or_none()
+        if cur is None or cur.password_hash != row.password_hash:
+            return None  # deleted or password changed while we were verifying
+        locked = cur.locked_until_utc is not None and cur.locked_until_utc > now
+        if cur.disabled or locked:
+            return None
+        if not ok:
+            # The row lock serialises parallel wrong guesses, so each one counts.
+            failures = cur.failed_logins + 1
+            values: dict[str, Any] = {"failed_logins": failures}
+            if failures >= MAX_FAILED_LOGINS:
+                values = {
+                    "failed_logins": 0,
+                    "locked_until_utc": now + timedelta(minutes=LOCKOUT_MINUTES),
+                }
             conn.execute(
-                a.update()
-                .where(a.c.analyst_id == row.analyst_id)
-                .values(
-                    failed_logins=0,
-                    locked_until_utc=now + timedelta(minutes=LOCKOUT_MINUTES),
-                )
+                a.update().where(a.c.analyst_id == cur.analyst_id).values(values)
             )
-        return None
-    conn.execute(
-        a.update()
-        .where(a.c.analyst_id == row.analyst_id)
-        .values(failed_logins=0, locked_until_utc=None)
-    )
-    token = secrets.token_urlsafe(32)
-    csrf = secrets.token_urlsafe(32)
-    expires = now + lifetime
-    conn.execute(
-        db.analyst_sessions.insert().values(
-            session_hash=token_hash(token),
-            analyst_id=row.analyst_id,
-            csrf_token=csrf,
-            created_utc=now,
-            last_seen_utc=now,
-            expires_utc=expires,
+            return None
+        conn.execute(
+            a.update()
+            .where(a.c.analyst_id == cur.analyst_id)
+            .values(failed_logins=0, locked_until_utc=None)
         )
-    )
-    return token, SessionInfo(row.analyst_id, row.username, row.role, csrf, expires)
+        token = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(32)
+        expires = now + lifetime
+        conn.execute(
+            db.analyst_sessions.insert().values(
+                session_hash=token_hash(token),
+                analyst_id=cur.analyst_id,
+                csrf_token=csrf,
+                created_utc=now,
+                last_seen_utc=now,
+                expires_utc=expires,
+            )
+        )
+    return token, SessionInfo(cur.analyst_id, cur.username, cur.role, csrf, expires)
 
 
 def lookup_session(

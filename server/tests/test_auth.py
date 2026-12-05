@@ -488,3 +488,69 @@ def test_read_password_rejects_short(monkeypatch) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO("short\n"))
     with pytest.raises(SystemExit):
         manage._read_password(True)
+
+
+# ---------- login concurrency (Anas's review: no connection held during scrypt,
+# re-check before creating the session) ----------
+
+
+def _during_verify(monkeypatch: pytest.MonkeyPatch, action) -> list[int]:
+    """Run `action` inside the real (non-dummy) password check of the next login."""
+    real = auth.verify_password
+    seen: list[int] = []
+
+    def spy(password: str, stored: str) -> bool:
+        result = real(password, stored)
+        if stored != auth._dummy_hash():
+            seen.append(1)
+            action()
+        return result
+
+    monkeypatch.setattr(auth, "verify_password", spy)
+    return seen
+
+
+@requires_db
+def test_no_connection_held_during_password_check(client, engine, monkeypatch) -> None:
+    checked_out: list[int] = []
+    seen = _during_verify(
+        monkeypatch, lambda: checked_out.append(engine.pool.checkedout())
+    )
+    assert _login(client, "alice").status_code == 200
+    assert seen and checked_out == [0]
+
+
+@requires_db
+def test_password_changed_during_login_gives_no_session(
+    client, engine, monkeypatch
+) -> None:
+    _during_verify(
+        monkeypatch,
+        lambda: manage.set_password("alice", "a brand new password", engine),
+    )
+    r = _login(client, "alice")  # old password, verified just before the change
+    assert r.status_code == 401 and r.json() == {"error": "invalid credentials"}
+    assert "set-cookie" not in r.headers
+    assert _sessions(engine) == []
+
+
+@requires_db
+def test_disabled_during_login_gives_no_session(client, engine, monkeypatch) -> None:
+    _during_verify(monkeypatch, lambda: manage.disable_analyst("alice", engine))
+    assert _login(client, "alice").status_code == 401
+    assert _sessions(engine) == []
+
+
+@requires_db
+def test_wrong_guesses_still_counted_after_split(client, engine) -> None:
+    for i in range(auth.MAX_FAILED_LOGINS - 1):
+        _login(client, "alice", "wrong password!")
+        with engine.connect() as conn:
+            failed = conn.execute(
+                select(db.analysts.c.failed_logins).where(
+                    db.analysts.c.username == "alice"
+                )
+            ).scalar_one()
+        assert failed == i + 1
+    _login(client, "alice", "wrong password!")
+    assert _login(client, "alice").status_code == 401  # locked

@@ -296,8 +296,8 @@ def create_app(
             raise ApiError(
                 400, "bad request", ["username and password required"]
             ) from exc
-        with engine.begin() as conn:
-            result = auth.login(conn, creds.username, creds.password, _now(), lifetime)
+        # auth.login manages its own short connections; none is held during scrypt.
+        result = auth.login(engine, creds.username, creds.password, _now(), lifetime)
         user = creds.username.strip().lower()
         if result is None:
             log.warning("login failed", extra={"fields": {"analyst": user}})
