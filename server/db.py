@@ -298,7 +298,8 @@ def get_engine(url: str | None = None) -> Engine:
         from server.config import load_settings
 
         url = load_settings().db_url
-    return create_engine(url, pool_pre_ping=True)
+    # hide_parameters: a failing statement's log/exception never carries the document (review N2).
+    return create_engine(url, pool_pre_ping=True, hide_parameters=True)
 
 
 def create_all(engine: Engine) -> None:
