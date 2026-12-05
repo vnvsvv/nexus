@@ -3,7 +3,7 @@
 M7 does not decide whether the engine would have suppressed a run. A run is
 CONTEXT_ONLY only when a supplied record satisfies C1-C5. Records never anchor a run and
 never change an anchored run's status. Every input in the tests is SYNTHETIC: Core's
-recorder does not exist yet.
+recorder (PR #25) writes another format, and the record interface is pending agreement.
 """
 
 from collections import Counter, defaultdict

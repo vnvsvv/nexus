@@ -1,8 +1,11 @@
 """M7 case C (design §6): context-only runs from Core suppression records.
 
 Every input here is SYNTHETIC: incidents built by the real A4a builder from synthetic
-events, then edited in memory, and hand-written suppression records. Core's recorder
-does not exist yet, so no record here came from Core.
+events, then edited in memory, and hand-written suppression records. The one exception
+is the a4b-context-eviction fixture: incidents from PR #25's A4b-B builder on synthetic
+events, and a record converted from that builder's output by a review adapter (see the
+fixture README). Core's own records use another format; the record interface is pending
+agreement, so no record here is in a format Core emits.
 """
 
 import gzip

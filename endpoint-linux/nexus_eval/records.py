@@ -1,9 +1,12 @@
 """Core suppression records (design §6): an optional, versioned lab artifact.
 
 Not a contract object: Anas decided records live outside `contracts/` (design §12a).
-Core's recorder does not exist yet, so this reader follows the design's field table and
-is tested only with SYNTHETIC records. Fields the design leaves open are listed in the
-package README ("Suppression records") as questions for the Core owner.
+Core's recorder is part of PR #25 (A4b-B, not merged when this was written). Its records
+use another format (other field and disposition names, no bound events), which this
+reader does not accept: the Core/M7 record interface is pending agreement. Until then this
+reader follows the design's field table and is tested only with SYNTHETIC records. Fields
+the design leaves open are listed in the package README ("Suppression records") as
+questions for the Core owner.
 """
 
 import json

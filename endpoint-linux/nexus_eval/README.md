@@ -341,8 +341,12 @@ correct against one, otherwise unverifiable.
 A repeated run that Core added to an existing incident only as context is
 `CONTEXT_ONLY`, never detected and never missed. It needs a **Core suppression
 record**: M7 does not judge whether the engine would have suppressed the run. Core's
-recorder does not exist yet (A4b-B). Until it does, every record in the tests is
-**synthetic**, and with no record file no run can be `CONTEXT_ONLY`.
+recorder is part of PR #25 (A4b-B, not merged when this was written), but it writes
+another format (other field and disposition names, no bound events), which this reader
+does not accept. The Core/M7 record interface is **pending agreement**. Until then every
+record in the tests is **synthetic** (one fixture record is converted from PR #25's
+builder output by a review adapter), and with no record file no run can be
+`CONTEXT_ONLY`.
 
 **Record file.** JSON lines, one record per suppressed match, then one summary line.
 The fields follow design §6:
