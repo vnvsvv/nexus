@@ -16,7 +16,7 @@ from nexus_endpoint_core import EngineLimits, EngineResult, SuppressedMatch, loa
 from nexus_endpoint_core.engine import check_match_consistency, check_suppressed_consistency, suppression_key
 from nexus_endpoint_core.incident import (MAX_EVIDENCE, BuilderStats, IncidentBuilder, IncidentBuilderError, IncidentLimits,
                                           _Unrepresentable)
-from test_incident_a4a import BASH, CURL, LAB_BIN, LIN, PY, RULES, Pipe, check, counter_ids, gap_codes, l1, lin, scan
+from test_incident_a4a import NOW, BASH, CURL, LAB_BIN, LIN, PY, RULES, Pipe, check, counter_ids, gap_codes, l1, lin, scan
 
 SH = f"{LIN}:sh"
 
@@ -468,7 +468,8 @@ def test_rule_match_capacity_rolls_over_with_one_immutable_predecessor_link(ship
     for p in frozen:
         pipe.builder.ack(p)
     pipe.feed(fam(4, "f4", 4))                                                # joins the NEWEST incident of the root
-    assert pipe.builder._by_root[SH] == ids[1] and pipe.builder.incident_ids() == (ids[1],)   # the closed predecessor is released
+    assert pipe.builder._by_root[SH] == ids[1]
+    assert pipe.builder.incident_ids() == ids                                 # B1: the closed predecessor is kept until its window is due
     (newer,) = pipe.builder.flush()
     assert (newer.incident_id, newer.version, len(newer.to_dict()["rule_matches"])) == (ids[1], 2, 2)
 
@@ -1236,3 +1237,196 @@ def test_the_schema_cache_keeps_digests_not_events_and_is_bounded(shipped):
     assert dict(pipe.builder.retained_sizes())["schema_cache"] == len(cache)
     other = threshold_pipe(shipped)
     assert other.builder._schema_ok is not cache or other.builder is pipe.builder    # per builder, not process-wide
+
+
+# ================================================================== B1: closure, acknowledgement and release are separate
+def normalized(latest: dict[str, dict]) -> list[dict]:
+    """The final semantic content of every incident, without ids, version numbers or timestamps."""
+    index = {incident_id: n for n, incident_id in enumerate(latest)}
+    out = []
+    for doc in latest.values():
+        process_of = {e["event_id"]: e["event"]["process_instance_id"] for e in doc["evidence"]}
+        out.append({
+            "related": [index[r] for r in doc["related_incident_ids"]],
+            "matches": sorted((m["rule_id"], tuple(sorted(process_of[b] for b in m["bindings"].values())))
+                              for m in doc["rule_matches"]),
+            "roles": sorted({(e["event"]["process_instance_id"], e["role"]) for e in doc["evidence"]}),
+            "response": doc["local_response"],
+        })
+    return out
+
+
+def run_schedule(shipped, events, *, ack_each: bool, **builder):
+    pipe = Pipe(shipped, **builder)
+    latest: dict[str, dict] = {}
+
+    def flush():
+        for pending in pipe.builder.flush():
+            latest[pending.incident_id] = pending.to_dict()
+            pipe.builder.ack(pending)
+
+    for event in events:
+        pipe.feed(event)
+        if ack_each:
+            flush()
+    for _ in range(3):
+        flush()
+    return pipe, normalized(latest)
+
+
+def forced_rollover_events():
+    """B1 reproduction 2: max_rule_matches=1. The L2 story p1 is the predecessor's match; one scanner rolls it over; the
+    L2 story p2 then repeats the key (NX-LIN-003, sh) inside the predecessor's window."""
+    return [sh_start(), *lab("p1", 1), lin("process_start", "scan", 10, parent="sh", binary=PY), *scan(10.0, 15, step=0.2),
+            *lab("p2", 30), lin("file_access", "sh", 600, binary=BASH)]
+
+
+def default_capacity_events():
+    """B1 reproduction 1: default limits. One L2 match plus 13 scanner matches bind 197 events; the 14th would make 212 > 200
+    and rolls over. Then p2 repeats (NX-LIN-003, sh) at 80 s."""
+    events = [sh_start(), *lab("p1", 1)]
+    for i in range(16):
+        name, t = f"scan{i}", 2.0 + 3 * i
+        events += [lin("process_start", name, t, parent="sh", binary=PY), *scan(t + 0.1, 15, proc=name, step=0.1)]
+    return [*events, *lab("p2", 80), lin("file_access", "sh", 600, binary=BASH)]
+
+
+@pytest.mark.parametrize("events,limits,p2_role", [
+    (forced_rollover_events, IncidentLimits(max_rule_matches=1), "context"),
+    (default_capacity_events, IncidentLimits(), None),
+], ids=["forced-rule-match-capacity", "default-evidence-capacity"])
+def test_an_in_order_repeat_after_a_rollover_does_not_depend_on_the_ack_schedule(shipped, events, limits, p2_role):
+    every, end = (run_schedule(shipped, events(), ack_each=flag, limits=limits) for flag in (True, False))
+    assert every[0].builder.stats().merges_overflowed == end[0].builder.stats().merges_overflowed == 1
+    assert every[1] == end[1]                                                 # roles, bindings, response candidates
+    content = every[1]
+    assert len(content) == 2 and content[1]["related"] == [0]                 # no third incident: p2 was not promoted
+    assert all(role != "matched" for process, role in content[0]["roles"] + content[1]["roles"] if process.endswith(":p2"))
+    if p2_role:
+        assert (f"{LIN}:p2", p2_role) in content[0]["roles"]                  # a further closed version of the predecessor
+    assert every[0].builder.stats().repeats_orphaned == end[0].builder.stats().repeats_orphaned == 0
+
+
+def test_a_rollover_closed_predecessor_keeps_its_keys_after_its_closed_version_is_acknowledged(shipped):
+    pipe = Pipe(shipped, limits=IncidentLimits(max_rule_matches=1))
+    pipe.feed(sh_start(), *lab("p1", 1), lin("process_start", "scan", 10, parent="sh", binary=PY), *scan(10.0, 15, step=0.2))
+    frozen = {p.incident_id: p for p in pipe.builder.flush()}
+    first, second = pipe.builder.incident_ids()
+    assert frozen[first].status == "closed" and frozen[second].status == "open"
+    for pending in frozen.values():
+        pipe.builder.ack(pending)
+    assert pipe.builder.incident_ids() == (first, second)                     # acknowledged and clean, but not due: retained
+    assert pipe.builder.flush() == ()                                         # nothing to publish, nothing released yet
+    assert pipe.builder.stats().incidents_released == 0
+    assert any(owner == first for owner in pipe.builder._keys.values())       # it still owns its suppression keys
+    close_at = pipe.builder._incidents[first].close_at
+    pipe.feed(*lab("p2", 30))                                                 # an in-order repeat inside the original window
+    stats = pipe.builder.stats()
+    assert (stats.repeats_merged, stats.repeats_orphaned, stats.orphans_promoted) == (1, 0, 0)
+    (late,) = pipe.builder.flush()
+    assert (late.incident_id, late.version, late.status) == (first, 2, "closed")   # a further closed version, v1 untouched
+    assert frozen[first].version == 1 and any(e["role"] == "context" for e in late.to_dict()["evidence"])
+    assert pipe.builder._incidents[first].close_at == close_at                # the original window is never extended
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["event-time", "idle-clock"])
+def test_a_retained_predecessor_is_released_when_due_without_another_version_or_ack(shipped, live):
+    now = [NOW + timedelta(seconds=40)]
+    pipe = Pipe(shipped, limits=IncidentLimits(max_rule_matches=1), **({"clock": lambda: now[0]} if live else {}))
+    pipe.feed(sh_start(), *lab("p1", 1), lin("process_start", "scan", 10, parent="sh", binary=PY), *scan(10.0, 15, step=0.2))
+    for pending in pipe.builder.flush():
+        pipe.builder.ack(pending)
+    first, second = pipe.builder.incident_ids()
+    close_at = pipe.builder._incidents[first].close_at
+    pipe.feed(lin("file_access", "sh", 60, binary=BASH))                      # still inside the window: not due
+    assert pipe.builder.flush() == () and first in pipe.builder.incident_ids()
+    if live:
+        now[0] = close_at + timedelta(seconds=61)                             # quiet host: only the clock moved
+    else:
+        pipe.feed(lin("file_access", "sh", 200, binary=BASH))                 # replay: the watermark passes close_at + grace
+    pipe.builder.flush()
+    assert first not in pipe.builder.incident_ids()                           # released by the sweep, no ack needed
+    assert pipe.builder.stats().incidents_released >= 1
+    sizes, bounds = pipe.builder.retained_sizes(), pipe.builder.retained_bounds()
+    assert all(sizes[k] <= bounds[k] for k in sizes)
+    assert sizes["suppression_keys"] <= bounds["suppression_keys"] and first not in pipe.builder._keys.values()
+
+
+def test_a_naturally_closed_incident_is_still_released_by_its_acknowledgement(shipped):
+    pipe = threshold_pipe(shipped)
+    pipe.feed(lin("file_access", "scan", 400, parent="sh", binary=PY))
+    (v,) = pipe.builder.flush()
+    pipe.builder.ack(v)
+    assert pipe.builder.incident_ids() == () and pipe.builder.stats().incidents_released == 1
+
+
+# ================================================================== N5: an orphan's root is checked against the graph before promotion
+def forged_root_repeat(pipe: Pipe, root: str) -> tuple[SuppressedMatch, object]:
+    event = scan(2, 1)[0]
+    pipe.graph.apply(event)
+    (repeat,) = pipe.engine.evaluate(pipe.graph, event).suppressed
+    inner = dataclasses.replace(repeat.match, root_process_instance_id=root)
+    forged = SuppressedMatch(rule=repeat.rule, root_process_instance_id=root, matched_at=repeat.matched_at,
+                             trigger_event_id=repeat.trigger_event_id, bindings=dict(repeat.bindings),
+                             events=dict(repeat.events), match=inner)
+    return forged, event
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_an_orphan_whose_root_is_not_on_the_ancestry_of_its_bound_process_is_refused(shipped, strict):
+    pipe = orphan_pipe(shipped, strict=strict)
+    pipe.graph.apply(lin("process_start", "other", 1.5, parent="sh", binary=PY))      # a known, unrelated process
+    forged, event = forged_root_repeat(pipe, f"{LIN}:other")
+    if strict:
+        with pytest.raises(IncidentBuilderError, match="permitted ancestry"):
+            pipe.builder.process(pipe.graph, event, EngineResult((), (forged,)))
+    else:
+        pipe.builder.process(pipe.graph, event, EngineResult((), (forged,)))
+        assert pipe.builder.stats().matches_unrepresentable == 1
+    stats = pipe.builder.stats()
+    assert pipe.builder.incident_ids() == () and (stats.orphans_promoted, stats.repeats_orphaned) == (0, 0)
+
+
+def test_an_orphan_with_the_engines_own_root_is_still_promoted_and_not_rerooted(shipped):
+    pipe = orphan_pipe(shipped)
+    pipe.feed(*scan(2, 1))
+    (doc,) = docs(pipe)
+    assert doc["root_process_instance_id"] == SH and pipe.builder.stats().orphans_promoted == 1
+    assert not any("could not be checked" in g["message"] for g in doc["gaps"])
+
+
+def test_root_consistency_follows_the_engines_boundaries(shipped):
+    from nexus_endpoint_core import ProcessGraph
+    from nexus_endpoint_core.engine import DEFAULT_ROOT_STOP_BINARIES, root_consistency
+    graph = ProcessGraph()
+    for event in (lin("process_start", "init", 0, binary="/usr/lib/systemd/systemd"),
+                  lin("process_start", "sh", 1, parent="init", binary=BASH),
+                  lin("process_start", "mid", 2, parent="sh", binary=PY),
+                  lin("process_start", "scan", 3, parent="mid", binary=PY),
+                  lin("process_start", "orphaned", 4, parent="ghost", binary=PY)):     # "ghost" becomes a placeholder
+        graph.apply(event)
+    check = lambda bound, root, cap=3: root_consistency(graph, [f"{LIN}:{p}" for p in bound], f"{LIN}:{root}", cap,  # noqa: E731
+                                                       DEFAULT_ROOT_STOP_BINARIES)
+    assert check(["scan"], "scan") == check(["scan"], "mid") == check(["scan"], "sh") == "verified"
+    assert check(["scan"], "init") == "contradicted"                           # beyond a stop-list process
+    assert check(["scan"], "sh", cap=1) == "contradicted"                      # beyond max_ancestors
+    assert check(["scan"], "mid", cap=1) == "verified"
+    assert check(["scan"], "other") == "contradicted"                          # not an ancestor at all
+    assert check(["orphaned"], "ghost") == "contradicted"                      # a placeholder is never a root
+    assert check(["never-seen"], "sh") == "unavailable"                        # nothing is proven without the graph
+    assert check(["never-seen", "scan"], "sh") == "verified" and check(["never-seen", "scan"], "other") == "unavailable"
+
+
+# ================================================================== N1: a late fresh detection joins the newest generation
+def test_a_late_fresh_detection_older_than_the_predecessor_joins_the_newest_generation(shipped):
+    """Documented policy: there is no lower time bound. A fresh detection joins the newest incident of its root while
+    ``matched_at < close_at``, however old it is; the successor's ``detected_at_utc`` may then precede its predecessor's.
+    Generations are ordered by their link, never by detection time."""
+    pipe = Pipe(shipped, limits=IncidentLimits(max_rule_matches=2))
+    pipe.feed(sh_start(), fam(1, "f1", 50), fam(2, "f2", 51), fam(3, "f3", 52))     # f3 rolls over into a successor
+    first, second = pipe.builder.incident_ids()
+    pipe.feed(fam(4, "f4", 5))                                                # arrives late, older than the predecessor
+    out = {d["incident_id"]: d for d in docs(pipe)}
+    assert [m["rule_id"] for m in out[second]["rule_matches"]] == ["NX-LIN-103", "NX-LIN-104"]
+    assert out[second]["related_incident_ids"] == [first] and len(pipe.builder.incident_ids()) == 2
+    assert out[second]["detected_at_utc"] < out[first]["detected_at_utc"]

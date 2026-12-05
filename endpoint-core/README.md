@@ -874,7 +874,8 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
 * Closing: an incident is due when the watermark (the newest event time seen; live, never later than the clock) reaches
   `match time + incident_window_seconds + close_grace_seconds` (5 s), or, live, when the clock reaches it plus
   `idle_close_seconds` (60 s) instead of the grace. Closing is sticky. Its state is released only when the closed
-  version is acknowledged. Both values are provisional until measured.
+  version is acknowledged and, for an incident that a rollover closed, only once its own window is due (a repeat inside that
+  window must still reach it, whenever the closed version was acknowledged). Both values are provisional until measured.
 * **Closed version 1.** Normally version 1 is open and a later version closes the incident. An incident that is already
   due when it is first flushed (a late event, a jump in replayed event time, a quiet live host) is published as a closed
   version 1 only, with no intermediate open version. The contract allows it, and the server upsert in PR #12 and the
@@ -1012,7 +1013,7 @@ single and sequence rules, `(rule, counting process)` for threshold rules; `engi
 | Merge would exceed `max_rule_matches` (default 16), 50 protected processes or 200 bound events | **rollover**: a new related incident (`merges_overflowed`); required data is never truncated; the predecessor becomes **sticky-closing** (its next version is closed, its content is not rewritten, never reopened; its suppression keys can no longer extend its window, a valid late repeat can still add context as another closed version); a refused rollover changes nothing |
 | Repeat whose suppression key an open incident owns | its bound events join as `context` (no `rule_match`; an already-bound event stays `matched`), `close_at` extends (not when closing); `repeats_merged` / `repeats_duplicate` |
 | Repeat with no such owner (released, refused, dropped, past its window) | **orphan**: promoted on its own `EngineMatch` metadata (consistent, complete) as a detection, with an `OTHER` gap; refused like any unrepresentable match otherwise (`repeats_orphaned`, `orphans_promoted`) |
-| Addition for an incident that is already closing (event time before `close_at`) | another **closed** version (`late_additions`); closure is sticky; released only when the last closed version is acknowledged and nothing newer is pending |
+| Addition for an incident that is already closing (event time before `close_at`) | another **closed** version (`late_additions`); closure is sticky; released only when the last closed version is acknowledged and nothing newer is pending (a rollover-closed one also waits until its own window is due) |
 | Repeat without `SuppressedMatch.match` | cannot be checked or merged: strict raises, non-strict counts `repeats_unsupported` |
 
 * **Revalidation at consumption.** The engine's own repeats skip the structural check, so the builder runs, for every repeat:
@@ -1066,4 +1067,4 @@ single and sequence rules, `(rule, counting process)` for threshold rules; `engi
   a duplicate detection is a no-op. Everything else (single-match documents, refusals of malformed matches, atomicity, frozen versions)
   is unchanged and checked by differential against the A4b-A baseline.
 * **Limits.** A repeat adds its own bound events only (no neighbourhood of non-detection events: A4b-C). After a restart the indexes and tombstones are empty
-  (an orphan repeat then has no predecessor link). Two incidents of one root can both be open after a rollover; repeats follow their key's owner.
+  (an orphan repeat then has no predecessor link). Since the rollover closes the predecessor, only the newest incident of a root is open; a closed predecessor is retained until its original window is due and repeats follow their key's owner. A fresh detection older than the predecessor still joins the newest generation (no lower time bound; the successor's `detected_at_utc` can precede the predecessor's). A promoted orphan's root is checked against the graph (`root_consistency`): a contradicted root is refused, an unverifiable one is promoted with an `OTHER` gap, none is re-rooted.

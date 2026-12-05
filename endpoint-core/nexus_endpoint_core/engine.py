@@ -249,7 +249,7 @@ log = logging.getLogger(__name__)
 
 __all__ = ["DEFAULT_ROOT_STOP_BINARIES", "DisabledRule", "Disposition", "EngineLimits", "EngineMatch", "EngineResult",
            "EngineStats", "IndexEntry", "RuleEngine", "RuleEngineError", "SuppressedMatch", "check_match_consistency",
-           "check_suppressed_consistency", "events_agree", "suppression_key"]
+           "check_suppressed_consistency", "events_agree", "root_consistency", "suppression_key"]
 
 Disposition = Literal["evaluated", "duplicate", "future", "foreign", "bad_identity", "not_in_graph", "no_rules"]
 
@@ -784,6 +784,42 @@ def _select_root(graph: ProcessGraph, node: Any, max_ancestors: int, stop_binari
     parent = graph.get(parent_id) if parent_id is not None else None
     return _Root(current.process_instance_id, parent is not None and parent.placeholder,
                  parent_id is not None and parent is None)
+
+
+def root_consistency(graph: ProcessGraph, process_ids: Collection[str], root_id: str, max_ancestors: int,
+                     stop_binaries: frozenset[str]) -> Literal["verified", "unavailable", "contradicted"]:
+    """Is ``root_id`` a root that ``_select_root`` could have chosen from one of the bound ``process_ids``?
+
+    It follows the same OBSERVED parent links, generation cap and boundaries (a missing parent, a placeholder, a visited
+    process, a stop-list process). ``verified``: the root lies on the permitted climb of some bound process.
+    ``contradicted``: every bound process is known, its permitted climb ended at a boundary or the cap, and the root is
+    not on any of them. ``unavailable``: the graph cannot tell (a bound process or a parent is no longer observed), so
+    nothing is proven either way. Necessary, not sufficient: it does not pick the anchor a rule used, so it never
+    re-roots a detection."""
+    unavailable = False
+    for process_id in dict.fromkeys(process_ids):
+        node = graph.get(process_id)
+        if node is None:
+            unavailable = True
+            continue
+        if node.process_instance_id == root_id:
+            return "verified"
+        current, visited = node, {process_id}
+        for _ in range(max_ancestors):
+            parent_id = current.parent_process_instance_id
+            if parent_id is None:
+                break
+            parent = graph.get(parent_id)
+            if parent is None:
+                unavailable = True
+                break
+            if parent.placeholder or parent.process_instance_id in visited or _file_name(parent.binary) in stop_binaries:
+                break
+            if parent.process_instance_id == root_id:
+                return "verified"
+            visited.add(parent.process_instance_id)
+            current = parent
+    return "unavailable" if unavailable else "contradicted"
 
 
 # ---------------------------------------------------------------------------------------------- sequence helpers

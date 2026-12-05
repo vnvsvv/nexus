@@ -31,6 +31,10 @@ generation), DETECTION (rule, trigger, bindings: one ``rule_match`` each) and SU
       window). It is promoted as a detection of its own, from its own ``EngineMatch`` metadata, never from an old
       detection: it joins the root's open incident or starts one, and says so in an ``OTHER`` gap. Its metadata must be
       complete and consistent (``check_suppressed_consistency``); otherwise it is refused like any unrepresentable match.
+      Its root is also checked against the graph (``root_consistency``: the engine's observed-link climb, generation cap and
+      stop boundaries): a root that is on no permitted ancestry of the bound process(es) is refused; when the graph cannot
+      tell (an ancestor is no longer observed) the orphan is promoted with that said in its ``OTHER`` gap. The root is never
+      replaced and never claimed proven.
     * Evidence is one pool per incident keyed by event id: an event that is already there must AGREE with the new one
       (``events_agree``); a contradiction is refused, nothing is substituted. When the pool exceeds 200, context is dropped
       by class (matched never, lifecycle of root and bound processes, lifecycle of other processes, activity) and then
@@ -44,15 +48,21 @@ generation), DETECTION (rule, trigger, bindings: one ``rule_match`` each) and SU
       frozen version (``stale``), so an unpublishable repeat event must be (and is) refused at admission.
     * LATE events: an addition with event time before ``close_at`` joins a closing (not yet released) incident and makes
       another CLOSED version (``late_additions``); closure is sticky and the incident is released only when its last
-      closed version is acknowledged and nothing newer is pending. After release a late repeat is an orphan with the
-      remembered predecessor.
+      closed version is acknowledged and nothing newer is pending AND, for an incident that a rollover closed, its
+      original window is due (same watermark and clock rules as any other incident; ``flush()`` releases it then,
+      without another version or acknowledgement). Closure, acknowledgement and release are three separate things:
+      releasing a rollover-closed predecessor early would orphan an in-order repeat of a key it still owns, and the
+      result would depend on when the caller acknowledged. A late fresh detection has no lower time bound: it joins the
+      newest incident of its root while ``matched_at < close_at``, so a successor's ``detected_at_utc`` can precede its
+      predecessor's (generations are ordered by their link, never by detection time). After release a late repeat is
+      an orphan with the remembered predecessor.
     * RESPONSE. ``local_response`` never claims an outcome. With one distinct (action, target) it names it as before. With
       several distinct targets it names NONE and lists the candidates; ``response_candidates()`` returns every
       candidate. A merge never retargets, and a published target is withdrawn rather than replaced. The gate (A6)
       must fail closed on an ambiguous target and must not derive a response from an incident's first target.
     * Optional lab SUPPRESSION RECORDER (off by default, ``max_suppression_records``): one ``SuppressionOccurrence`` per
-      suppression handled, with a stable id (retry deduplication), the disposition and the first FROZEN version that
-      contains it. Bounded; a full buffer discards the oldest and counts ``suppression_records_lost``. It never
+      suppression handled, with a stable id (retry deduplication), the disposition and the first frozen version at or
+      after handling, in which ``evidence`` (complete, partial or none of the events it bound) was CHECKED. Bounded; a full buffer discards the oldest and counts ``suppression_records_lost``. It never
       influences detection or aggregation, performs no I/O, and a refused (strict) call leaves no record.
 
 Publishing protocol (frozen versions)
@@ -68,7 +78,8 @@ Publishing protocol (frozen versions)
       a failed or ambiguous persistence attempt the caller simply resubmits the same frozen version, which the next
       ``flush()`` returns again, so no version number is ever reused for different bytes.
     * A4a has no durable store. Tests acknowledge with test doubles. Real server delivery must wait for A5.
-    * The state of an incident is released only when its closed version is acknowledged.
+    * The state of an incident is released only when its closed version is acknowledged (and, after a rollover, when its
+      original window is due: see LATE events).
 
 Incident ids (one (incident_id, version) must never name two documents)
     * The default id is ``<endpoint>:INC-<detected yyyymmddThhmmss>-<16 hex>``: 64 random bits, redrawn if in use.
@@ -236,7 +247,8 @@ from pydantic import ValidationError
 # The engine's own value canonicalization (IP fields as addresses, Windows strings case-folded): A4a must count a
 # threshold match's witnessed values exactly as the engine counted distinct_count. Private to the package, read-only.
 from .engine import (_UNUSABLE, EngineMatch, EngineResult, RuleEngine, SuppressedMatch, _canonical_value,
-                     check_match_consistency, check_suppressed_consistency, events_agree, suppression_key)
+                     check_match_consistency, check_suppressed_consistency, events_agree, root_consistency,
+                     suppression_key)
 from .graph import ProcessGraph, format_utc, parse_utc
 from .graph import ProcessNode as GraphNode
 from .rules import MAX_LINEAGE_DEPTH, Rule
@@ -400,6 +412,7 @@ class _State:
     unversioned: dict = field(default_factory=dict)   # recorder: occurrence id -> its bound event ids, waiting for a frozen
     #                                                   version (bounded by the recorder buffer: an evicted record leaves)
     superseded: bool = False             # a newer incident of the same root exists: never the predecessor of a later one
+    rolled: bool = False                 # closed by a rollover, not by its own window: released only once that window is due
 
 
 def _identity(pending: PendingVersion) -> tuple:
@@ -447,7 +460,7 @@ class _Snapshot:
     matched_ids: frozenset[str]
     dropped_nodes: int
     dropped_events: int
-    origins: tuple[str, ...] = ()              # per match: "fresh", or "orphan" (promoted from a repeat)
+    origins: tuple[str, ...] = ()              # per match: "fresh", "orphan" (promoted from a repeat) or "orphan?" (its root could not be checked)
     skipped: int = 0                           # new context a repeat could not have kept (counted, never copied or checked)
     inexact: bool = False                      # after a merge the dropped counts are lower bounds, so they are not published
 
@@ -527,6 +540,7 @@ class _Work:
     omitted: int = 0
     predecessor: Any = None                    # new incidents only: a _Work, a _State, or an id string
     closing: bool = False
+    rolled: bool = False                       # closed by a rollover (see _State.rolled)
     occurrences: list = field(default_factory=list)       # recorder: (occurrence id, bound event ids)
     incident_id: str | None = None
     touched: bool = False                      # a retained incident whose state this call changes
@@ -669,6 +683,7 @@ class IncidentBuilder:
         self.strict: Final = bool(strict)
         self._engine_binding_cap: Final = engine.limits.max_threshold_bindings
         self._engine_limits: Final = engine.limits
+        self._root_stop: Final = engine.root_stop_binaries
         self._id_factory = id_factory
         self._clock = clock
         self._agent_version = agent_version
@@ -782,6 +797,7 @@ class IncidentBuilder:
             state.dirty = state.dirty or work.dirty
             if work.closing and not state.closing:
                 state.closing, state.dirty = True, True          # sticky: rolled over, its next version is closed
+            state.rolled = state.rolled or work.rolled
             state.keys, state.omitted = frozenset(work.keys), work.omitted
             if work.stale:
                 state.stale = True
@@ -843,7 +859,7 @@ class IncidentBuilder:
             assert state.snapshot is not None
             work = _Work(state.body["root_process_instance_id"], state.snapshot, state.detected_at, state.close_at,
                          state=state, stale=state.stale, keys=set(state.keys), omitted=state.omitted,
-                         closing=state.closing)
+                         closing=state.closing, rolled=state.rolled)
             stage.works[id(state)] = work
         return work
 
@@ -876,7 +892,7 @@ class IncidentBuilder:
                    for m in snapshot.matches)
 
     def _admit_fresh(self, stage: _Stage, graph: ProcessGraph, match: EngineMatch, *, orphan: bool = False,
-                     repeat: SuppressedMatch | None = None) -> str:
+                     repeat: SuppressedMatch | None = None, root_unchecked: bool = False) -> str:
         """A detection that is its own rule match: a fresh match, or an orphan repeat promoted on its own metadata.
         Returns what happened: merged, created, duplicate or dropped."""
         root = match.root_process_instance_id
@@ -889,7 +905,7 @@ class IncidentBuilder:
             stage.counts["repeats_duplicate" if orphan else "matches_duplicate"] += 1
             self._stage_record(stage, repeat, "duplicate", latest, represented=True)
             return "duplicate"
-        snap = replace(snap, origins=("orphan" if orphan else "fresh",))
+        snap = replace(snap, origins=(("orphan?" if root_unchecked else "orphan") if orphan else "fresh",))
         if mergeable:
             try:
                 merged = self._merge(latest.snapshot, snap, fresh=True)
@@ -930,7 +946,7 @@ class IncidentBuilder:
         stage.created.append(work)
         stage.by_root[root] = work
         if rolled and latest is not None:       # the predecessor is superseded: sticky-closing, never extended or reopened
-            latest.closing = latest.touched = True
+            latest.closing = latest.rolled = latest.touched = True
         self._own(stage, work, match)
         stage.counts["evidence_truncated"] += draft.truncated_evidence
         stage.counts["nodes_truncated"] += draft.truncated_nodes
@@ -962,8 +978,14 @@ class IncidentBuilder:
             raise _Unrepresentable(str(exc)) from exc
         owner = self._owner(stage, key)
         if owner is None or owner.root != match.root_process_instance_id or not match.matched_at < owner.close_at:
+            # Promotion makes a detection and a response candidate of this root, so the root must not contradict the graph.
+            verdict = root_consistency(graph, match.process_by_step.values(), match.root_process_instance_id,
+                                       match.rule.context.max_ancestors, self._root_stop)
+            if verdict == "contradicted":
+                raise _Unrepresentable(f"the root {match.root_process_instance_id} of the repeat is not on the permitted "
+                                       f"ancestry of its bound process(es) in the graph (max_ancestors, stop boundaries)")
             stage.counts["repeats_orphaned"] += 1
-            self._admit_fresh(stage, graph, match, orphan=True, repeat=repeat)
+            self._admit_fresh(stage, graph, match, orphan=True, repeat=repeat, root_unchecked=verdict == "unavailable")
             return
         base = owner.snapshot
         known = {e.event_id: e for e in base.chosen}
@@ -1228,6 +1250,9 @@ class IncidentBuilder:
             if not state.dirty:
                 if state.unversioned and state.acked_version:
                     self._assign_versions(state, state.acked_version)   # nothing new: already in the acknowledged version
+                if (state.rolled and state.acked_identity is not None and state.acked_identity[2] == "closed"
+                        and self._due(state, watermark, now)):
+                    self._release(state, state.acked_version)   # a rollover-closed predecessor whose window is now due
                 continue
             try:
                 pending = self._freeze(state, watermark)
@@ -1270,22 +1295,8 @@ class IncidentBuilder:
             self._counters["versions_acked"] += 1
             if pending.status == "closed" and not state.dirty:
                 self._assign_versions(state, pending.version)       # nothing newer was added: it is in this version
-                del self._incidents[pending.incident_id]
-                root = state.body["root_process_instance_id"]
-                if self._by_root.get(root) == pending.incident_id:
-                    del self._by_root[root]
-                for key in state.keys:
-                    if self._keys.get(key) == pending.incident_id:
-                        del self._keys[key]
-                if self.limits.remembered_ids:
-                    self._released[pending.incident_id] = _Released(root, state.close_at, pending.version)
-                    if not state.superseded:      # an older generation released later must not displace the newest
-                        self._released_by_root[root] = pending.incident_id
-                    while len(self._released) > self.limits.remembered_ids:
-                        old_id, old = self._released.popitem(last=False)
-                        if self._released_by_root.get(old.root_process_instance_id) == old_id:
-                            del self._released_by_root[old.root_process_instance_id]
-                self._counters["incidents_released"] += 1
+                if self._releasable(state, self._watermark(), self._clock() if self._clock is not None else None):
+                    self._release(state, pending.version)
             return
         if state.acked_identity is not None and _identity(pending) == state.acked_identity:
             self._counters["acks_duplicate"] += 1
@@ -1302,6 +1313,32 @@ class IncidentBuilder:
         if self._clock is None:
             return self._newest
         return min(self._newest, self._clock())
+
+    def _releasable(self, state: _State, watermark: datetime | None, now: datetime | None) -> bool:
+        """Closure, acknowledgement and release are three things. A closed, acknowledged, clean incident is released
+        at once only when it closed because its own window ended. One that a rollover closed keeps its suppression keys
+        (so an in-order repeat still reaches it as a further closed version) until its original window is due, by the
+        same watermark and clock rules as any other incident: nothing here advances the watermark."""
+        return not state.rolled or self._due(state, watermark, now)
+
+    def _release(self, state: _State, version: int) -> None:
+        """Forget a closed incident whose last version (``version``) is acknowledged and which nothing newer follows."""
+        del self._incidents[state.incident_id]
+        root = state.body["root_process_instance_id"]
+        if self._by_root.get(root) == state.incident_id:
+            del self._by_root[root]
+        for key in state.keys:
+            if self._keys.get(key) == state.incident_id:
+                del self._keys[key]
+        if self.limits.remembered_ids:
+            self._released[state.incident_id] = _Released(root, state.close_at, version)
+            if not state.superseded:      # an older generation released later must not displace the newest
+                self._released_by_root[root] = state.incident_id
+            while len(self._released) > self.limits.remembered_ids:
+                old_id, old = self._released.popitem(last=False)
+                if self._released_by_root.get(old.root_process_instance_id) == old_id:
+                    del self._released_by_root[old.root_process_instance_id]
+        self._counters["incidents_released"] += 1
 
     def _due(self, state: _State, watermark: datetime | None, now: datetime | None) -> bool:
         if watermark is not None and watermark >= state.close_at + timedelta(seconds=self.limits.close_grace_seconds):
@@ -1595,9 +1632,11 @@ class IncidentBuilder:
         for m in matches:
             lineage_unestablished |= self._required_lineage(m, relationships, contradicted, gaps)
         for m, origin in zip(matches, snap.origins or ("fresh",) * len(matches), strict=True):
-            if origin == "orphan":
+            if origin in ("orphan", "orphan?"):
+                note = ("; its root could not be checked against the graph (ancestry no longer observed)"
+                        if origin == "orphan?" else "")
                 gaps.add("OTHER", f"{m.rule.id} was detected again while its earlier detection was no longer available "
-                         "(released, refused or dropped); this detection was promoted on its own metadata", [m.rule.id])
+                         f"(released, refused or dropped); this detection was promoted on its own metadata{note}", [m.rule.id])
         # A placeholder or fallback identity anywhere in the incident caps confidence at medium (docs/07 section 2.8,
         # docs/02 section 1), not only on the matched path.
         for event in chosen:
