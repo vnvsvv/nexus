@@ -15,6 +15,7 @@ This is the skeleton only. Every module states its job and its roadmap step; non
 | `gen_cert.sh` | self-signed TLS cert into `lab/pki/` | admin CLI | R3 |
 | `registry.py` | conntrack parser + `conntrack -E` loop | `nexus-registry` | R4 |
 | `correlator.py` | `correlate()`, pending retry, `pin()` | `nexus-correlator` | R5 (Gate G1) |
+| `model.py` | SHA-256-pinned model bundle loading (`NEXUS_MODEL_DIR`, `NEXUS_MODEL_SHA256`) | `nexus-flows` | R6 |
 | `flows.py` | NFStream, ML, flow linking, network alerts | `nexus-flows` | R6 |
 | `ti.py` | TI feeds, `enrich()`, VirusTotal cache | `nexus-ti` | R7 |
 | `response.py` | gateway command worker, `nft` argv builder | `nexus-response` | R8 |
@@ -70,5 +71,9 @@ TODO (R3+).
 ### With the dashboard (development)
 Bashar's dashboard dev server (`dashboard/`, Vite) proxies `/api/v1/incidents*` to `127.0.0.1:8000` and adds `Authorization: Bearer $NEXUS_MOCK_TOKEN`. To point it at this gateway instead of the mock, run the API on port 8000 as above and give both sides the same value: `NEXUS_DASHBOARD_TOKEN` here, `NEXUS_MOCK_TOKEN` in the dashboard shell. Then post an incident with an endpoint token (for example `tools/post_manual_incident.py`). Lab authentication for the dashboard (bearer token vs session cookie) is still open; see `STATUS.md`.
 
+`test_model.py` builds a 3-tree throwaway bundle in `tmp_path` and checks that a wrong or malformed `NEXUS_MODEL_SHA256` is refused before `model.joblib` is unpickled, that a bundle with another feature order or `feature_version` is refused, that a set but invalid `NEXUS_MODEL_DIR` never falls back to `DummyClassifier`, and that the fixture flow scores to a schema-valid `MLPrediction`.
+
 ## Run in the lab
 TODO (R9).
+
+Model bundle (R6): extract the reviewed `ids-rf-001` release into `/opt/nexus/models/ids-rf-001`, owned by root and read-only to the `nexus` user, then set `NEXUS_MODEL_DIR` and `NEXUS_MODEL_SHA256` (the digest published in `ml/reports/ids-rf-001.json`). The hash check cannot stop a file being swapped between hashing and loading, so the directory permissions are part of the protection.
