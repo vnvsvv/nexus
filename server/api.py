@@ -130,14 +130,29 @@ def create_app(
     def _api_error(_: Request, exc: ApiError) -> JSONResponse:
         body: dict[str, Any] = {"error": exc.error}
         if exc.details:
-            body["details"] = exc.details
+            # A schema message can quote a lone surrogate from the body; keep the reply encodable.
+            body["details"] = [
+                d.encode("utf-8", "replace").decode("utf-8") for d in exc.details
+            ]
         return JSONResponse(status_code=exc.status, content=body)
 
     @app.exception_handler(Exception)
     def _internal_error(_: Request, exc: Exception) -> JSONResponse:
         # Never echo database errors (they can quote the document). Transient DB failures
         # stay 5xx so agents retry them.
-        log.error("unhandled error", exc_info=exc)
+        # Log only the exception class and SQLSTATE: SQLAlchemy parameters and psycopg
+        # DETAIL/CONTEXT can quote the document (review N2).
+        orig = getattr(exc, "orig", None)
+        log.error(
+            "unhandled error",
+            extra={
+                "fields": {
+                    "error_class": type(exc).__name__,
+                    "cause_class": type(orig).__name__ if orig is not None else None,
+                    "sqlstate": getattr(orig, "sqlstate", None),
+                }
+            },
+        )
         return JSONResponse(status_code=500, content={"error": "internal error"})
 
     @app.exception_handler(RequestValidationError)
