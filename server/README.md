@@ -10,8 +10,9 @@ This is the skeleton only. Every module states its job and its roadmap step; non
 |---|---|---|---|
 | `config.py` | env vars + JSON-lines logging | all | R2 |
 | `db.py` | 11 tables (SQLAlchemy Core), indexes, `create_all` | all | R2 |
-| `manage.py` | `init-db`, `gen-token` | admin CLI | R2, R3 |
-| `api.py` | FastAPI for `openapi.yaml`, auth, SSE, incident view | `nexus-api` | R3 |
+| `manage.py` | `init-db`, `gen-token`, analyst accounts | admin CLI | R2, R3 |
+| `api.py` | FastAPI for `openapi.yaml`, auth, SSE, incident view, `/auth/*`, `/ui` | `nexus-api` | R3 |
+| `auth.py` | dashboard login: password hashing, sessions, CSRF/Origin checks | `nexus-api` | R3c |
 | `gen_cert.sh` | self-signed TLS cert into `lab/pki/` | admin CLI | R3 |
 | `registry.py` | conntrack parser + `conntrack -E` loop | `nexus-registry` | R4 |
 | `correlator.py` | `correlate()`, pending retry, `pin()` | `nexus-correlator` | R5 (Gate G1) |
@@ -67,8 +68,49 @@ The DB tests run only if the database name in `NEXUS_TEST_DB_URL` contains `test
 ## Run against mock server
 TODO (R3+).
 
+## Dashboard login (browser sessions, R3c)
+Two ways in, and they never mix:
+
+| Caller | Credential | Where it lives | CSRF check |
+|---|---|---|---|
+| Endpoint agent | `Authorization: Bearer <endpoint token>` (contract, unchanged) | agent `.env`, sha256 in `endpoints` | no |
+| Scripts/tools | `Authorization: Bearer $NEXUS_DASHBOARD_TOKEN` (contract, unchanged) | gateway env only | no |
+| Analyst in the browser | cookie `__Host-nexus_session` (Secure, HttpOnly, SameSite=Strict, Path=/) | random token in the cookie, sha256 in `analyst_sessions` | yes, on every non-GET |
+
+A request with an `Authorization` header is always treated as bearer and never falls back to the cookie. An analyst session can read `GET /api/v1/incidents*` but can never call agent routes.
+
+Routes (outside `/api/v1`, not in `openapi.yaml`):
+- `POST /auth/login` `{"username","password"}` -> 200 `{"username","role","csrf_token","expires_utc"}` + cookie. Every failure (unknown user, wrong password, disabled, locked) is the same 401 `invalid credentials`. Needs an allowed `Origin`.
+- `POST /auth/logout` -> 204, session revoked, cookie cleared.
+- `GET /auth/session` -> the same body as login, or 401. The SPA calls it on load.
+
+Rules:
+- Sessions expire after `NEXUS_SESSION_IDLE_MINUTES` (30) without a request, or `NEXUS_SESSION_MAX_HOURS` (8) after login, whichever is first. Every login creates a new session.
+- 5 wrong passwords in a row lock the account for 15 minutes.
+- Cookie requests that change state need `X-CSRF-Token: <csrf_token>` **and** an `Origin` (or `Referer`) listed in `NEXUS_ALLOWED_ORIGINS`; otherwise 403 `csrf check failed`. With `NEXUS_ALLOWED_ORIGINS` empty, no cookie write and no login works (fail closed).
+- Roles: `viewer` reads; `responder` also pins correlations and requests response actions (R5/R8). Wrong role = 403 `forbidden`. Manual actions record `requested_by = user:<username>` (dashboard token: `user:dashboard-token`).
+- Passwords: stdlib scrypt (n=2^17, r=8, p=1, ~0.3 s), at least 12 characters, at most 2 hashed at a time.
+- Every response gets `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a CSP; `/api/v1` and `/auth` get `Cache-Control: no-store`; HSTS when `NEXUS_TLS_CERT` is set.
+
+Accounts (no web UI for this):
+```bash
+python -m server.manage create-analyst rakan --role responder     # asks the password twice
+python -m server.manage set-password rakan                        # also logs out everywhere
+python -m server.manage disable-analyst rakan                     # blocks login, revokes sessions
+python -m server.manage revoke-sessions rakan
+```
+
+Same-origin HTTPS (the cookie is `Secure`, so plain HTTP only works on localhost):
+```bash
+export NEXUS_ALLOWED_ORIGINS=https://nexus-server:8443 NEXUS_DASHBOARD_DIST=$PWD/dashboard/dist
+export NEXUS_TLS_CERT=lab/pki/server.crt NEXUS_TLS_KEY=lab/pki/server.key   # from server/gen_cert.sh
+uvicorn --factory server.api:create_app --host 0.0.0.0 --port 8443 \
+  --ssl-certfile "$NEXUS_TLS_CERT" --ssl-keyfile "$NEXUS_TLS_KEY"
+```
+Then open `https://nexus-server:8443/ui/`. `/ui` serves `NEXUS_DASHBOARD_DIST` with history fallback (unknown paths without a file extension get `index.html`); it is not mounted when the variable is unset. Tests: `server/tests/test_auth.py`.
+
 ### With the dashboard (development)
-Bashar's dashboard dev server (`dashboard/`, Vite) proxies `/api/v1/incidents*` to `127.0.0.1:8000` and adds `Authorization: Bearer $NEXUS_MOCK_TOKEN`. To point it at this gateway instead of the mock, run the API on port 8000 as above and give both sides the same value: `NEXUS_DASHBOARD_TOKEN` here, `NEXUS_MOCK_TOKEN` in the dashboard shell. Then post an incident with an endpoint token (for example `tools/post_manual_incident.py`). Lab authentication for the dashboard (bearer token vs session cookie) is still open; see `STATUS.md`.
+Bashar's dashboard dev server (`dashboard/`, Vite) proxies `/api/v1/incidents*` to `127.0.0.1:8000` and adds `Authorization: Bearer $NEXUS_MOCK_TOKEN`. To point it at this gateway instead of the mock, run the API on port 8000 as above and give both sides the same value: `NEXUS_DASHBOARD_TOKEN` here, `NEXUS_MOCK_TOKEN` in the dashboard shell. Then post an incident with an endpoint token (for example `tools/post_manual_incident.py`). For the lab the browser uses the session cookie above instead; the dashboard changes this needs are listed in `STATUS.md`.
 
 ## Run in the lab
 TODO (R9).
