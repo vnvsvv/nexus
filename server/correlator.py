@@ -4,34 +4,47 @@ Roadmap: R5 (Gate G1). correlate() exactly as docs/02-CORRELATION.md sections 5.
 score >= 1.5, states matched / ambiguous / pending / unmatched, pin() for analysts
 (basis: inferred).
 
-This file currently holds the pure decision core: no database, no I/O. Every function
-takes the rows it needs as arguments and returns contract objects (nexus_contracts
-Correlation / Gap), so it is fully testable with the fixtures.
-
-Worker loop (TODO, needs R2 db.py; plain asyncio loop, no thread pool):
-- Wakes on NOTIFY from nexus-api (incident stored) and nexus-registry (connection
-  inserted), and on a 60 s timer (the section 5.3 "once a minute" retry).
-- Work list comes from PostgreSQL, not memory: incident connections of the current
-  incident_version with no correlation row, plus rows in state pending.
-- Candidate rows come from the section 5.2 SQL (tuple either direction, first_seen
-  within +/- T) using the two composite indexes; candidate_rows() below applies the
-  same filter in Python so the decision is identical with or without the SQL.
-- On start-up it runs the same sweep, so nothing is lost if any process crashed.
-- Writes are idempotent (one row per endpoint/incident/version/connection), so a
-  retry after a crash cannot duplicate results. One failing item is logged and left
-  for the next sweep; it does not stop the loop.
+Two layers:
+1. Pure decision core (correlate, score, pin, ...): no database, no I/O; takes rows as
+   arguments and returns nexus_contracts.Correlation, so it is testable with fixtures.
+2. Worker (sweep, process_item, run): one simple loop, no threads.
+   - Wakes on NOTIFY nexus_incident (nexus-api, incident stored) and nexus_registry
+     (nexus-registry, connection inserted), and at least every 60 s (the section 5.3
+     "once a minute" retry). It sweeps once on start-up, so a lost NOTIFY or a crash
+     loses no work.
+   - Work list comes from PostgreSQL: incident connections of the current
+     incident_version with no correlation row, plus rows still pending.
+   - Candidates come from the section 5.2 SQL (tuple either direction, first_seen
+     within +/- T), served by ix_gwconn_fwd / ix_gwconn_rev; candidate_rows() applies
+     the same filter again in Python.
+   - Writes are upserts on uq_inccorr_item (endpoint, incident, version, connection).
+     Only a pending row is ever overwritten: matched (including analyst pins),
+     ambiguous and unmatched rows are final for that incident version.
+   - One failing item is logged and left for the next sweep; it never stops the loop.
 Needs no Linux capabilities.
 """
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import psycopg
+from sqlalchemy import and_, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import Connection, Engine, make_url
 
 from nexus_contracts import Correlation, Gap, GatewayConnection, HostConnection
+from server import db
 
-MATCH_TOLERANCE_SECONDS = 5.0  # T, env MATCH_TOLERANCE_SECONDS (wired in config.py, R2)
-PENDING_RETRY_SECONDS = 600.0  # W, env PENDING_RETRY_SECONDS
+MATCH_TOLERANCE_SECONDS = 5.0  # T default; env MATCH_TOLERANCE_SECONDS (config.py)
+PENDING_RETRY_SECONDS = 600.0  # W default; env PENDING_RETRY_SECONDS
+SWEEP_INTERVAL_SECONDS = 60.0
+NOTIFY_INCIDENT = "nexus_incident"  # sent by nexus-api (server/api.py)
+NOTIFY_REGISTRY = "nexus_registry"  # sent by nexus-registry (R4)
 STRONG_SCORE = 1.5
 CLOCK_OFFSET_THRESHOLD_MS = 250.0
 
@@ -266,3 +279,319 @@ def pin(
         note=note or "analyst pinned",
         updated_utc=format_utc(now),
     )
+
+
+# ---------------------------------------------------------------- worker (DB layer)
+log = logging.getLogger("nexus.correlator")
+
+
+def _iso(v: datetime | None) -> str | None:
+    return format_utc(v) if v is not None else None
+
+
+def gateway_row_to_model(row: Any) -> GatewayConnection:
+    """A gateway_connections row as the contract model (only what correlate() reads)."""
+    return GatewayConnection.model_validate(
+        {
+            "gateway_connection_id": row.gateway_connection_id,
+            "protocol": row.protocol,
+            "orig_src_ip": str(row.orig_src_ip),
+            "orig_src_port": row.orig_src_port,
+            "orig_dst_ip": str(row.orig_dst_ip),
+            "orig_dst_port": row.orig_dst_port,
+            "first_seen_utc": format_utc(row.first_seen_utc),
+            "last_seen_utc": _iso(row.last_seen_utc),
+            "state": row.state,
+            "scope": row.scope,
+        }
+    )
+
+
+def find_candidates(
+    conn: Connection, hc: HostConnection, t: datetime, tolerance_s: float
+) -> list[GatewayConnection]:
+    """The section 5.2 query: same protocol, tuple in either direction, first_seen within t +/- T."""
+    g = db.gateway_connections
+    lo, hi = t - timedelta(seconds=tolerance_s), t + timedelta(seconds=tolerance_s)
+    fwd = and_(
+        g.c.orig_src_ip == hc.src_ip,
+        g.c.orig_src_port == hc.src_port,
+        g.c.orig_dst_ip == hc.dst_ip,
+        g.c.orig_dst_port == hc.dst_port,
+    )
+    rev = and_(
+        g.c.orig_src_ip == hc.dst_ip,
+        g.c.orig_src_port == hc.dst_port,
+        g.c.orig_dst_ip == hc.src_ip,
+        g.c.orig_dst_port == hc.src_port,
+    )
+    rows = conn.execute(
+        select(g)
+        .where(
+            g.c.protocol == hc.protocol,
+            or_(fwd, rev),
+            g.c.first_seen_utc.between(lo, hi),
+        )
+        .order_by(g.c.gateway_connection_id)
+    ).all()
+    return [gateway_row_to_model(r) for r in rows]
+
+
+def work_items(conn: Connection) -> list[Any]:
+    """Incident connections of the current version with no correlation row, or a pending one."""
+    ic, inc, corr, ep = (
+        db.incident_connections,
+        db.incidents,
+        db.incident_correlations,
+        db.endpoints,
+    )
+    j = (
+        ic.join(
+            inc,
+            and_(
+                inc.c.endpoint_id == ic.c.endpoint_id,
+                inc.c.incident_id == ic.c.incident_id,
+            ),
+        )
+        .outerjoin(
+            corr,
+            and_(
+                corr.c.endpoint_id == ic.c.endpoint_id,
+                corr.c.incident_id == ic.c.incident_id,
+                corr.c.incident_version == inc.c.incident_version,
+                corr.c.connection_id == ic.c.connection_id,
+            ),
+        )
+        .outerjoin(ep, ep.c.endpoint_id == ic.c.endpoint_id)
+    )
+    return conn.execute(
+        select(
+            ic.c.endpoint_id,
+            ic.c.incident_id,
+            ic.c.connection_id,
+            inc.c.incident_version,
+            ep.c.ip_addresses,
+            ep.c.clock_offset_ms,
+            corr.c.state.label("current_state"),
+        )
+        .select_from(j)
+        .where(or_(corr.c.id.is_(None), corr.c.state == "pending"))
+        .order_by(ic.c.endpoint_id, ic.c.incident_id, ic.c.connection_id)
+    ).all()
+
+
+def host_connection(conn: Connection, item: Any) -> HostConnection | None:
+    """The connection as the endpoint reported it, from the stored document (verbatim)."""
+    inc = db.incidents
+    row = conn.execute(
+        select(inc.c.document, inc.c.incident_version).where(
+            inc.c.endpoint_id == item.endpoint_id, inc.c.incident_id == item.incident_id
+        )
+    ).first()
+    if row is None or row.incident_version != item.incident_version:
+        return None  # a newer version arrived meanwhile; its own item will run
+    for c in row.document.get("connections", []):
+        if c.get("connection_id") == item.connection_id:
+            return HostConnection.model_validate(c)
+    return None
+
+
+def write_correlation(
+    conn: Connection, item: Any, corr: Correlation, applied_ms: float | None
+) -> bool:
+    """Idempotent upsert. A pending result never overwrites anything; a final result
+    overwrites only a pending row. Returns True when a row was inserted or changed."""
+    t = db.incident_correlations
+    values = {
+        "endpoint_id": item.endpoint_id,
+        "incident_id": item.incident_id,
+        "incident_version": item.incident_version,
+        "connection_id": corr.connection_id,
+        "gateway_connection_id": corr.gateway_connection_id,
+        "state": corr.state,
+        "score": corr.score,
+        "candidates": corr.candidates,
+        "clock_offset_applied_ms": applied_ms,
+        "updated_utc": parse_utc(corr.updated_utc) if corr.updated_utc else None,
+        "basis": corr.basis,
+        "note": corr.note,
+    }
+    stmt = pg_insert(t).values(**values)
+    key = [t.c.endpoint_id, t.c.incident_id, t.c.incident_version, t.c.connection_id]
+    if corr.state == "pending":
+        stmt = stmt.on_conflict_do_nothing(index_elements=key)
+    else:
+        ex = stmt.excluded
+        stmt = stmt.on_conflict_do_update(
+            index_elements=key,
+            set_={
+                k: ex[k]
+                for k in values
+                if k
+                not in (
+                    "endpoint_id",
+                    "incident_id",
+                    "incident_version",
+                    "connection_id",
+                )
+            },
+            where=t.c.state == "pending",
+        )
+    return conn.execute(stmt.returning(t.c.id)).first() is not None
+
+
+def process_item(
+    engine: Engine,
+    item: Any,
+    *,
+    now: datetime,
+    tolerance_s: float,
+    pending_s: float,
+    endpoint_ips: Mapping[str, Iterable[str]],
+) -> Correlation | None:
+    """Correlate one incident connection in its own transaction."""
+    with engine.begin() as conn:
+        hc = host_connection(conn, item)
+        if hc is None:
+            return None
+        t, _ = host_time(hc, item.clock_offset_ms)
+        rows = find_candidates(conn, hc, t, tolerance_s)
+        ips = {
+            item.endpoint_id: set(item.ip_addresses or ())
+            | set(endpoint_ips.get(item.endpoint_id, ()))
+        }
+        corr, applied = correlate(
+            item.endpoint_id,
+            hc,
+            rows,
+            now=now,
+            endpoint_ips=ips,
+            clock_offset_ms=item.clock_offset_ms,
+            tolerance_s=tolerance_s,
+            pending_s=pending_s,
+        )
+        changed = write_correlation(conn, item, corr, applied)
+    if changed:
+        log.info(
+            "correlation %s",
+            corr.state,
+            extra={
+                "fields": {
+                    "endpoint_id": item.endpoint_id,
+                    "incident_id": item.incident_id,
+                    "incident_version": item.incident_version,
+                    "connection_id": hc.connection_id,
+                    "state": corr.state,
+                    "gateway_connection_id": corr.gateway_connection_id,
+                    "score": corr.score,
+                }
+            },
+        )
+    return corr
+
+
+def sweep(
+    engine: Engine,
+    *,
+    now: datetime | None = None,
+    tolerance_s: float = MATCH_TOLERANCE_SECONDS,
+    pending_s: float = PENDING_RETRY_SECONDS,
+    endpoint_ips: Mapping[str, Iterable[str]] | None = None,
+) -> dict[str, int]:
+    """One pass over the work list. Returns counts per resulting state (plus 'error')."""
+    now = now or datetime.now(UTC)
+    with engine.connect() as conn:
+        items = work_items(conn)
+    counts: dict[str, int] = {}
+    for item in items:
+        try:
+            corr = process_item(
+                engine,
+                item,
+                now=now,
+                tolerance_s=tolerance_s,
+                pending_s=pending_s,
+                endpoint_ips=endpoint_ips or {},
+            )
+            state = corr.state if corr else "skipped"
+        except Exception:  # one bad item never stops the loop
+            log.exception(
+                "correlation failed",
+                extra={
+                    "fields": {
+                        "incident_id": item.incident_id,
+                        "connection_id": item.connection_id,
+                    }
+                },
+            )
+            state = "error"
+        counts[state] = counts.get(state, 0) + 1
+    return counts
+
+
+def _psycopg_dsn(sqlalchemy_url: str) -> str:
+    return (
+        make_url(sqlalchemy_url)
+        .set(drivername="postgresql")
+        .render_as_string(hide_password=False)
+    )
+
+
+def wait_for_notify(listener: psycopg.Connection, timeout_s: float) -> int:
+    """Block until a NOTIFY arrives or timeout_s passes; then drain the burst. Returns count."""
+    n = sum(1 for _ in listener.notifies(timeout=timeout_s, stop_after=1))
+    if n:
+        n += sum(
+            1 for _ in listener.notifies(timeout=0.2)
+        )  # coalesce a burst into one sweep
+    return n
+
+
+def run(engine: Engine, settings: Any, *, max_loops: int | None = None) -> None:
+    """The nexus-correlator process: sweep, wait for NOTIFY or 60 s, repeat."""
+    listener = psycopg.connect(_psycopg_dsn(settings.db_url), autocommit=True)
+    try:
+        listener.execute(f"LISTEN {NOTIFY_INCIDENT}")
+        listener.execute(f"LISTEN {NOTIFY_REGISTRY}")
+        log.info(
+            "correlator listening",
+            extra={"fields": {"channels": [NOTIFY_INCIDENT, NOTIFY_REGISTRY]}},
+        )
+        loops = 0
+        while max_loops is None or loops < max_loops:
+            started = time.monotonic()
+            counts = sweep(
+                engine,
+                tolerance_s=settings.match_tolerance_s,
+                pending_s=settings.pending_retry_s,
+                endpoint_ips=settings.endpoint_ips,
+            )
+            if counts:
+                log.info(
+                    "sweep done",
+                    extra={
+                        "fields": {
+                            "counts": counts,
+                            "ms": int((time.monotonic() - started) * 1000),
+                        }
+                    },
+                )
+            loops += 1
+            if max_loops is not None and loops >= max_loops:
+                break
+            wait_for_notify(listener, SWEEP_INTERVAL_SECONDS)
+    finally:
+        listener.close()
+
+
+def main() -> None:
+    from server.config import load_settings, setup_logging
+
+    setup_logging()
+    settings = load_settings()
+    engine = db.get_engine(settings.db_url)
+    run(engine, settings)
+
+
+if __name__ == "__main__":
+    main()

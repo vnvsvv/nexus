@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 
@@ -18,6 +18,10 @@ from datetime import datetime, timezone
 class Settings:
     db_url: str
     dashboard_token: str | None
+    match_tolerance_s: float = 5.0  # T, docs/02-CORRELATION.md section 5.2
+    pending_retry_s: float = 600.0  # W
+    # endpoint_id -> IPs from NEXUS_ENDPOINT_IPS; used with endpoints.ip_addresses
+    endpoint_ips: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def load_settings() -> Settings:
@@ -26,7 +30,29 @@ def load_settings() -> Settings:
     if not db_url:
         raise RuntimeError("NEXUS_DB_URL is not set (see server/.env.example)")
     token = os.environ.get("NEXUS_DASHBOARD_TOKEN", "").strip() or None
-    return Settings(db_url=db_url, dashboard_token=token)
+    return Settings(
+        db_url=db_url,
+        dashboard_token=token,
+        match_tolerance_s=float(os.environ.get("MATCH_TOLERANCE_SECONDS", "5.0")),
+        pending_retry_s=float(os.environ.get("PENDING_RETRY_SECONDS", "600")),
+        endpoint_ips=parse_endpoint_ips(os.environ.get("NEXUS_ENDPOINT_IPS", "")),
+    )
+
+
+def parse_endpoint_ips(value: str) -> dict[str, tuple[str, ...]]:
+    """'linux-vm-01:192.168.10.10,windows-vm-01:192.168.20.10' -> {id: (ip, ...)}."""
+    out: dict[str, list[str]] = {}
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        endpoint_id, sep, ip = item.partition(":")
+        if not sep or not endpoint_id.strip() or not ip.strip():
+            raise RuntimeError(
+                f"NEXUS_ENDPOINT_IPS: bad item {item!r} (want endpoint_id:ip)"
+            )
+        out.setdefault(endpoint_id.strip(), []).append(ip.strip())
+    return {k: tuple(v) for k, v in out.items()}
 
 
 class _JsonFormatter(logging.Formatter):
