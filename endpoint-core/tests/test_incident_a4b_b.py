@@ -1430,3 +1430,25 @@ def test_a_late_fresh_detection_older_than_the_predecessor_joins_the_newest_gene
     assert [m["rule_id"] for m in out[second]["rule_matches"]] == ["NX-LIN-103", "NX-LIN-104"]
     assert out[second]["related_incident_ids"] == [first] and len(pipe.builder.incident_ids()) == 2
     assert out[second]["detected_at_utc"] < out[first]["detected_at_utc"]
+
+
+def test_a_predecessor_created_and_rolled_over_in_one_call_is_still_retained_after_its_ack(shipped):
+    """B1 edge case: the predecessor was staged in the same ``process()`` call that rolled it over, so its state is built at
+    commit with ``closing`` set; ``rolled`` must be carried too, or its closed version's ack would release it early."""
+    scratch = Pipe(shipped)                                                   # the engine sees the events; no builder is fed
+    events = [sh_start(), *lab("p1", 1), lin("process_start", "scan", 10, parent="sh", binary=PY), *scan(10.5, 15, step=0.2)]
+    fresh = []
+    for event in events:
+        scratch.graph.apply(event)
+        fresh += scratch.engine.evaluate(scratch.graph, event).matches
+    assert [m.rule.id for m in fresh] == ["NX-LIN-003", "NX-LIN-002"]
+    pipe = Pipe(shipped, graph=scratch.graph, limits=IncidentLimits(max_rule_matches=1))
+    pipe.builder.process(scratch.graph, events[-1], EngineResult(tuple(fresh), ()))     # both matches in ONE call
+    assert pipe.builder.stats().merges_overflowed == 1
+    old, new = pipe.builder.incident_ids()
+    assert pipe.builder._incidents[old].closing and pipe.builder._incidents[old].rolled
+    for pending in pipe.builder.flush():
+        pipe.builder.ack(pending)
+    assert pipe.builder.incident_ids() == (old, new)                          # not due: retained, with its keys
+    assert any(owner == old for owner in pipe.builder._keys.values())
+    assert pipe.builder.stats().incidents_released == 0

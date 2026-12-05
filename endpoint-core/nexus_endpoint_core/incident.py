@@ -780,7 +780,8 @@ class IncidentBuilder:
             related = () if work.predecessor is None else (self._predecessor_id(work.predecessor),)
             body = {**work.body, "incident_id": work.incident_id, "related_incident_ids": list(related)}
             state = _State(work.incident_id, MappingProxyType(body), work.detected_at, work.close_at,
-                           closing=work.closing, snapshot=work.snapshot, related=related, keys=frozenset(work.keys),
+                           closing=work.closing, rolled=work.rolled, snapshot=work.snapshot, related=related,
+                           keys=frozenset(work.keys),
                            omitted=work.omitted, unversioned=dict(work.occurrences))
             older = self._incidents.get(self._by_root.get(work.root, ""))
             if older is not None:
