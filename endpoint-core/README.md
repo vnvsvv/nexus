@@ -1,12 +1,13 @@
 # endpoint-core (`nexus_endpoint_core`)
 
 OS-agnostic core shared by the Linux and Windows agents (`docs/01-ARCHITECTURE.md` section 2.2). Input: `HostEvent`
-objects from an adapter. Intended output: `Incident` and `ResponseResult` objects, **neither of which is produced
-yet**. Contracts are imported from `nexus_contracts`, never re-defined here.
+objects from an adapter. Intended output: `Incident` and `ResponseResult` objects. **Incidents are produced only by the
+partial A4a builder** (one per fresh detection, nothing persisted or sent); `ResponseResult` is not produced yet.
+Contracts are imported from `nexus_contracts`, never re-defined here.
 
 ## Status
-Tasks A1, A2, A3a and A3b (phases 1 and 2) are in the package. It is a set of library building blocks, **not a working
-agent or a complete detection pipeline**.
+Tasks A1, A2, A3a, A3b (phases 1 and 2) and A4a are in the package. It is a set of library building blocks, **not a
+working agent or a complete detection pipeline**.
 
 **Implemented and tested**
 * A1, `graph.py`: the process graph.
@@ -17,6 +18,9 @@ agent or a complete detection pipeline**.
   ([Sequence rules](#sequence-rules-a3b-phase-1)).
 * A3b phase 2, `engine.py`: evaluation of `kind: threshold` rules with `scope: process`, using bounded, thinned witness
   sets ([Threshold rules](#threshold-rules-a3b-phase-2)).
+* A4a, `incident.py`: one contract-valid incident per fresh `EngineMatch`, published through frozen versions
+  ([Incident builder (A4a)](#incident-builder-a4a)). **Partial by design**: no repeat merging, no merging by root,
+  no context added after the match; not exported from the package.
 
 **Implemented, with limitations that matter**
 * Threshold rules with `scope: lineage(N)` are disabled at startup (fail closed): the scope has no agreed meaning.
@@ -27,8 +31,9 @@ agent or a complete detection pipeline**.
   [rule loader](#known-limitations-and-open-questions-a2) and the [engine](#known-limitations-of-the-engine).
 
 **Not implemented**
-* Incident builder (A4), SQLite store (A5), transport, response gate (A6), agent loop and configuration (A8) and
-  replay (A9). See `docs/01-ARCHITECTURE.md` section 2.2 and `docs/06-SIX-WEEK-PLAN.md`.
+* The incident lifecycle beyond A4a (A4b: repeats, merging by root, later context, orphan repeats), SQLite store and
+  outbox (A5), transport, response gate (A6), agent loop and configuration (A8) and replay (A9). See
+  `docs/01-ARCHITECTURE.md` section 2.2 and `docs/06-SIX-WEEK-PLAN.md`.
 * **Live integration is not proven.** No test feeds a real Linux or Windows sensor's output to the engine.
 
 ## Detection coverage today
@@ -110,7 +115,7 @@ g.lineage_contains(candidate, root, max_depth, include_self=False)
 g.events_for(node_ids, types, window=(lo, hi)); g.gc(now=None)
 ```
 `graph.ProcessNode` is the runtime node (children, event references). It is not the contract
-`nexus_contracts.ProcessNode`; the planned incident builder (A4) will convert. Nodes compare by identity and are
+`nexus_contracts.ProcessNode`; the incident builder (`incident.py`) converts. Nodes compare by identity and are
 hashable.
 
 * **Identity.** Keyed by `process_instance_id` only. PID is display/fallback (`live_by_pid`, `live_node_for_pid`).
@@ -387,8 +392,8 @@ and suppressed repeats are tuples in rule-id order. Results are immutable.
 `to_contract()` returns a `nexus_contracts.RuleMatch` (`rule_id`, `rule_version`, `matched_at_utc`, `bindings`).
 
 **`SuppressedMatch`** is a repeat of a detection: `rule`, `root_process_instance_id`, `matched_at`, `trigger_event_id`,
-`bindings`, `events`. It is not a new rule match and has no `to_contract()`; the planned incident builder is to add it
-to the incident as evidence.
+`bindings`, `events`. It is not a new rule match and has no `to_contract()`; the incident builder is to add it to the
+incident as evidence in A4b (A4a refuses or counts it, see [Incident builder (A4a)](#incident-builder-a4a)).
 
 A seeded placeholder `process_start` (see [Placeholders](#process-graph-nexus_endpoint_coregraph)) was not observed and
 never matches. `placeholder_starts_skipped` counts the refused (rule, event) pairs, not processes.
@@ -414,7 +419,8 @@ records a parent id whose node is not in the graph. With no parent id it is `Fal
 
 The graph keeps the first reason of each process on its node, `ProcessNode.parent_unresolved` (see
 [Process graph](#process-graph-nexus_endpoint_coregraph)), so it outlives the event that carried it. The engine's
-results do not report it. The incident builder (A4, not implemented yet) **MUST**:
+results do not report it. The incident builder **MUST** (A4a does this for fresh matches; the table's last row is an
+`OTHER` gap):
 1. read `graph.get(process_id).parent_unresolved` for every process on the path from the matching one up to the root,
    right after `evaluate` and before the next `apply` or `gc`. Bound events are not enough: when a child matches and
    the root is an unresolved ancestor, no event in the match carries the reason;
@@ -427,7 +433,7 @@ results do not report it. The incident builder (A4, not implemented yet) **MUST*
    |---|---|
    | no `parent_process_instance_id` | the parent is currently missing: an evidence gap (the contract's `PARENT_NOT_OBSERVED` code fits), with the reason in its message |
    | a parent id whose node is gone, or is a placeholder | the parent is still not observed: the same gap |
-   | a parent node that is present and not a placeholder | the relationship was established and stands on its own evidence. Do not report that parent as missing; keep the reason as a historical note (the `OTHER` code fits) |
+   | a parent node that is present and not a placeholder | the relationship was established and stands on its own evidence. Do not report that parent as missing; keep the reason as a historical note (the `OTHER` code fits). If no included process start names that parent, the link is `inferred` and a separate gap says it rests on a non-start event (see "What it builds") |
 
    The field does not say whether the reason was reported before or after the parent link;
 4. never add or remove a parent relationship because of the reason, or treat the process identity as inferred because
@@ -699,9 +705,274 @@ began loses that call's results, and a retry may not recover them. Recovery is l
 * The sequence engine has been tested with synthetic events and the two repository fixtures, not with a live sensor.
 * Single-threaded.
 * Deduplication and suppression are bounded, in-memory and best effort; neither survives a restart.
-* No incident builder, persistence, transport or response, and no agent loop that connects it to an adapter.
+* Incidents only from fresh matches (A4a); no persistence, transport or response, and no agent loop that connects
+  it to an adapter.
 * No result field reports `parent_unresolved`; it is read from the graph node, which holds only the first reason, no
   event id, and loses it when the node is removed or on restart
   ([unresolved ancestry](#unresolved-ancestry-requirement-for-a4)).
 * A tiny `incident_window_seconds` is accepted but rounded to whole milliseconds: 0.0005 s or less becomes 0 ms, and
   repeats stamped at or after the latest hit are then reported as new matches. The shipped rules use 60 and 120 s.
+
+## Incident builder (A4a)
+`incident.py` turns each fresh `EngineMatch` into one contract-valid `Incident` and publishes it through frozen,
+acknowledged versions. **It is phase A4a only and must not be wired into a live agent**: it is deliberately not
+exported from the package, and with `strict=True` (the default) it refuses any result that carries a
+`SuppressedMatch`. The module docstring is the detailed reference.
+
+```python
+from nexus_endpoint_core.incident import IncidentBuilder, IncidentLimits
+
+builder = IncidentBuilder(engine, os="linux", limits=IncidentLimits(), id_factory=None, clock=None,
+                          agent_version="0.1.0", strict=True)
+graph.apply(event)
+result = engine.evaluate(graph, event)
+builder.process(graph, event, result)          # immediately after evaluate, before the next apply or gc
+for pending in builder.flush():                # PendingVersion(incident_id, version, status, fingerprint, document)
+    store.commit(pending.document)             # A5 (not implemented): a DURABLE write of exactly these bytes
+    builder.ack(pending)                       # only after the durable write succeeded
+```
+The engine must have been built with `endpoint_id=`. `clock` is for live use (as for the engine and graph); without
+it nothing reads the wall clock. `id_factory(detected_at) -> str` makes ids deterministic for tests and replay; the
+default is `<endpoint>:INC-<detected yyyymmddThhmmss>-<16 random hex>` (64 random bits, redrawn if in use).
+
+**Incident ids are never reused within the builder's horizon.** A new id is refused while its incident is retained or
+is among the last `IncidentLimits.remembered_ids` (4096) released ids: an injected factory that returns one makes
+`process()` raise `IncidentBuilderError` with nothing changed. The horizon is bounded on purpose, so beyond it an
+injected factory alone must guarantee that it never repeats an id. Uniqueness across restarts needs the durable store
+(A5); until then it rests on the default ids' 64 random bits.
+
+### What it builds
+* **Process set:** the root, every bound process, the parent chain from each bound process up to a process already in
+  the set (placeholders on it included), then descendants of bound processes up to `context.max_descendant_depth`
+  started within the context window (the rule's window around the earliest and latest bound event). The root's own
+  parent is never added; its id stays in `parent_process_instance_id`.
+* **Evidence:** every bound event (`matched`), then start/exit events of the root and bound processes, then those of
+  the other included processes, then their file, network and DNS events inside the context window (`context`),
+  ordered by (timestamp, arrival). Seeded placeholder starts are never evidence.
+* **Relationships:** `PARENT_OF` between included processes, `ACCESSED_FILE`, `CONNECTED_TO` (outbound only, until
+  open question O1 is settled) and `RESOLVED`. Every edge cites at least one included event (`docs/07` §2.8).
+  A `PARENT_OF` edge needs an included event of the child that names that parent, and cites the strongest one: the
+  child's process start, else the earliest natively identified event, else the earliest one. It is `observed` only
+  when all of these hold, otherwise `inferred` with a note:
+  * the cited event is the child's process start (`docs/02` §2) and identified the child natively;
+  * neither the child nor the parent is a placeholder, and the parent's own identity is native;
+  * no included event of the child names another parent, or a positive parent PID other than the parent node's PID.
+
+  A link resting on a non-start event (the start is not included, or names no parent) or disputed by another event
+  also gets a `PARENT_NOT_OBSERVED` gap with `related: [parent, child, ...]`. A dispute is a **definitive
+  contradiction** only when a natively identified event of a child the graph saw starting names another parent instance
+  or a different positive parent PID. An event whose identity attribution is uncertain (`pid_start_time`, `unknown`,
+  any non-native resolution), or any event of a placeholder child, is disclosed (note and gap, nothing dropped) but
+  disproves nothing: the link stays `inferred` and the incident is `medium` through the identity cap. Missing `identity_resolution` metadata
+  counts as native only for a process the graph saw starting, so `ACCESSED_FILE`, `CONNECTED_TO` and `RESOLVED` edges of
+  a placeholder process are `inferred` too.
+  A parent link that no included event names (known only to the process graph: the naming event left the cache or the
+  incident, or was a seeded start, which is never evidence) is **omitted** and reported as `PARENT_NOT_OBSERVED` with
+  `related: [parent, child]`.
+  **Integration concern:** a non-start event that names the parent supports only an `inferred` link, but an adapter
+  that fills `parent_process_instance_id` from its own tables on events whose sensor record carries no parent (Sysmon
+  events other than EID 1) would still make that link look sensor-stated. Adapters must leave it unset when the sensor
+  did not report it.
+* **Connections:** one per included `network_connect` event, `connection_id = "conn-" + sha256(event_id)[:20]`, so it
+  is stable across versions and unique. A connection whose addresses do not parse is omitted with an `OTHER` gap (the
+  server would otherwise fail to store it).
+* **Metadata:** `title` is the rule title; `severity` and `technique_ids` come from the rule only; `detected_at_utc`
+  is the match time (the latest bound event); `updated_at_utc` never decreases.
+* **Gaps:** `PARENT_NOT_OBSERVED` (a root with no parent identity or with a placeholder or missing parent, a missing
+  or placeholder parent on the path, [unresolved ancestry](#unresolved-ancestry-requirement-for-a4), an omitted
+  `PARENT_OF` link), `IDENTITY_INFERRED` (non-native identities, placeholder processes, and a process whose start the
+  graph saw with a non-native identity when that start event is not included; the stored value also makes its parent and
+  activity edges `inferred`), `FILE_READ_NOT_OBSERVABLE_ON_WINDOWS` (Windows, only when file evidence is included),
+  `EVIDENCE_TRUNCATED`, `PROCESS_SET_TRUNCATED`, and `OTHER` for historical ancestry notes and omitted connections.
+* **Confidence** (agreed with the M7 owner; decided in this order):
+
+  | Level | Condition |
+  |---|---|
+  | `low` | A lineage the rule **requires** cannot be established from the published `PARENT_OF` relationships. This covers a sequence step with `child_of` or `descendant_of`: following published links upward from the bound process of the step does not reach the process of its `of` step within the allowed generations, because a link is **omitted** (no included event names the parent) or **definitively contradicted** (a natively identified event of the child names another parent or a different positive parent PID; an uncertain attribution does not count). |
+  | `medium` | Any placeholder process or non-native identity **anywhere** in the incident (`docs/07` §2.8), or an omitted, disputed, placeholder or non-start-supported parent link on the matched path (the root, the bound processes and the chains between them). |
+  | `high` | Otherwise. The root's own unobserved parent (placeholder, missing node, or no parent identity) needs its gap but does not lower confidence by itself. |
+
+  * An inferred but evidence-backed link does **not** break a required lineage (that is `medium`). `same` lineages,
+    single rules and threshold rules never give `low`. The check uses only the published incident and the rule
+    definition, so M7 can repeat it without the graph. The engine verified the lineage on its graph: `low` marks a
+    valid detection the incident cannot prove, not an invalid one.
+  * Threshold witness truncation reports `EVIDENCE_TRUNCATED` and does not lower confidence: the engine keeps at least
+    `min_distinct` witnesses. A match that binds fewer cannot prove its threshold and is refused as unrepresentable.
+  * Truncation can indirectly lower confidence: dropping the event that supported a link on the matched path leaves it
+    omitted or `inferred`, and `low` if the rule requires it.
+  * **Agreed (M7 owner):** identity uncertainty in a `same` lineage or a threshold's counting process stays `medium`
+    while the required condition is still verifiable (the equality of the bound process ids, `min_distinct` witnesses).
+    It weakens attribution; it does not prevent verification. `low` is for a required condition that cannot be
+    established. A parent disagreement from an event with an uncertain identity attribution is `medium` too.
+  * **Not agreed yet (B3):** whether M7 accepts a non-native (fallback) non-start event naming the parent as support for
+    an `inferred` link. A4a cites such an event with the identity and ancestry gaps; this follows the agreed principle
+    but waits for the M7 owner's confirmation.
+  * **Parent PID:** only a positive `ppid` observes anything. 0 means unknown (the graph's own marker; nothing in the
+    adapters or contracts says a sensor's 0 means "no parent") and a negative value is not a PID: neither contradicts a
+    parent. A conflicting parent instance id, or a different positive PID, from a natively identified event does.
+* **`local_response`:** `{action: none, status: not_requested}`, or, for a rule that requests a response,
+  `{action: terminate_process, status: not_requested, target_process_instance_id, detail}` where `detail` says nothing
+  was submitted or executed. A4a never reports `dry_run`, `executed`, `denied` or `failed`.
+
+### Limits and failure behaviour
+* At most 50 process nodes and 200 evidence events (the contract). The root, the bound processes and every bound event
+  are never dropped; the rest is kept in the order above, and the excess is reported as a gap with its count.
+* **Threshold witnesses.** The engine binds one witness per value counted in the reported window plus the trigger
+  (which can be a second event of an already witnessed value). Without truncation the bound events therefore cover
+  exactly `distinct_count` values, compared with the engine's own canonicalization (IP fields as addresses, Windows
+  strings case-folded). When they cover fewer, `max_threshold_bindings` cut witnesses of counted values, and the
+  incident gets `EVIDENCE_TRUNCATED` ("N of the M counted values ... have no witness"), counted in
+  `threshold_values_unwitnessed`. Reaching the cap exactly is not reported. A4a **cannot** see a cut that only removed a
+  redundant second witness (every counted value still has one), nor anything the engine lost before counting (evicted
+  values, witnesses or keys, late events): those appear only in `EngineStats`. With the default limits a fresh match
+  binds 15 events and a repeat at most 33, so a cut needs a non-default cap and a lost suppression entry.
+* **Unrepresentable matches** (a binding without its event, a bound process missing from the graph, more bound events
+  or root and bound processes than the contract allows, a threshold witness without a countable value) are never
+  published partially: strict mode raises `IncidentBuilderError`, non-strict mode counts `matches_unrepresentable` and
+  logs an error. A body that fails validation (Pydantic or JSON Schema), whether a sub-model during preparation or the
+  whole document, is a builder defect and always raises `IncidentBuilderError`, with the original error as its cause.
+  Other errors (for example `attributes` values that cannot be serialized) propagate as they are. Construction checks
+  that every enabled rule's smallest faithful incident fits.
+* `IncidentLimits.max_incidents` (64) bounds the retained incidents, open or waiting for their closed version to be
+  acknowledged. A detection that does not fit raises `IncidentBuilderError` in strict mode, and nothing from that call
+  is committed. Non-strict mode keeps what fits, drops the rest, counts `matches_dropped_capacity` and logs an error.
+  There is no forced closing in A4a.
+* **Serialization-safe admission.** Before an incident is admitted, `process()` runs the publication path on it
+  (Pydantic, JSON Schema, canonical UTF-8 JSON) and checks that every evidence event, read back from that JSON, equals
+  the observed `HostEvent`. It refuses, and never repairs, an incident that:
+  * cannot be encoded: a lone surrogate such as `"\udcff"` anywhere in the document, including identifiers and
+    `attributes` keys. `HostEvent.model_validate` accepts such strings (`model_validate_json` does not), and the Linux
+    adapter passes such a JSON escape through (checked on Windows with its POSIX calls stubbed, on a modified synthetic
+    sample; not on Linux or a live sensor);
+  * would be published differently from what was observed: NaN, infinity, sets, tuples, bytes or non-string keys in
+    `attributes`, which the JSON dump would otherwise silently turn into null, lists, text or string keys;
+  * holds an evidence event that violates `host_event.schema.json` although the `HostEvent` model accepted it (for
+    example an event id that does not match its pattern).
+
+  Strict mode raises `IncidentBuilderError` (chained to the internal rejection, then the original error) with nothing
+  changed. Non-strict mode counts `matches_unserializable` (or `matches_unrepresentable` for a schema-invalid event),
+  logs an error and keeps the call's other matches. A refused match takes no capacity. Valid non-ASCII text (Arabic,
+  characters outside the Basic Multilingual Plane) is published unchanged and unescaped.
+* `process()` is all-or-nothing for the builder's state ([Integration boundaries](#integration-boundaries)). `flush()`
+  freezes incidents independently: a failure is counted (`build_errors`) and retried at the next flush. Non-strict mode
+  returns the other versions. Strict mode raises `IncidentFlushError` after processing every incident: its `pending`
+  holds exactly the versions the call would have returned, `failed` the failed incident ids, and `__cause__` the first
+  failure.
+
+### Publishing protocol
+* `flush()` returns, in creation order, each incident's pending version unchanged, or freezes a new one when the
+  content changed since the last acknowledged version. A version is frozen once: its `document` is the canonical
+  JSON bytes, validated with Pydantic and the JSON Schema.
+* At most one pending version per incident, numbered last acknowledged + 1. Changes while it is pending (closing, in
+  A4a) go into the next version.
+* `ack(p)` accepts only the exact current pending version; acknowledging the last acknowledged version again is a no-op;
+  anything else raises and changes nothing. There is no "nack": after a failed or ambiguous write, resubmit the same
+  frozen version, which `flush()` returns again. A version number is never reused for different bytes.
+* **`ack` means a durable write.** A4a has no store: its tests acknowledge with test doubles. Nothing in A4a may deliver
+  incidents to a real server, and an acknowledgement must never come from an HTTP response.
+* Closing: an incident is due when the watermark (the newest event time seen; live, never later than the clock) reaches
+  `match time + incident_window_seconds + close_grace_seconds` (5 s), or, live, when the clock reaches it plus
+  `idle_close_seconds` (60 s) instead of the grace. Closing is sticky. Its state is released only when the closed
+  version is acknowledged. Both values are provisional until measured.
+* **Closed version 1.** Normally version 1 is open and a later version closes the incident. An incident that is already
+  due when it is first flushed (a late event, a jump in replayed event time, a quiet live host) is published as a closed
+  version 1 only, with no intermediate open version. The contract allows it, and the server upsert in PR #12 and the
+  mock server store the first version they receive whatever its status (checked by reading their code, not by posting
+  to a running server).
+
+### Integration boundaries
+* **Builder atomicity is not pipeline atomicity.** When `process()` runs, `graph.apply` and `engine.evaluate` have
+  already committed their own state. If `process()` raises, the engine will not report the detection again (the same
+  event is a duplicate). It survives only if the caller keeps `result` and calls `process()` with it again before the
+  next `apply` or `gc`, after removing the cause. For capacity that means acknowledging a closed version: an incident
+  that is not yet due cannot be released, and a refused call does not advance the watermark. In strict mode a result
+  that mixes fresh and suppressed matches is refused as a whole, and retrying it is refused again.
+* **Incident ids** are protected in memory only, for retained ids and the last `remembered_ids` released ones. Durable
+  uniqueness, across restarts or beyond that horizon, belongs to the store (A5).
+* **Threshold evidence.** `EVIDENCE_TRUNCATED` from a threshold match means counted values without a bound witness.
+  Other engine-side losses (evicted values, witnesses or keys, late events, sequence search limits) appear only in
+  `EngineStats`, not in incidents.
+* **Test-only publishing.** Nothing in A4a stores or sends an incident; tests acknowledge with test doubles. No output
+  may reach a real server before A5 provides the durable write that `ack()` stands for.
+* **A refused match is lost to the pipeline.** Admission is a builder-level decision. The engine has already consumed
+  the event, and A4a keeps no raw telemetry, so the detection cannot be recovered from the builder. What to do with
+  malformed sensor data (reject at the adapter, quarantine it, keep the raw record in the store, report it in the
+  heartbeat) needs a policy agreed between the adapters, endpoint-core, the store (A5) and the agent loop (A8).
+* **Handling a partial flush failure (for A5/A8).** A build error at `flush()` should not occur after admission, but
+  if one does it is isolated to its incident:
+
+  ```python
+  try:
+      available = builder.flush()
+  except IncidentFlushError as error:
+      available = error.pending                  # immutable, exactly what flush() would have returned
+      log_failure(error.failed, error.__cause__)  # caller's own reporting
+  for pending in available:
+      store.commit(pending)                      # durable write (A5)
+      builder.ack(pending)
+  ```
+  Nothing is acknowledged or discarded automatically; failed incidents are retried at every flush and keep their
+  version numbers. An incident that fails forever keeps its capacity slot: releasing it is a later policy (A4b/A5).
+
+### Statistics
+`builder.stats()` returns `BuilderStats`: `incidents_created`, `incidents_released`, `versions_frozen`,
+`versions_acked`, `acks_duplicate`, `acks_rejected`, `build_errors`, `matches_unrepresentable`,
+`matches_unserializable`, `matches_dropped_capacity`, `repeats_unsupported`, `evidence_truncated`, `nodes_truncated`, `connections_omitted`,
+`threshold_values_unwitnessed`, `ids_redrawn`. `state_sizes()` and `state_bounds()` report incidents and pending
+versions; `retained_sizes()` and `retained_bounds()` (A4b-A) additionally report snapshots, snapshot nodes, parent
+lookups, snapshot events, retained matches and tombstones.
+
+### Measured cost (synthetic)
+One Windows machine, Python 3.13, events shaped like the Linux adapter's: an incident with 200 evidence events retains
+about 285 KiB of builder state (its document is 155 KiB of JSON), so the 64-incident bound is about 18 MiB. Freezing
+one such version (Pydantic and JSON Schema validation) took 34 to 64 ms. Admitting one such match took 44 to 59 ms,
+almost all of it the same validation; the encoding and faithfulness checks added a few milliseconds, within the
+run-to-run noise. Whole-agent memory must still be measured in A8.
+
+### Retained snapshot (A4b-A foundation, no behaviour change)
+Each retained incident also keeps a detached `_Snapshot` of what its build read from the process graph: reduced copies
+of at most 50 nodes and of the parent lookups on the matched path (the lists that grow with a process's activity are
+emptied), at most 200 deep-copied evidence events, and the match rebuilt over those copies. It aliases neither the
+graph nor the caller's objects, is released with the incident, and is not used by A4a (the document is built from it
+once, at admission; a later A4b build can use it without the graph). `released` incidents leave a tombstone (root,
+close time, last version) in the same bounded horizon as the remembered ids. `retained_sizes()` and `retained_bounds()`
+report the counts; `state_sizes()` is unchanged.
+**Measured cost (synthetic, Python 3.13 on Windows, tracemalloc after gc, median of 3 runs):** the snapshot roughly
+doubles what an incident retains: a 6-event NX-LIN-001 incident 15.4 KiB -> 30.6 KiB, a 15-port threshold incident
+35.6 KiB -> 75.6 KiB, a maximum-size incident (200 events, 50 nodes) 267 KiB -> 656 KiB. Scaled to the 64-incident
+bound that is about 16.7 MiB -> 41.0 MiB for the measured workload. These are workload measurements, not a proven
+absolute memory bound, and whole-agent memory must still be measured during A8 integration.
+The overhead is accepted provisionally for A4b-A. It is the price of a graph-free rebuild; the possible duplication
+between the stored body and the snapshot is to be reconsidered in A4b-B. Any reduction must never compromise snapshot
+isolation, evidence fidelity or admission-time validation.
+
+### Known limitations of A4a
+* **No process is treated as known to have no parent.** Neither the contract nor the Linux adapter has a field that
+  says so, and the meaning of parent PID 0 from a sensor is not established. A root without a parent identity is
+  always reported as `PARENT_NOT_OBSERVED`, so a genuinely parentless process (for example PID 1) gets the gap too.
+  The gap message says the ancestry is unknown and does not assert that a parent existed, although the code's name
+  (the contract's only ancestry code) can be read that way.
+* **`parent_process_instance_id` can state more than the relationships do.** A process node keeps the process graph's
+  parent id even when its `PARENT_OF` link is omitted for lack of evidence, and the root can have been chosen through
+  such a link. The contract does not say what the field asserts or give it a basis. Agreed reading: the field alone
+  never verifies a lineage; consumers (M7 included) verify lineage from the published `relationships`, and a link
+  without supporting evidence is unverifiable. Whether the contract should give the field a basis is still open.
+* A parent link is supported only by the incident's own evidence. A cached event outside the context window is not
+  added to support it.
+* A match whose document cannot be published faithfully is refused, not repaired, and its detection is lost to the
+  pipeline (see Integration boundaries).
+* An incident whose build fails at every `flush()` (not expected after admission) keeps its capacity slot.
+* Every fresh match is its own incident: two rules under one root, or a re-detection, give separate incidents (A4b).
+* `SuppressedMatch` evidence is not added anywhere: strict mode refuses the result, non-strict mode counts
+  `repeats_unsupported`. Orphan repeats are unresolved (A4b). The engine now attaches the complete `EngineMatch` of the
+  repeat as `SuppressedMatch.match` (counting process, `distinct_count`, response target, placeholders; it must
+  describe the same detection as the outer fields). The builder does not read it yet.
+* Nothing is added after the match: later children, exits and connections of the process set are not attached (A4b).
+* No persistence, outbox, delivery or restart handling (A5), no response gate (A6).
+* The NX-LIN-001 incident fixture (`contracts/fixtures/incident_linux_l1.json`) does not follow from the events it
+  embeds: its root's parent is never observed (the builder reports `PARENT_NOT_OBSERVED`, the fixture has no gap) and
+  its `matched_at_utc` is 1 s after the latest bound event. The tests compare the structure and assert evidence quality
+  separately; the fixture correction is a separate contracts change.
+* If the graph loses a bound process's node between its start and the match (for example PID reuse plus retention),
+  the builder shows the node the graph has now, which may be a placeholder, while the real start stays as matched
+  evidence.

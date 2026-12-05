@@ -6,10 +6,11 @@ import copy
 import json
 from typing import Any
 
+import psycopg
 import pytest
 from conftest import load_fixture, requires_db
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select, update
+from sqlalchemy import create_engine, event, select, update
 
 from nexus_contracts import ServerIncidentView, validate_against_schema
 from server import db
@@ -318,3 +319,391 @@ def test_view_response_history_and_alerts(client, engine) -> None:
     assert validate_against_schema("server_incident_view", view) == []
     assert view["server"]["response_history"] == [{"command": cmd, "result": res}]
     assert view["server"]["network_alert_ids"] == ["alert-0001"]
+
+
+# ---------- GET /incidents (IncidentSummary list) ----------
+SUMMARY_REQUIRED = {
+    "incident_id",
+    "incident_version",
+    "endpoint_id",
+    "os",
+    "status",
+    "severity",
+    "confidence",
+    "title",
+    "detected_at_utc",
+    "technique_ids",
+    "correlation_summary",
+}
+
+
+def test_list_incidents_needs_dashboard_token(client) -> None:
+    assert client.get(INC).status_code == 401
+    r = client.get(INC, headers=_h(LIN_TOKEN))
+    assert r.status_code == 401 and r.json() == {"error": "dashboard token required"}
+
+
+@pytest.mark.parametrize(
+    "query", ["limit=0", "limit=501", "offset=-1", "status=new", "severity=urgent"]
+)
+def test_list_incidents_rejects_bad_query(client, query: str) -> None:
+    r = client.get(f"{INC}?{query}", headers=_h(DASH))
+    assert r.status_code == 400 and r.json()["error"] == "bad request"
+
+
+@requires_db
+def test_list_incidents_empty(client) -> None:
+    assert client.get(INC, headers=_h(DASH)).json() == {"items": [], "total": 0}
+
+
+@requires_db
+def test_list_incidents_matches_view_fixture(client, engine) -> None:
+    fx = load_fixture("server_incident_view_linux_l1.json")
+    client.post(INC, json=fx["incident"], headers=_h(LIN_TOKEN))
+    _seed_from_view_fixture(engine, fx)
+
+    body = client.get(INC, headers=_h(DASH)).json()
+    assert body["total"] == 1
+    (item,) = body["items"]
+    assert SUMMARY_REQUIRED <= set(item)
+    inc = fx["incident"]
+    for k in SUMMARY_REQUIRED - {"correlation_summary"}:
+        assert item[k] == inc[k], k
+    states = [c["state"] for c in fx["server"]["correlations"]]
+    suspicious = sum(
+        f["ml"]["label"] == "suspicious"
+        for ev in fx["server"]["network_evidence"]
+        for f in ev["flows"]
+    )
+    assert item["correlation_summary"] == {
+        "matched": states.count("matched"),
+        "ambiguous": states.count("ambiguous"),
+        "pending": states.count("pending"),
+        "unmatched": states.count("unmatched"),
+        "ml_suspicious": suspicious,
+    }
+    assert item["local_response_status"] == inc["local_response"]["status"]
+
+
+@requires_db
+def test_list_incidents_ml_suspicious_counts_matched_flows(client, engine) -> None:
+    fx = load_fixture("server_incident_view_linux_l1.json")
+    client.post(INC, json=fx["incident"], headers=_h(LIN_TOKEN))
+    _seed_from_view_fixture(engine, fx)
+    with engine.begin() as conn:
+        conn.execute(update(db.gateway_flows).values(ml_label="suspicious"))
+    (item,) = client.get(INC, headers=_h(DASH)).json()["items"]
+    flows = sum(len(ev["flows"]) for ev in fx["server"]["network_evidence"])
+    assert flows > 0 and item["correlation_summary"]["ml_suspicious"] == flows
+
+
+def _variant(endpoint_id: str, n: int, detected: str, **extra: Any) -> dict[str, Any]:
+    doc = _incident()
+    doc["endpoint_id"] = endpoint_id
+    doc["incident_id"] = f"{endpoint_id}:INC-TEST-{n:04d}"
+    doc["detected_at_utc"] = detected
+    doc.update(extra)
+    return doc
+
+
+@requires_db
+def test_list_incidents_order_filters_and_paging(client) -> None:
+    docs = [
+        _variant("linux-vm-01", 1, "2026-11-15T10:00:00.000Z", severity="low"),
+        _variant("linux-vm-01", 2, "2026-11-15T12:00:00.000Z", status="closed"),
+        _variant("linux-vm-01", 3, "2026-11-15T11:00:00.000Z"),
+    ]
+    for d in docs:
+        assert client.post(INC, json=d, headers=_h(LIN_TOKEN)).status_code == 200
+
+    def ids(query: str = "") -> tuple[list[str], int]:
+        body = client.get(f"{INC}?{query}", headers=_h(DASH)).json()
+        return [i["incident_id"] for i in body["items"]], body["total"]
+
+    newest_first = [
+        docs[1]["incident_id"],
+        docs[2]["incident_id"],
+        docs[0]["incident_id"],
+    ]
+    assert ids() == (newest_first, 3)
+    assert ids("limit=1&offset=1") == ([newest_first[1]], 3)
+    assert ids("status=closed") == ([docs[1]["incident_id"]], 1)
+    assert ids("severity=low") == ([docs[0]["incident_id"]], 1)
+    assert ids("endpoint_id=windows-vm-01") == ([], 0)
+
+
+@requires_db
+def test_list_incidents_shows_latest_version_and_title_fallback(client) -> None:
+    doc = _incident()
+    doc.pop("title", None)
+    client.post(INC, json=doc, headers=_h(LIN_TOKEN))
+    newer = copy.deepcopy(doc)
+    newer["incident_version"] = 2
+    client.post(INC, json=newer, headers=_h(LIN_TOKEN))
+    (item,) = client.get(INC, headers=_h(DASH)).json()["items"]
+    assert item["incident_version"] == 2
+    assert item["title"] == doc["incident_id"]
+
+
+def _count_statements(engine):
+    """Context manager-free counter: returns (list, remove) for cursor executions."""
+    seen: list[str] = []
+
+    def _on_execute(conn, cursor, statement, *args) -> None:
+        seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _on_execute)
+    return seen, lambda: event.remove(engine, "before_cursor_execute", _on_execute)
+
+
+@requires_db
+@pytest.mark.parametrize("n", [1, 5])
+def test_list_incidents_query_count_is_constant(client, engine, n: int) -> None:
+    fx = load_fixture("server_incident_view_linux_l1.json")
+    client.post(INC, json=fx["incident"], headers=_h(LIN_TOKEN))
+    _seed_from_view_fixture(engine, fx)
+    for i in range(1, n):
+        doc = _variant("linux-vm-01", i, f"2026-11-15T09:00:0{i}.000Z")
+        client.post(INC, json=doc, headers=_h(LIN_TOKEN))
+
+    seen, remove = _count_statements(engine)
+    try:
+        body = client.get(f"{INC}?limit=500", headers=_h(DASH)).json()
+    finally:
+        remove()
+    assert len(body["items"]) == n
+    selects = [s for s in seen if s.lstrip().upper().startswith("SELECT")]
+    # endpoint-token lookup is skipped for the dashboard token, so only the list
+    # statements remain: count, page, correlation counts, suspicious flows.
+    assert len(selects) == 4, selects
+
+
+@requires_db
+def test_list_incidents_total_matches_items_under_concurrent_insert(
+    client, engine
+) -> None:
+    first = _variant("linux-vm-01", 1, "2026-11-15T10:00:00.000Z")
+    late = _variant("linux-vm-01", 2, "2026-11-15T11:00:00.000Z")
+    assert client.post(INC, json=first, headers=_h(LIN_TOKEN)).status_code == 200
+    other = TestClient(
+        create_app(engine, Settings(db_url="unused", dashboard_token=DASH))
+    )
+    fired = []
+
+    def _after(conn, cursor, statement, *args) -> None:
+        # Right after the list's count statement, another client stores an incident.
+        if not fired and "count(" in statement.lower() and "incidents" in statement:
+            fired.append(True)
+            r = other.post(INC, json=late, headers=_h(LIN_TOKEN))
+            assert r.status_code == 200 and r.json()["status"] == "stored"
+
+    event.listen(engine, "after_cursor_execute", _after)
+    try:
+        body = client.get(INC, headers=_h(DASH)).json()
+    finally:
+        event.remove(engine, "after_cursor_execute", _after)
+    assert fired
+    assert body["total"] == len(body["items"]), body
+
+
+@requires_db
+def test_list_incidents_ml_suspicious_counts_each_flow_once(client, engine) -> None:
+    fx = load_fixture("server_incident_view_linux_l1.json")
+    inc = fx["incident"]
+    client.post(INC, json=inc, headers=_h(LIN_TOKEN))
+    _seed_from_view_fixture(engine, fx)
+    c = fx["server"]["correlations"][0]
+    with engine.begin() as conn:
+        conn.execute(update(db.gateway_flows).values(ml_label="suspicious"))
+        # A second matched connection of the same incident on the same gateway row.
+        conn.execute(
+            db.incident_correlations.insert().values(
+                endpoint_id=inc["endpoint_id"],
+                incident_id=inc["incident_id"],
+                incident_version=inc["incident_version"],
+                connection_id=c["connection_id"] + "-again",
+                gateway_connection_id=c["gateway_connection_id"],
+                state="matched",
+            )
+        )
+    (item,) = client.get(INC, headers=_h(DASH)).json()["items"]
+    flows = sum(len(ev["flows"]) for ev in fx["server"]["network_evidence"])
+    assert item["correlation_summary"]["matched"] == 2
+    assert item["correlation_summary"]["ml_suspicious"] == flows
+
+
+# ---------- review fixes: validate before any write (PR #12 review F1, F2, F6-F8) ----------
+def _state(engine) -> tuple:
+    with engine.connect() as conn:
+        inc = conn.execute(
+            select(db.incidents.c.incident_version, db.incidents.c.document)
+        ).all()
+        conns = conn.execute(
+            select(
+                db.incident_connections.c.connection_id,
+                db.incident_connections.c.dst_port,
+            )
+        ).all()
+    return [tuple(r) for r in inc], [tuple(r) for r in conns]
+
+
+def _listen(engine):
+    """A fresh connection outside the pool, so no notification queued by another test leaks in."""
+    url = engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    pg = psycopg.connect(url, autocommit=True)
+    pg.execute(f"LISTEN {NOTIFY_INCIDENT}")
+    return pg, pg
+
+
+@requires_db
+def test_malformed_revision_does_not_overwrite_valid_evidence(client, engine) -> None:
+    """Omar's sequence: a bad v2 must be refused, so the corrected v2 is stored later."""
+    v1 = _incident(1)
+    assert client.post(INC, json=v1, headers=_h(LIN_TOKEN)).json()["status"] == "stored"
+    before = _state(engine)
+
+    bad = _incident(2)
+    bad["evidence"][0]["event"]["timestamp_utc"] = "not-a-time"
+    bad["connections"][0]["dst_port"] = 9443
+    raw, pg = _listen(engine)
+    try:
+        r = client.post(INC, json=bad, headers=_h(LIN_TOKEN))
+        notes = list(pg.notifies(timeout=0.5, stop_after=1))
+    finally:
+        raw.close()
+    assert r.status_code == 400
+    assert any("evidence/0/event/timestamp_utc" in d for d in r.json()["details"])
+    assert notes == []
+    assert _state(engine) == before
+
+    assert (
+        client.post(INC, json=v1, headers=_h(LIN_TOKEN)).json()["status"] == "duplicate"
+    )
+    good = _incident(2)
+    good["connections"][0]["dst_port"] = 9443
+    assert (
+        client.post(INC, json=good, headers=_h(LIN_TOKEN)).json()["status"] == "stored"
+    )
+    view = client.get(f"{INC}/{good['incident_id']}", headers=_h(DASH)).json()
+    assert view["incident"] == good
+
+
+BAD_TIMESTAMPS = [
+    "not-a-time",
+    "2026-01-01T00:00:00",
+    "2026-01-01",
+    "2026-11-15T13:30:06.000+03:00",
+    "2026-11-15T10:30:06.000z",
+    "2026-13-45T10:30:06.000Z",
+]
+
+
+@requires_db
+@pytest.mark.parametrize("value", BAD_TIMESTAMPS)
+@pytest.mark.parametrize(
+    "where",
+    [
+        "detected_at_utc",
+        "connections/0/first_seen_utc",
+        "evidence/0/event/timestamp_utc",
+        "rule_matches/0/matched_at_utc",
+    ],
+)
+def test_non_utc_timestamps_rejected_before_write(
+    client, engine, where: str, value: str
+) -> None:
+    doc = _incident()
+    node: Any = doc
+    *parents, leaf = where.split("/")
+    for p in parents:
+        node = node[int(p)] if p.isdigit() else node[p]
+    node[leaf] = value
+    r = client.post(INC, json=doc, headers=_h(LIN_TOKEN))
+    assert r.status_code == 400, r.text
+    assert _state(engine) == ([], [])
+
+
+def _mutate_ip(doc):
+    doc["connections"][0]["src_ip"] = "not-an-ip"
+
+
+def _mutate_empty_ip(doc):
+    doc["connections"][0]["dst_ip"] = ""
+
+
+def _mutate_scoped_ip(doc):
+    doc["connections"][0]["dst_ip"] = "fe80::1%eth0"
+
+
+def _mutate_dup_conn(doc):
+    doc["connections"].append(copy.deepcopy(doc["connections"][0]))
+
+
+def _mutate_version(doc):
+    doc["incident_version"] = 2**31
+
+
+def _mutate_nul(doc):
+    doc["title"] = "bad\x00title"
+
+
+def _mutate_long_id(doc):
+    doc["connections"][0]["connection_id"] = "conn-" + "a" * 3000
+
+
+def _mutate_foreign_event(doc):
+    doc["evidence"][0]["event"]["endpoint_id"] = "windows-vm-01"
+
+
+@requires_db
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _mutate_ip,
+        _mutate_empty_ip,
+        _mutate_scoped_ip,
+        _mutate_dup_conn,
+        _mutate_version,
+        _mutate_nul,
+        _mutate_long_id,
+        _mutate_foreign_event,
+    ],
+)
+def test_payloads_the_db_cannot_store_are_400(client, engine, mutate) -> None:
+    doc = _incident()
+    mutate(doc)
+    raw, pg = _listen(engine)
+    try:
+        r = client.post(INC, json=doc, headers=_h(LIN_TOKEN))
+        notes = list(pg.notifies(timeout=0.3, stop_after=1))
+    finally:
+        raw.close()
+    assert r.status_code == 400, r.text
+    assert set(r.json()) == {"error", "details"}
+    assert "bad\x00title" not in r.text and "a" * 300 not in r.text
+    assert notes == [] and _state(engine) == ([], [])
+
+
+@requires_db
+def test_heartbeat_rejects_non_utc_time(client) -> None:
+    hb = load_fixture("heartbeat_example.json")
+    hb["sent_at_utc"] = "2026-11-15T10:30:00"
+    r = client.post(
+        "/api/v1/endpoints/linux-vm-01/heartbeat", json=hb, headers=_h(LIN_TOKEN)
+    )
+    assert r.status_code == 400
+
+
+def test_internal_errors_do_not_echo_details() -> None:
+    c = TestClient(
+        create_app(
+            create_engine("postgresql+psycopg://nobody@127.0.0.1:1/never_used"),
+            Settings(db_url="unused", dashboard_token=DASH),
+        ),
+        raise_server_exceptions=False,
+    )
+    r = c.post(
+        INC, json=_incident(), headers=_h("endpoint-token")
+    )  # auth hits the dead DB
+    assert r.status_code == 500
+    assert r.json() == {"error": "internal error"}
