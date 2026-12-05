@@ -203,6 +203,40 @@ def test_present_records_in_an_incomplete_file_stay_usable(tmp_path, case):
     assert "INCOMPLETE" in report["markdown"]
 
 
+@pytest.mark.parametrize(
+    "tail,complete",
+    [
+        ([], False),                                   # no summary
+        ([summary(1, failures=1)], False),             # a recording failure
+        ([summary(2)], False),                         # count does not match
+        ([summary(1), summary(1)], False),             # two summaries
+        ([summary(1)], True),                          # control: complete
+    ],
+)
+def test_context_only_row_says_when_its_record_file_is_incomplete(tmp_path, case, tail, complete):
+    """Review item 3: a tied record from an incomplete file still gives CONTEXT_ONLY (a lost
+    competing record cannot be ruled out, so C5 is not certified); the row says so."""
+    host, second, m1, m2 = case
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host), *tail])
+    r2 = runs(report)[1]
+    assert r2["status"] == "CONTEXT_ONLY"
+    assert report["suppression_record_input"]["records_file_complete"] is complete
+    expected = ["RUN_REPRESENTED_AS_CONTEXT"] + ([] if complete else ["RECORD_FILE_INCOMPLETE"])
+    assert r2["diagnostics"] == expected
+    assert ("RECORD_FILE_INCOMPLETE" in report["markdown"]) is not complete
+
+
+def test_ambiguous_row_from_records_says_when_its_record_file_is_incomplete(tmp_path, case):
+    """Review item 3: the same diagnostic on a row that records leave ambiguous."""
+    host, second, m1, m2 = case
+    third, _ = l2_run(3)
+    elsewhere = with_context(third, second)
+    lines = [record(second, host, "occ-1"), record(second, elsewhere, "occ-2")]
+    _, r2 = runs(compare(tmp_path, [host, elsewhere], [m1, m2], lines))
+    assert r2["status"] == "AMBIGUOUS_INCIDENT"
+    assert r2["diagnostics"][-2:] == ["MULTIPLE_CONTEXT_REPRESENTATIONS", "RECORD_FILE_INCOMPLETE"]
+
+
 def test_record_for_another_rule_or_endpoint_is_no_record(tmp_path, case):
     host, second, m1, m2 = case
     other = record(second, host, rule_id="NX-LIN-001")

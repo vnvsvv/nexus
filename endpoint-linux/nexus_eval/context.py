@@ -322,10 +322,18 @@ def apply_context_records(
         assert records is not None
         return [records.ref(entries[p]) for p in positions]
 
+    def from_records(row: dict[str, Any], status: str, diagnostic: str) -> None:
+        """A row resolved from records. From an incomplete file a competing record may
+        be lost, so C5 uniqueness cannot be certified: the row says so (review item 3)."""
+        assert records is not None
+        unresolved_row(row, status, diagnostic)
+        if not records.complete:
+            row["diagnostics"].append("RECORD_FILE_INCOMPLETE")
+
     for index in sorted(unresolved):
         row = results[index]
         if competing.get(index):
-            unresolved_row(row, "AMBIGUOUS_INCIDENT", "CONTEXT_RECORD_TIES_MULTIPLE_RUNS")
+            from_records(row, "AMBIGUOUS_INCIDENT", "CONTEXT_RECORD_TIES_MULTIPLE_RUNS")
             row.update(
                 association="AMBIGUOUS",
                 suppression_records=refs(competing[index]),
@@ -339,7 +347,7 @@ def apply_context_records(
             continue
         incidents = {entries[p].record.incident_id for p in context[index]}
         if len(incidents) > 1:
-            unresolved_row(row, "AMBIGUOUS_INCIDENT", "MULTIPLE_CONTEXT_REPRESENTATIONS")
+            from_records(row, "AMBIGUOUS_INCIDENT", "MULTIPLE_CONTEXT_REPRESENTATIONS")
             row.update(
                 association="AMBIGUOUS",
                 suppression_records=refs(context[index]),
@@ -351,7 +359,7 @@ def apply_context_records(
             continue
         (key,) = incidents
         assert key is not None
-        unresolved_row(row, "CONTEXT_ONLY", "RUN_REPRESENTED_AS_CONTEXT")
+        from_records(row, "CONTEXT_ONLY", "RUN_REPRESENTED_AS_CONTEXT")
         row.update(
             association="CONTEXT_ONLY",
             detection_credit=False,

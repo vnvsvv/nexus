@@ -353,7 +353,10 @@ once.
 complete only if its last line, and no other, is
 `{"kind": "summary", "records": n, "recording_failures": 0}`, with `n` equal to the
 number of record lines (retries included). Records in an incomplete file are still
-used; only the absence of a record is not trusted. The report lists the file under
+used; only the absence of a record is not trusted. A row that records resolve
+(`CONTEXT_ONLY`, or `AMBIGUOUS_INCIDENT` from records) from an incomplete file also gets
+the diagnostic `RECORD_FILE_INCOMPLETE`: a lost competing record cannot be ruled out, so
+C5 uniqueness is not certified. Its status is unchanged. The report lists the file under
 `suppression_record_input` (name, SHA-256, record lines, occurrences, completeness,
 failures).
 
