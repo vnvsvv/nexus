@@ -313,9 +313,9 @@ def create_app(
             ) from exc
         # auth.login manages its own short connections; none is held during scrypt.
         result = auth.login(engine, creds.username, creds.password, _now(), lifetime)
-        user = creds.username.strip().lower()
         if result is None:
-            log.warning("login failed", extra={"fields": {"analyst": user}})
+            ref = auth.log_ref(creds.username.strip().lower())
+            log.warning("login failed", extra={"fields": {"analyst_ref": ref}})
             raise ApiError(401, "invalid credentials")
         token, session = result
         log.info("login", extra={"fields": {"analyst": session.username}})

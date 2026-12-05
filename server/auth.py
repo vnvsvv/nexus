@@ -39,6 +39,9 @@ COOKIE_NAME = "__Host-nexus_session"
 CSRF_HEADER = "X-CSRF-Token"
 ROLES = ("viewer", "responder")
 USERNAME = re.compile(r"^[a-z0-9._-]{3,32}$")
+# requested_by uses "user:dashboard-token" for the shared bearer token, so no analyst
+# may take that name (audit identities must not collide).
+RESERVED_USERNAMES = frozenset({"dashboard-token"})
 MIN_PASSWORD_LEN = 12
 MAX_PASSWORD_LEN = 1024
 MAX_FAILED_LOGINS = 5
@@ -98,12 +101,20 @@ def verify_password(password: str, stored: str) -> bool:
             return False
         p = dict(kv.split("=", 1) for kv in params.split(","))
         n, r, par = int(p["n"]), int(p["r"]), int(p["p"])
+        if not (2 <= n <= 2**20 and 1 <= r <= 32 and 1 <= par <= 16):
+            return False  # out-of-range parameters: refuse, never 500 or hog memory
         salt = base64.b64decode(salt_b64, validate=True)
         expected = base64.b64decode(key_b64, validate=True)
         actual = _scrypt(password, salt, n, r, par)
-    except (ValueError, KeyError):
+    except (ValueError, KeyError, TypeError, OverflowError):
         return False
     return hmac.compare_digest(actual, expected)
+
+
+def log_ref(username: str) -> str:
+    """Short, stable reference for a submitted username in failure logs. The raw value
+    is never logged: people sometimes type their password into the username field."""
+    return hashlib.sha256(username.encode("utf-8")).hexdigest()[:12]
 
 
 @cache

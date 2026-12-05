@@ -554,3 +554,50 @@ def test_wrong_guesses_still_counted_after_split(client, engine) -> None:
         assert failed == i + 1
     _login(client, "alice", "wrong password!")
     assert _login(client, "alice").status_code == 401  # locked
+
+
+# ---------- follow-ups from Anas's #21 review (non-blocking notes 1, 2, 3, 5) ----------
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        "n=3,r=8,p=1",
+        "n=1048577,r=8,p=1",
+        "n=1024,r=0,p=1",
+        "n=1024,r=8,p=99",
+        "n=2,r=99999999999999999999,p=1",
+    ],
+)
+def test_out_of_range_scrypt_params_are_a_mismatch(params: str) -> None:
+    stored = f"scrypt${params}$AAAAAAAAAAAAAAAAAAAAAA==$AAAA"
+    assert auth.verify_password(PW, stored) is False
+
+
+def test_log_ref_hides_the_raw_username() -> None:
+    ref = auth.log_ref("my secret password")
+    assert len(ref) == 12 and "secret" not in ref
+    assert ref == auth.log_ref("my secret password")
+
+
+@requires_db
+def test_failed_login_log_has_no_raw_username(client, caplog) -> None:
+    caplog.set_level("WARNING", logger="nexus.api")
+    _login(client, "typed-my-password-here", "x" * 12)
+    text = " ".join(
+        str(getattr(r, "fields", "")) + r.getMessage() for r in caplog.records
+    )
+    assert "login failed" in text and "typed-my-password-here" not in text
+
+
+@requires_db
+def test_dashboard_token_username_is_reserved(engine) -> None:
+    with pytest.raises(SystemExit):
+        manage.create_analyst("dashboard-token", "responder", PW, engine)
+
+
+def test_env_example_leaves_dashboard_token_unset() -> None:
+    from conftest import ROOT
+
+    lines = (ROOT / "server" / ".env.example").read_text().splitlines()
+    assert "NEXUS_DASHBOARD_TOKEN=" in lines
