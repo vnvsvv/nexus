@@ -192,6 +192,15 @@ incident_correlations = Table(
         "state IN ('matched','ambiguous','pending','unmatched')",
         name="ck_inccorr_state",
     ),
+    # One row per connection per incident version: the correlator upserts on this key,
+    # so a sweep and a NOTIFY racing on the same item cannot write two rows.
+    UniqueConstraint(
+        "endpoint_id",
+        "incident_id",
+        "incident_version",
+        "connection_id",
+        name="uq_inccorr_item",
+    ),
     Index("ix_inccorr_state", "state"),
 )
 
