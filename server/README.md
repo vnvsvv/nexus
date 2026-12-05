@@ -62,6 +62,8 @@ ALTER TABLE incident_correlations ADD CONSTRAINT uq_inccorr_item
 ```
 Rollback: `ALTER TABLE incident_correlations DROP CONSTRAINT uq_inccorr_item;`
 
+Final `unmatched` rows say why in `note`: `NO_QUALIFYING_GATEWAY_RECORD` (only weak candidates, listed with scores in `candidates`), `NO_GATEWAY_RECORD` (no candidate and registry coverage known healthy), `REGISTRY_COVERAGE_UNKNOWN` (no candidate, coverage not known; always the case until the registry has a health marker). Clock offset convention: `offset_ms = endpoint_clock - server_clock`, applied as `server_time = endpoint_time - offset_ms` when `|offset_ms| > 250`.
+
 Endpoints so far: `POST /api/v1/incidents`, `POST /api/v1/endpoints/{id}/heartbeat`, `GET /api/v1/incidents` (list, filters `status`/`endpoint_id`/`severity`, `limit` 1-500, `offset`) and `GET /api/v1/incidents/{id}` (both dashboard token). The rest of `openapi.yaml` is TODO (R3b).
 
 ## Test with fixtures

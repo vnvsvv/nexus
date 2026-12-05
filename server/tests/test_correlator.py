@@ -196,9 +196,59 @@ def test_pending_becomes_unmatched_after_window(conn):
         endpoint_ips=IPS,
     )
     assert corr.state == "unmatched"
-    gap = c.no_gateway_record_gap(conn)
-    assert gap.code == "NO_GATEWAY_RECORD"
-    assert gap.related == [conn.connection_id]
+    # No health marker yet: coverage unknown, so never claim confirmed absence.
+    assert corr.note == c.NOTE_COVERAGE_UNKNOWN
+    assert corr.candidates == []
+
+
+LATE = c.PENDING_RETRY_SECONDS + 1
+
+
+def test_unmatched_no_candidate_with_healthy_registry_is_no_gateway_record(conn):
+    corr, _ = c.correlate(
+        "linux-vm-01",
+        conn,
+        [],
+        now=at(conn, LATE),
+        endpoint_ips=IPS,
+        registry_coverage_ok=True,
+    )
+    assert (corr.state, corr.note, corr.candidates) == (
+        "unmatched",
+        c.NOTE_NO_RECORD,
+        [],
+    )
+
+
+@pytest.mark.parametrize("coverage", [None, False])
+def test_unmatched_no_candidate_with_unknown_coverage(conn, coverage):
+    corr, _ = c.correlate(
+        "linux-vm-01",
+        conn,
+        [],
+        now=at(conn, LATE),
+        endpoint_ips=IPS,
+        registry_coverage_ok=coverage,
+    )
+    assert (corr.state, corr.note) == ("unmatched", c.NOTE_COVERAGE_UNKNOWN)
+
+
+@pytest.mark.parametrize("coverage", [None, True])
+def test_unmatched_with_weak_candidates_lists_them(conn, gw, coverage):
+    # Endpoint IP unknown: 1.0 + 0.5 - 1.0 + 0.4976 = 0.998 < 1.5
+    corr, _ = c.correlate(
+        "linux-vm-01",
+        conn,
+        [gw],
+        now=at(conn, LATE),
+        endpoint_ips={},
+        registry_coverage_ok=coverage,
+    )
+    assert (corr.state, corr.note) == ("unmatched", c.NOTE_NO_QUALIFYING)
+    assert corr.candidates == [
+        {"gateway_connection_id": "gw:conn-00500", "score": 0.998}
+    ]
+    assert corr.gateway_connection_id is None
 
 
 def test_weak_only_candidates_are_not_matched(conn, gw):
@@ -209,6 +259,24 @@ def test_weak_only_candidates_are_not_matched(conn, gw):
 
 
 # ---------- clock offset (section 5.6) ----------
+def test_negative_clock_offset_endpoint_behind(conn, gw):
+    # Endpoint clock 3 s behind (offset = endpoint - server = -3000 ms): the host says
+    # 10:30:03.012 for a connection the gateway saw at 10:30:06.012.
+    behind = conn.model_copy(update={"first_seen_utc": "2026-11-15T10:30:03.012Z"})
+    t, applied = c.host_time(behind, -3000.0)
+    assert applied == -3000.0
+    assert c.format_utc(t) == "2026-11-15T10:30:06.012Z"
+    corr, _ = c.correlate(
+        "linux-vm-01",
+        behind,
+        [gw],
+        now=at(conn, 5),
+        endpoint_ips=IPS,
+        clock_offset_ms=-3000.0,
+    )
+    assert (corr.state, corr.score) == ("matched", 2.5)
+
+
 def test_small_clock_offset_is_not_applied(conn, gw):
     corr, applied = c.correlate(
         "linux-vm-01",

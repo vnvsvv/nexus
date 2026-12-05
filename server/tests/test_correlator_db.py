@@ -136,6 +136,7 @@ def test_pending_becomes_unmatched_after_window(client, engine) -> None:
     run_sweep(engine, at(c.PENDING_RETRY_SECONDS + 1))
     [row] = corr_rows(engine)
     assert (row.state, row.gateway_connection_id) == ("unmatched", None)
+    assert row.note == c.NOTE_COVERAGE_UNKNOWN  # no registry health marker yet
     assert (
         run_sweep(engine, at(c.PENDING_RETRY_SECONDS + 120)) == {}
     )  # final: no more work
@@ -293,3 +294,25 @@ def test_parse_endpoint_ips() -> None:
     assert parse_endpoint_ips("") == {}
     with pytest.raises(RuntimeError):
         parse_endpoint_ips("nocolon")
+
+
+def test_unmatched_weak_candidates_stored_and_returned_by_api(client, engine) -> None:
+    insert_gw(engine)
+    post_l1(client)
+    run_sweep(
+        engine, at(c.PENDING_RETRY_SECONDS + 1), ips={}
+    )  # IP unknown -> weak only
+    [row] = corr_rows(engine)
+    assert (row.state, row.note) == ("unmatched", c.NOTE_NO_QUALIFYING)
+    assert row.candidates == [
+        {"gateway_connection_id": "gw:conn-00500", "score": 0.998}
+    ]
+    r = client.get(
+        f"{INC}/linux-vm-01:INC-20261115T103007-0001",
+        headers={"Authorization": f"Bearer {DASH}"},
+    )
+    view = r.json()
+    validate_against_schema("server_incident_view", view)
+    corr = view["server"]["correlations"][0]
+    assert (corr["state"], corr["note"]) == ("unmatched", c.NOTE_NO_QUALIFYING)
+    assert view["server"]["network_evidence"] == []

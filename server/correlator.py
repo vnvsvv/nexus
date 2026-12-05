@@ -37,7 +37,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Engine, make_url
 
-from nexus_contracts import Correlation, Gap, GatewayConnection, HostConnection
+from nexus_contracts import Correlation, GatewayConnection, HostConnection
 from server import db
 
 MATCH_TOLERANCE_SECONDS = 5.0  # T default; env MATCH_TOLERANCE_SECONDS (config.py)
@@ -103,9 +103,10 @@ def host_time(
     """Host first_seen on the server clock (section 5.6).
 
     The offset is applied only when |offset| > 250 ms. Returns (time, applied_offset_ms);
-    applied is None when no offset was applied. Sign convention: offset_ms = host clock
-    minus server clock, so server_time = host_time - offset.
-    TODO(R3): confirm the sign with Anas when the heartbeat sender is implemented.
+    applied is None when no offset was applied. Sign convention (confirmed in the PR #28
+    review): offset_ms = endpoint_clock - server_clock, so
+    server_time = endpoint_time - offset_ms. A positive offset means the endpoint clock
+    runs ahead.
     """
     t = parse_utc(conn.first_seen_utc)
     if clock_offset_ms is not None and abs(clock_offset_ms) > CLOCK_OFFSET_THRESHOLD_MS:
@@ -178,11 +179,16 @@ def correlate(
     clock_offset_ms: float | None = None,
     tolerance_s: float = MATCH_TOLERANCE_SECONDS,
     pending_s: float = PENDING_RETRY_SECONDS,
+    registry_coverage_ok: bool | None = None,
 ) -> tuple[Correlation, float | None]:
     """Decide one incident connection (section 5.2). Returns (correlation, applied_offset_ms).
 
     rows may be the SQL result or any superset; the tuple/time filter is re-applied here.
     Never picks a winner among several strong candidates.
+
+    registry_coverage_ok: True only when the registry is known to have recorded every
+    connection for this time window. Until a registry health marker exists (PR #22 M1),
+    callers pass None, so a final unmatched row never claims confirmed absence.
     """
     t, applied = host_time(conn, clock_offset_ms)
     scored = [
@@ -241,23 +247,46 @@ def correlate(
             ),
             applied,
         )
-    return (
-        Correlation(
-            connection_id=conn.connection_id, state="unmatched", updated_utc=stamp
-        ),
-        applied,
-    )
+    return unmatched(conn, scored, registry_coverage_ok, stamp), applied
 
 
-def no_gateway_record_gap(conn: HostConnection) -> Gap:
-    """Gap recorded when a connection ends unmatched (section 5.3)."""
-    return Gap(
-        code="NO_GATEWAY_RECORD",
-        message=(
-            f"No gateway connection record matched {conn.protocol} {conn.src_ip}:{conn.src_port} -> "
-            f"{conn.dst_ip}:{conn.dst_port} within the pending window."
-        ),
-        related=[conn.connection_id],
+# Notes on final unmatched rows (Correlation.note), from the PR #28 review (MB2).
+NOTE_NO_QUALIFYING = (
+    "NO_QUALIFYING_GATEWAY_RECORD"  # weak candidates only (score < 1.5)
+)
+NOTE_NO_RECORD = "NO_GATEWAY_RECORD"  # no candidate, registry coverage known healthy
+NOTE_COVERAGE_UNKNOWN = "REGISTRY_COVERAGE_UNKNOWN"  # no candidate, coverage not known
+
+
+def unmatched(
+    conn: HostConnection,
+    scored: list[tuple[float, GatewayConnection]],
+    registry_coverage_ok: bool | None,
+    stamp: str,
+) -> Correlation:
+    """Final unmatched row that says why, so the three cases never look the same.
+
+    Weak candidates prove the registry saw the tuple, so they are listed with their
+    scores whatever the coverage. NO_GATEWAY_RECORD is used only when coverage is known.
+    """
+    if scored:
+        weak = sorted(scored, key=lambda sr: (-sr[0], sr[1].gateway_connection_id))
+        return Correlation(
+            connection_id=conn.connection_id,
+            state="unmatched",
+            candidates=[
+                {"gateway_connection_id": r.gateway_connection_id, "score": round(s, 3)}
+                for s, r in weak
+            ],
+            note=NOTE_NO_QUALIFYING,
+            updated_utc=stamp,
+        )
+    note = NOTE_NO_RECORD if registry_coverage_ok is True else NOTE_COVERAGE_UNKNOWN
+    return Correlation(
+        connection_id=conn.connection_id,
+        state="unmatched",
+        note=note,
+        updated_utc=stamp,
     )
 
 
