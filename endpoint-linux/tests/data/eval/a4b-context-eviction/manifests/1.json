@@ -1,0 +1,32 @@
+{
+ "scenario": "L2",
+ "endpoint_id": "linux-vm-01",
+ "start_utc": "2026-11-15T10:00:29.500Z",
+ "end_utc": "2026-11-15T10:00:37.000Z",
+ "steps": [
+  {
+   "kind": "process",
+   "pid": 902,
+   "binary": "/lab/bin/beacon-b",
+   "observed_at_utc": "2026-11-15T10:00:30.100Z"
+  },
+  {
+   "kind": "connection",
+   "pid": 902,
+   "protocol": "TCP",
+   "direction": "outbound",
+   "src_ip": "192.168.10.10",
+   "src_port": 50002,
+   "dst_ip": "192.168.20.10",
+   "dst_port": 9002,
+   "start_utc": "2026-11-15T10:00:30.199Z",
+   "end_utc": "2026-11-15T10:00:30.201Z"
+  }
+ ],
+ "planned_targets": [
+  {
+   "dst_ip": "192.168.20.10",
+   "dst_port": 9002
+  }
+ ]
+}

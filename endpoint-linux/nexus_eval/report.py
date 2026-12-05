@@ -40,6 +40,9 @@ def render_summary(report: dict[str, Any]) -> str:
         "",
         f"Incident input **{inline(inputs['name'])}** (SHA-256 `{inputs['sha256']}`).",
         "",
+        *record_input_lines(report),
+        *rate_lines(report["detection_rates"]),
+        "",
         "Precision measures agreement among unique reported claims. Coverage measures how many independently expected relationships were verified. The passing-audit count requires a verified relationship with valid supporting evidence at the relationship level.",
         "",
         "| Scenario | Endpoint | Evaluation | Process recall | Edge precision | Expected-edge coverage | Verified with passing edge audit | Precision lower bound | Root | Evidence audit |",
@@ -48,6 +51,10 @@ def render_summary(report: dict[str, Any]) -> str:
     for run in report["runs"]:
         precision = run["edge_precision"]
         evidence = run.get("evidence_integrity", {}).get("status", "N/A")
+        if "member_incidents" in run:
+            evidence = "/".join(
+                member["evidence_integrity"]["status"] for member in run["member_incidents"]
+            )
         cells = [
             inline(run["scenario"]),
             inline(run["endpoint_id"]),
@@ -75,14 +82,87 @@ def render_summary(report: dict[str, Any]) -> str:
             f"Manifest **{inline(manifest['name'])}** (SHA-256 `{manifest['sha256']}`).",
             f"Run window {run['start_utc']} to {run['end_utc']}.",
         ]
-        if "incident" in run:
+        if "member_incidents" in run:
+            lines.append(
+                "Linked incidents, predecessor first — "
+                + "; ".join(
+                    f"**{inline(member['incident_id'])}** version {member['version']}"
+                    for member in run["member_incidents"]
+                )
+                + ". Figures above combine them, counting each observation and claim once."
+            )
+            for metrics in run["member_metrics"]:
+                lines.append(
+                    f"- Alone, {inline(metrics['incident_id'])}: recall {metric(metrics['process_recall'])}, "
+                    f"precision {metric(metrics['edge_precision'])}, coverage {metric(metrics['expected_edge_coverage'])}, "
+                    f"root {metrics['root']['classification']}."
+                )
+            for member in run["member_roots"]:
+                code = f" ({member['reason_code']})" if "reason_code" in member else ""
+                lines.append(
+                    f"- Root in {inline(member['incident_id'])}: {member['classification']}{code}."
+                )
+            for between in run.get("linked_non_anchoring_incidents", []):
+                lines.append(
+                    f"- {inline(between['incident_id'])} lies between members but does not anchor this run; it earns nothing."
+                )
+        elif "incident" in run:
             incident = run["incident"]
             lines.append(
                 f"Incident **{inline(incident['incident_id'])}** version {incident['version']}, input indices {incident['input_indices']}."
             )
+        if "manifest_network" in run:
+            network = run["manifest_network"]
+            outcomes = (
+                ", ".join(
+                    f"{count} {outcome}"
+                    for outcome, count in network["attempt_outcomes"].items()
+                )
+                or "none recorded"
+            )
+            lines.append(
+                f"Manifest network activity — {network['planned_targets']} planned targets, "
+                f"{network['socket_observations']} socket observations. Attempt outcomes — {outcomes}."
+            )
         if run["diagnostics"]:
             lines += ["", f"Diagnostics — {', '.join(run['diagnostics'])}."]
-        if run["status"] == "AMBIGUOUS_INCIDENT":
+        if run["status"] == "CONTEXT_ONLY":
+            context = run["context_incident"]
+            lines += [
+                "",
+                f"Represented only as context in **{inline(context['incident_id'])}** version {context['version']}, "
+                f"tied by {run['context_records']} suppression record(s); no detection credit.",
+            ]
+            if "context_reconstruction" in run:
+                block = run["context_reconstruction"]
+                excluded = block["edge_precision"].get("excluded_edges")
+                note = f", {excluded} edges excluded as proven for another run" if excluded else ""
+                lines.append(
+                    f"Context reconstruction (informational, never counted): recall {metric(block['process_recall'])}, "
+                    f"precision {metric(block['edge_precision'])}{note}, coverage {metric(block['expected_edge_coverage'])}."
+                )
+        if "possible_context_repeat_reason" in run:
+            lines += [
+                "",
+                f"Possible context repeat — {run['possible_context_repeat_reason']}. Not detected; no credit.",
+            ]
+        if "suppression_records" in run:
+            lines += ["", "Suppression records", ""]
+            for record in run["suppression_records"]:
+                version = (
+                    f", incident version {record['incident_version']}"
+                    if "incident_version" in record
+                    else ""
+                )
+                lines.append(
+                    f"- {inline(record['file'])} line {record['line']}, occurrence {inline(record['occurrence_id'])}, "
+                    f"{inline(record['rule_id'])} at {record['matched_at_utc']}{version}."
+                )
+        if "own_repeat_records" in run:
+            lines.append(
+                f"{run['own_repeat_records']} suppression record(s) repeat this run's own detection; informational."
+            )
+        if run["status"] == "AMBIGUOUS_INCIDENT" and run["incident_candidates"]:
             lines += ["", "Candidate incidents", ""]
             for candidate in run["incident_candidates"]:
                 options = ", ".join(
@@ -96,14 +176,68 @@ def render_summary(report: dict[str, Any]) -> str:
             "",
             f"Root — {run['root']['reason']}",
             f"Reported edges — {precision['numerator']} correct, {precision['incorrect']} incorrect, {precision['unverifiable']} unverifiable. {precision['reason']}",
-            "",
-            "### Reconstruction details",
-            "",
         ]
+        if precision.get("excluded_edges"):
+            lines.append(
+                f"{precision['excluded_edges']} edges excluded, proven correct for another supplied run."
+            )
+        if "sharing_runs" in run:
+            lines.append(
+                "Shared incident — runs "
+                + ", ".join(inline(name) for name in run["sharing_runs"])
+                + "."
+            )
+            shared_figures = (
+                [(run["incident"], run["shared_incident_precision"])]
+                if "shared_incident_precision" in run
+                else [
+                    (member, member["shared_incident_precision"])
+                    for member in run.get("member_incidents", [])
+                    if "shared_incident_precision" in member
+                ]
+            )
+            for incident, shared in shared_figures:
+                lines.append(
+                    f"Edges of {inline(incident['incident_id'])}, each counted once across its runs: "
+                    f"{shared['numerator']} correct, {shared['incorrect']} incorrect, "
+                    f"{shared['unverifiable']} unverifiable of {shared['denominator']}"
+                    f" ({metric(shared)}, lower bound {percent(shared['lower_bound'])})."
+                )
+        if "anchor_added_in_version" in run:
+            lines.append(
+                f"This run's anchor was added in incident version {run['anchor_added_in_version']}; earlier anchors are unchanged."
+            )
+        lines += ["", "### Reconstruction details", ""]
         details = [
             f"- Duplicate relationship {index} was excluded from precision."
             for index in run["duplicate_relationship_indices"]
         ]
+        for edge in run.get("edges_attributed_to_other_runs", []):
+            names = ", ".join(
+                f"{inline(item['manifest']['name'])} (SHA-256 `{item['manifest']['sha256']}`)"
+                for item in edge["justified_by"]
+            )
+            details.append(
+                f"- Edge {edge['relationship_index']} ({edge['type']}, {inline(edge['from'])} → {inline(edge['to'])}) — "
+                f"UNVERIFIABLE for this run and VERIFIED_CORRECT for {names}; excluded from this run's precision."
+            )
+        for conflict in run.get("cross_incident_conflicts", []):
+            where = ", ".join(inline(item["incident_id"]) for item in conflict["incidents"])
+            fields = f" ({', '.join(conflict['fields'])})" if "fields" in conflict else ""
+            details.append(
+                f"- {conflict['code']} on {conflict['kind']} {inline(conflict['key'])}{fields} between {where}."
+            )
+        for change in run.get("version_anchor_changes", []):
+            details.append(
+                f"- Incident {inline(change['incident_id'])} version {change['earlier_version']} → {change['later_version']} — "
+                f"{change['reason']} for {inline(change['rule_id'])} rule match {change['earlier_rule_match_index']} "
+                f"(runs {', '.join(map(inline, change['runs']))})."
+            )
+        for gap in run.get("manifest_observation_gaps", []):
+            fields = ", ".join(gap["missing_fields"])
+            details.append(
+                f"- Manifest step {gap['manifest_step']} lacks observed {fields}."
+            )
         for process in run["processes"]:
             if process["classification"] != "VERIFIED":
                 candidates = ", ".join(
@@ -139,11 +273,28 @@ def render_summary(report: dict[str, Any]) -> str:
             ]
         )
         lines += ["", "### Evidence integrity", ""]
-        if "evidence_integrity" not in run:
+        if "member_incidents" in run:
+            for member in run["member_incidents"]:
+                lines += [
+                    f"{inline(member['incident_id'])} version {member['version']}:",
+                    *audit_lines(member["evidence_integrity"]),
+                    "",
+                ]
+        elif "evidence_integrity" not in run:
             lines.append("No associated incident version to audit for this run.")
         else:
             lines.extend(audit_lines(run["evidence_integrity"]))
 
+    if "incident_links" in report:
+        lines += ["", "## Incident links", ""]
+        for link in report["incident_links"]["links"]:
+            state = "usable" if link["usable"] else "unusable"
+            note = f", {link['diagnostic']}" if "diagnostic" in link else ""
+            lines.append(
+                f"- {inline(link['incident_id'])} → "
+                + (", ".join(map(inline, link["related_incident_ids"])) or "none")
+                + f" ({state}{note})."
+            )
     if report["other_incident_audits"]:
         lines += ["", "## Other incident versions audited", ""]
         for incident in report["other_incident_audits"]:
@@ -162,6 +313,40 @@ def render_summary(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def record_input_lines(report: dict[str, Any]) -> list[str]:
+    records = report.get("suppression_record_input")
+    if records is None:
+        return ["Suppression records — not supplied.", ""]
+    failures = (
+        f", {records['recording_failures']} recording failures"
+        if "recording_failures" in records
+        else ", no valid summary line"
+    )
+    state = "complete" if records["records_file_complete"] else "INCOMPLETE"
+    return [
+        f"Suppression records **{inline(records['name'])}** (SHA-256 `{records['sha256']}`) — "
+        f"{records['record_lines']} record lines, {records['occurrences']} occurrences{failures}; {state}.",
+        "",
+    ]
+
+
+def rate_lines(rates: dict[str, Any]) -> list[str]:
+    """Both M13 rates, always together, with the counts (design §6)."""
+    lines = []
+    for label, block in [("Session", rates["session"])] + [
+        (f"Scenario {inline(name)}", block) for name, block in rates["per_scenario"].items()
+    ]:
+        strict = block["detection_rate_context_only_counted_as_not_detected"]
+        excluded = block["detection_rate_context_only_excluded"]
+        lines.append(
+            f"- {label}: detected {metric(strict)}, context-only counted as not detected "
+            f"({strict['label']}); {metric(excluded)} with context-only runs excluded ({excluded['label']}). "
+            f"Context-only runs {block['context_only_runs']}, possible context repeats "
+            f"{block['possible_context_repeat_runs']}, supplied runs {block['supplied_runs']}."
+        )
+    return ["Detection rates", "", *lines]
+
+
 def audit_lines(audit: dict[str, Any]) -> list[str]:
     count = audit["relationships_audited"]
     findings = audit["findings"]
@@ -169,6 +354,11 @@ def audit_lines(audit: dict[str, Any]) -> list[str]:
     lines = [
         f"{valid}/{count} relationships had valid, relevant references. The audit found {len(findings)} evidence-integrity issues. Full rule-match semantics remain unverified."
     ]
+    for match in audit.get("published_rule_witnesses", []):
+        lines.append(
+            f"Published witnesses for {inline(match['rule_id'])} v{inline(match['rule_version'])} "
+            f"at rule match {match['rule_match_index']} — {match['status']}. {match['detail']}"
+        )
     if findings:
         lines.append("")
         for finding in findings:

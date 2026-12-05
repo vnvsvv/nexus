@@ -1,4 +1,4 @@
-# NEXUS M7 offline reconstruction evaluation
+# NEXUS offline reconstruction evaluation
 
 Compare canonical endpoint incidents with independently recorded Linux scenario
 manifests. The comparison and the evidence audit both run on local files.
@@ -27,6 +27,9 @@ PYTHONPATH=endpoint-linux python -m nexus_eval compare \
   --provenance measured
 ```
 
+Add `--suppression-records records.jsonl` only for a lab evaluation run whose Core
+recorder was enabled (see "Context-only runs (M7)").
+
 Use `--provenance synthetic` for test data. The default is `unspecified`.
 `measured` is a caller declaration for inputs from a genuine recorded run.
 Keep the reports with their original inputs when archiving a comparison.
@@ -40,19 +43,36 @@ Keep the reports with their original inputs when archiving a comparison.
   as timezone-aware calendar date-times.
 - `--manifests` takes one file or a directory of immediate `*.json` manifest
   files sorted by filename. Keep reports and unrelated JSON outside that directory.
-  Manifests use the format emitted by the [L1 scenario writer](../../lab/scenarios/l1_stage_and_send.py).
-  Required fields are `scenario`, `endpoint_id`, `start_utc`, `end_utc`,
-  `root_pid`, `root_binary`, `target`, and `steps`. Times in this input are UTC
-  with milliseconds and `Z`. Steps describe processes, file observations or
-  socket observations. An activity must belong to a unique process observation
+  Required fields are `scenario`, `endpoint_id`, `start_utc`, `end_utc`, and
+  `steps`. Times in this input are UTC with milliseconds and `Z`. Steps describe
+  processes, file observations or socket observations. An activity must belong to a unique process observation
   by PID and available bounds. Reused PIDs can appear in disjoint process
   windows. Overlapping executions of one PID, duplicate observations,
   contradictory root declarations and impossible time bounds are input errors.
+- The [L1 writer](../../lab/scenarios/l1_stage_and_send.py) supplies the legacy
+  fields `root_pid`, `root_binary`, and `target`. L2/L3 accept those fields and
+  may omit the root pair when the expected incident root is unknown. The
+  workload's process step still records its PID and the independently observed
+  executable when available. The process observation timestamp establishes that
+  it was running at that time. Independently known start, end and wait facts
+  can narrow the bounds. The run window alone does not establish the process's
+  exact exit time.
+- L2/L3 keep the endpoint plan in `planned_targets` and put attempted connects
+  in `attempts` with PID, target, bounds and outcome (`established`, `refused`,
+  `timeout`, `error`, or `unknown`). An established attempt can point to the
+  zero-based `connection_step` for its observed socket. That step must be unique
+  to the attempt and agree on PID and bounds. Unknown socket fields are omitted.
+  Positive scoring uses socket observations in `steps`. Plans and attempts alone
+  do not create expected edges. Missing socket data can leave a recognized
+  observation uncovered. L2/L3 require explicit socket observation bounds for a
+  verified match.
 - The JSON report identifies inputs by filename and SHA-256. Every run result
   names its incident version and zero-based input index when a unique incident
   is selected. `manifest_step` and `manifest_steps` refer to zero-based indices
   in the manifest's `steps` array. Relationship indices refer to the incident's
-  `relationships` array. Evidence findings identify the affected location and,
+  `relationships` array, except in a linked run (below), where `relationships`
+  holds combined claims: `relationship_index` is the claim's position and
+  `member_rows` gives each member incident's own relationship index and verdict. Evidence findings identify the affected location and,
   when available, the event ID. A metric value of `null` corresponds to N/A.
 - The Markdown report summarizes each run and includes unresolved observations,
   evidence findings, and input provenance. Evidence defects remain reviewable
@@ -65,7 +85,7 @@ Keep the reports with their original inputs when archiving a comparison.
 | Code | Meaning |
 |---|---|
 | `0` | Both reports were written. Read their statuses to assess reconstruction and evidence, including missing or ambiguous runs. |
-| `2` | Invalid CLI usage, JSON, canonical incident, manifest, conflicting incident version, or output collision. |
+| `2` | Invalid CLI usage, JSON, canonical incident, manifest, conflicting incident version, invalid or conflicting suppression record, or output collision. |
 | `3` | File access or report writing failed. |
 
 Invalid inputs leave existing reports untouched. Both report bodies are staged
@@ -78,7 +98,7 @@ Malformed metadata produces a configuration diagnostic. Neither case writes repo
 
 ### Run and process association
 
-1. Establish the same Linux endpoint and at least two distinct manifest executions with exact PID and executable
+1. For L1, establish the same Linux endpoint and at least two distinct manifest executions with exact PID and executable
    matches to separate identities bound in the same versioned rule match. Each bound
    event must satisfy the declared step checks and run-local timing.
    Two uniquely identified bound executions can associate through a parent-child
@@ -90,12 +110,27 @@ Malformed metadata produces a configuration diagnostic. Neither case writes repo
    start up to one second before that time for the L1 interpreter launch.
    A much older start with an open lifetime needs a contemporaneous event to
    verify the observed identity.
-2. Evaluate the run only when one incident ID maps to one manifest across all
-   supplied versions. Score the highest version if it still has a reliable
-   anchor. Collapse identical submissions of a version and reject conflicting
-   submissions of the same ID and version. Multiple IDs for one run, versions
-   spanning multiple runs, and latest versions with no remaining anchor are
-   ambiguous. Missing association leaves detection status unknown.
+2. Association is computed per rule match: a rule match *anchors* a run when it
+   alone satisfies the checks above. Evaluate the run only when one incident ID
+   anchors it, and score that ID's highest version. Collapse identical
+   submissions of a version and reject conflicting submissions of the same ID and
+   version. Multiple IDs for one run are ambiguous. Missing association leaves
+   detection status unknown.
+   - **Versions (M7).** A later version may *add* anchors. Every anchor of an
+     earlier version must still be present in each later version with the same
+     rule, bound event IDs, bound evidence content, `matched_at_utc`, rule version
+     and anchored runs. Otherwise every run that the incident anchored in any
+     version is `AMBIGUOUS_INCIDENT` with `VERSION_ANCHORS_CHANGED` and a
+     `version_anchor_changes` entry: `ANCHOR_DISAPPEARED` (the rule match is gone),
+     `ANCHOR_REPLACED` (it now anchors other runs, or none) or
+     `ANCHOR_CONTRADICTED` (same bindings, different content). A latest version
+     with no remaining anchor keeps `LATEST_VERSION_HAS_NO_RUN_ANCHOR`. When an
+     incident's versions anchor two or more runs, a run first anchored by a later
+     version carries `ANCHOR_ADDED_IN_LATER_VERSION` and `anchor_added_in_version`.
+   - **Shared incidents (M7).** One incident may anchor several runs when each is
+     anchored by its own rule matches. A rule match anchoring two runs
+     (`RULE_MATCH_ANCHORS_MULTIPLE_RUNS`) or two runs whose anchoring rule matches
+     bind a common process (`RUN_ANCHORS_SHARE_PROCESSES`) stay ambiguous.
 3. Match canonical nodes by PID, exact Linux executable path or explicit
    `invoked_binary` alias, and compatible node or event timing. Use the
    process-start event's PPID to distinguish candidates when available. Missing
@@ -113,6 +148,26 @@ Malformed metadata produces a configuration diagnostic. Neither case writes repo
    ancestry contradiction.
    Foreign endpoint namespaces receive no local identity credit. Placeholder nodes, unanchored candidates, and
    identities that could satisfy multiple observations receive no recall credit.
+
+For L2/L3, require the scenario's canonical rule ID and version and a usable
+published witness set. The matching workload is a unique process execution
+verified by PID, exact observed executable, and time. A script name does not
+substitute for the OS executable. L2 needs an ordered native start and native
+connect on that instance, with the connect matching one independent full socket
+tuple in its recorded window. L3 requires its network witnesses inside the run
+and process observation bounds, with at least two distinct destination ports
+corroborated by unambiguous native event-to-socket matches. Association needs
+two corroborated ports. Witness verification applies the full canonical
+threshold. Witnesses with usable inferred identity can participate in the
+published proof subject to confidence/gap checks. They cannot provide native
+association anchors.
+
+Core can select an ancestor above the bound workload as the incident root.
+L2/L3 writers observe their own process and omit the expected root pair. This
+yields an unverifiable root while allowing independent process and socket
+credit. A launcher that independently establishes the expected incident root
+can provide the pair and its process observation. The team still needs to agree
+which ancestors to observe and score in the live lab.
 
 ### Metrics and uncertainty
 
@@ -166,7 +221,239 @@ ambiguous identity and activity outside observed slots. Unrepresented manifest
 links appear in a separate list so missing edges remain visible even when
 reported-edge precision is 100%.
 
+### Report format 3.0 (M7)
+
+Format 3.0 adds enumeration values that a 2.0 consumer switching exhaustively
+would misread: root classification `MIXED` and other-audit status
+`LINKED_NO_RUN_ANCHOR`, run status `CONTEXT_ONLY` (association `CONTEXT_ONLY`) and
+report status `COMPLETED_WITH_CONTEXT_ONLY_RUNS`. Every report carries `"3.0"` and a
+`detection_rates` block. Single-incident results are otherwise unchanged; new fields
+appear only when non-empty. One exception: an unassociated run whose verified process
+has context evidence in a supplied incident now also gets `POSSIBLE_CONTEXT_REPEAT`
+(reason `RECORDS_NOT_SUPPLIED` when no record file is given). Its status and metrics do
+not change.
+
+### Linked incidents (M7)
+
+Core may continue an incident in a successor that names its predecessor in
+`related_incident_ids`. Each incident is still audited on its own.
+
+**Usable links.** A link is usable only if the successor names exactly one supplied
+predecessor other than itself, on the same endpoint and OS, not on a cycle, and
+every supplied version of the successor carries the same `related_incident_ids`.
+The last condition is **provisional** until the Core owner confirms it: `[]` in one
+version and `[P]` in another makes the link unusable
+(`RELATED_INCIDENT_LINK_CHANGED`). Detection times never decide link order. Other
+anomalies: `RELATED_INCIDENT_NOT_SUPPLIED`, `MULTIPLE_RELATED_INCIDENTS`,
+`RELATED_INCIDENT_CYCLE`, `RELATED_INCIDENT_ENDPOINT_MISMATCH`, and the
+informational `RELATED_INCIDENT_BRANCH`. They are listed in the top-level
+`incident_links` section, present only when some supplied version names a
+related incident.
+
+**Identities.** Observation, claim, detection and grouping identities are kept
+apart. An event observation's key is (process instance, event type, timestamp,
+discriminator): the normalized 6-tuple, (path, operation), (PID, executable) or
+the DNS query. A rule match's detection key is (rule, version, `matched_at_utc`,
+bound observation keys). Copied events must match by `event_id` and content
+exactly; the same `event_id` with different content is
+`EVENT_ID_CONTENT_CONFLICT`. Keys are not rounded. A key held by two event IDs in
+one incident is a collision (`OBSERVATION_KEY_COLLISION`) and is never used to
+compare across incidents.
+
+**Members.** A run's members are the incidents whose latest version holds an
+*independent* anchor of it: a rule match whose detection key no earlier incident
+of the same chain carries (`REPEATED_DETECTION_IN_LINKED_INCIDENT` otherwise). With
+two or more members on one path of a usable chain, the run is `EVALUATED` with
+`LINKED_INCIDENTS`; `incident` is the earliest member, for display only, and
+`member_incidents` lists each member's version and audit. A link alone earns
+nothing. Linked incidents between members that do not anchor the run are listed
+in `linked_non_anchoring_incidents` and audited as `LINKED_NO_RUN_ANCHOR`. Anchors
+on different branches (`LINKED_ANCHORS_ON_DIVERGENT_BRANCHES`) or joined only by
+unusable links (`UNUSABLE_INCIDENT_LINK`) stay `AMBIGUOUS_INCIDENT`.
+
+**Conflicts.** Two members conflict on a process, event or host connection only when
+both give a value for the same identity and the values differ. Missing fields,
+absent objects and different random IDs are not conflicts. A placeholder is a
+weaker representation, so against a placeholder only the PID and executable are
+compared. Two different known values there are a conflict. Core's "unknown" values
+(PID `0`, executable `<unknown>`) count as missing. This placeholder rule is
+**stricter than the design and pending the Core owner's confirmation**. A
+conflicting object gives its dependent manifest step or claim no credit
+(`CROSS_INCIDENT_CONFLICT`, run diagnostic `CONFLICTING_LINKED_REPRESENTATION`,
+details in `cross_incident_conflicts`).
+
+**Combined figures.** A manifest process step is verified at run level when one
+member verifies it as X and every other member verifies X, misses it, or cannot
+verify it **only** because X is a placeholder or has unknown timing there. Any
+other reason (conflicting parent PIDs, a dispute in that member's own audit, a
+lifetime conflict, an ambiguous candidate) makes the step unverifiable with
+`CROSS_INCIDENT_CONFLICT`. Each member's edges are
+compared against that run-level identity map, then grouped into claims (type,
+source, normalized target). A claim correct in one member and incorrect in
+another is `VERIFIED_INCORRECT` with `LINKED_CLAIM_VERDICTS_DIFFER` and earns no
+coverage. A claim correct in one member and **disputed** in another is
+`UNVERIFIABLE` with `reason_code: MEMBER_DISPUTES_CLAIM` and earns no coverage. A
+member row disputes the claim unless it is `UNVERIFIABLE` only for missing evidence:
+its reason is one of an explicit list in `linked.py` (`MISSING_EVIDENCE_REASONS`:
+source or child not identified, manifest parent PID unavailable, no usable file or
+network event, no or no identifying socket observation, socket fields missing), it
+has no `reason_code`, and its member's own audit finds nothing on the edge except
+`UNKNOWN_EVIDENCE_ID` or `RELATIONSHIP_PROCESS_MISSING` (the support is held by
+another member). Any other or unknown reason or finding is a dispute. Precision and
+coverage count each claim and each manifest link once.
+`member_metrics` shows each member evaluated alone with today's rules; those
+figures are informational and are not summed.
+
+**Root.** Every member's root is graded against the run-level expected root
+(`member_roots`). A member that does not contain the expected process is
+`UNVERIFIABLE` (`EXPECTED_ROOT_NOT_IN_INCIDENT`); a disputed reported root is
+`UNVERIFIABLE` (`ROOT_DISPUTED`). The run root is `CORRECT` only if some member is
+correct and none incorrect (`ROOT_UNVERIFIABLE_IN_SOME_MEMBERS` when others are
+unverifiable), `MIXED` when correct and incorrect members coexist
+(`LINKED_INCIDENT_ROOTS_DISAGREE`), `INCORRECT` when only incorrect, otherwise
+`UNVERIFIABLE`. `MIXED` never counts as correct.
+
+### Shared incidents (M7)
+
+When one incident version is selected for several runs, each run is scored
+separately against its own manifest and gets `SHARED_INCIDENT` and
+`sharing_runs` (manifest names in input order). Recall, coverage and root are
+computed exactly as for a single run. A process verified for two of the runs is
+listed in `shared_processes` with `SHARED_PROCESS`.
+
+Edge precision for run A excludes an edge only when it is `UNVERIFIABLE` against
+A for missing evidence alone (the same rule as for linked members; a disputed edge
+stays in A's denominator) **and** `VERIFIED_CORRECT` against another supplied run
+sharing the incident.
+Each excluded edge is listed in `edges_attributed_to_other_runs` with every
+justifying manifest (`justified_by`: name, SHA-256, verdict, manifest steps), and
+`edge_precision.excluded_edges` gives their number (absent when zero). Incorrect
+and unverifiable edges about another run stay in A's denominator as
+`UNVERIFIABLE`. An edge incorrect for A and correct for another run stays
+incorrect for A with `EDGE_VERDICTS_DIFFER_ACROSS_RUNS`. Omitting another run's
+manifest therefore changes only A's unverifiable count, by the number of
+excluded edges. `shared_incident_precision` counts each edge of the incident
+once: incorrect if incorrect against any sharing run, otherwise correct if
+correct against one, otherwise unverifiable.
+
+### Context-only runs (M7)
+
+A repeated run that Core added to an existing incident only as context is
+`CONTEXT_ONLY`, never detected and never missed. It needs a **Core suppression
+record**: M7 does not judge whether the engine would have suppressed the run. Core's
+recorder is part of PR #25 (A4b-B, not merged when this was written), but it writes
+another format (other field and disposition names, no bound events), which this reader
+does not accept. The Core/M7 record interface is **pending agreement**. Until then every
+record in the tests is **synthetic** (one fixture record is converted from PR #25's
+builder output by a review adapter), and with no record file no run can be
+`CONTEXT_ONLY`.
+
+**Record file.** JSON lines, one record per suppressed match, then one summary line.
+The fields follow design §6:
+- `record_format_version` (`"1.0"` only, for now), `occurrence_id`, `producer` (copied
+  unread), `endpoint_id`, `os`, `rule_id`, `rule_version`;
+- `root_process_instance_id`, `counting_process_instance_id` (required for NX-LIN-002);
+- `trigger_event_id` (one of the bindings), `matched_at_utc` (UTC, milliseconds, `Z`; the
+  latest bound event time);
+- `bindings` and `bound_events` (the full `HostEvent` per step, its `event_id` equal to
+  the binding);
+- `disposition` (`added_as_context`, `truncated`, `refused`, `promoted`), and
+  `incident_id` and `incident_version` (required for `added_as_context`).
+
+A record that breaks any of these, or an `occurrence_id` repeated with different
+content (`CONFLICTING_SUPPRESSION_RECORD`), exits with code 2. Identical repeats count
+once.
+
+**Completeness (provisional until the Core owner confirms the format).** The file is
+complete only if its last line, and no other, is
+`{"kind": "summary", "records": n, "recording_failures": 0}`, with `n` equal to the
+number of record lines (retries included). Records in an incomplete file are still
+used; only the absence of a record is not trusted. A row that records resolve
+(`CONTEXT_ONLY`, or `AMBIGUOUS_INCIDENT` from records) from an incomplete file also gets
+the diagnostic `RECORD_FILE_INCOMPLETE`: a lost competing record cannot be ruled out, so
+C5 uniqueness is not certified. Its status is unchanged. The report lists the file under
+`suppression_record_input` (name, SHA-256, record lines, occurrences, completeness,
+failures).
+
+**C1-C5.** A run is `CONTEXT_ONLY` only if a record:
+1. names its endpoint, OS and scenario rule, with disposition `added_as_context` (C1);
+2. names a supplied incident version holding every bound event, as an exact copy, with
+   at least one in the `context` role (C2). That version is the named one if supplied,
+   otherwise the latest later one. Under A4b-B a later version can drop context an
+   earlier one held, so a failure on a later version is reported as
+   `RECORD_NAMED_VERSION_NOT_SUPPLIED`, not as the record's absence. The record's
+   `root_process_instance_id` must equal that version's root
+   (`RECORD_ROOT_CONTRADICTS_INCIDENT` otherwise).
+3. passes today's binding checks (type, predicates, lineage, witness set) as one more
+   rule match, and the run's association test on its **context** events alone (C3);
+
+and the run has no anchor anywhere (C4). Several records may tie one run if they all
+name the same incident (C5). Records placing the run in different incidents
+(`MULTIPLE_CONTEXT_REPRESENTATIONS`), or one record tying two unanchored runs or an
+unanchored and an anchored one (`CONTEXT_RECORD_TIES_MULTIPLE_RUNS`), leave the
+unanchored runs `AMBIGUOUS_INCIDENT`. A record never anchors a run and never changes an
+anchored run. A record tying only a detected run is counted in its
+`own_repeat_records`.
+
+A `CONTEXT_ONLY` row has `detection_credit: false`, `context_incident`,
+`context_records`, `suppression_records` (file, line, occurrence and match details),
+`context_tie` (checked version, context steps, reused matched steps) and root
+`UNVERIFIABLE` with `reason_code: CONTEXT_ONLY_RUN`. Its top-level recall, precision
+and coverage stay N/A.
+
+`context_reconstruction` is **informational** and never counted (M13 reads only
+`EVALUATED` rows). It scores the run's manifest against the latest version of its
+context incident: `process_recall`, `edge_precision`, `expected_edge_coverage`,
+`processes`, `relationships` and `unverified_expected_relationships`, plus
+`sharing_runs`, `edges_attributed_to_other_runs` and `edge_verdicts_differ_across_runs`
+when they apply.
+
+A `CONTEXT_ONLY` run is one of its context incident's sharing runs (design §5). The
+detected run in that incident therefore gets `SHARED_INCIDENT` and `sharing_runs`. Its
+precision excludes the edges that are `UNVERIFIABLE` for it and `VERIFIED_CORRECT` for
+the context-only run, listed in `edges_attributed_to_other_runs`. The context-only
+run's precision likewise excludes the detected run's proven edges. The detected run's
+status, recall, coverage and root never change. An edge incorrect for the context-only
+run stays `UNVERIFIABLE` in the detected run's precision.
+
+**`POSSIBLE_CONTEXT_REPEAT`.** An unassociated or missing run whose verified process
+has `context` evidence in any supplied incident version (not only the latest: under
+A4b-B a later version can drop context an earlier one held) keeps its status and gets
+this diagnostic, with `possible_context_repeat_reason`. So does such a run when a record
+naming an unsupplied version was checked on a later version that still holds the run's
+process (its context events may have been dropped). The reasons:
+- `RECORDS_NOT_SUPPLIED`;
+- `NO_SUPPRESSION_RECORD` (a complete file with no record for that rule and endpoint);
+- `RECORDS_INCOMPLETE`;
+- otherwise the furthest condition any such record reached: `RECORD_NOT_IN_INCIDENT`,
+  then `RECORD_NAMED_VERSION_NOT_SUPPLIED` (the record's incident is supplied, its
+  named version is not, and no later version ties it), then
+  `RECORD_VERSION_LACKS_EVIDENCE`, then `RECORD_ROOT_CONTRADICTS_INCIDENT`, then
+  `RECORD_NOT_TIED`.
+
+The ordering rule is **provisional** and names the reason only, never a status or
+metric.
+
+**Detection rates (M13).** `detection_rates` gives, for the session and per scenario,
+two rates side by side with their counts:
+- `detection_rate_context_only_counted_as_not_detected`, detected / supplied. This is
+  the strict rate, labelled "recommended official (pending team confirmation)".
+- `detection_rate_context_only_excluded`, detected / (supplied − context-only). This is
+  informational.
+
+Detected means `EVALUATED`. `status_counts` sums to the supplied runs.
+
 ### Evidence integrity
+
+The L2/L3 audit reports a separate verdict on published rule witnesses. It
+checks applicable rule metadata, usable matched references, event predicates,
+process scope and lifetime, and window and match timing. For NX-LIN-002 it also
+checks one destination group and the required number of distinct ports.
+Replayed evidence can contribute at most once per bound event ID. Multiple
+events for one port count as one distinct value. Full rule execution and
+acquisition provenance remain unverified. A valid L3 witness set can support
+detection while expected-edge coverage still shows later sockets missing from
+the first A4a incident.
 
 An ancestry observation is definitive only when it is attributed natively
 and the incident identifies its process as a non-placeholder node.
@@ -257,4 +544,4 @@ path. Manifest launch and wait bounds describe windows on the endpoint clock.
 The current writer sometimes omits socket data and does not provide a
 wall-clock conversion for `start_ticks`.
 
-Report format 2.0 records caller-declared provenance and acquisition verification separately. Live measurements require retained independent manifest and sensor acquisitions, run-to-export linkage, endpoint and clock records, and capture hashes with a trusted acquisition record. M7 computes input hashes and does not authenticate the acquisition.
+Report format 3.0 records caller-declared provenance and acquisition verification separately. Live measurements require retained independent manifest and sensor acquisitions, run-to-export linkage, endpoint and clock records, and capture hashes with a trusted acquisition record. M7 computes input hashes and does not authenticate the acquisition.

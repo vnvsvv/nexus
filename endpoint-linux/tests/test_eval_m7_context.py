@@ -1,0 +1,915 @@
+"""M7 case C (design §6): context-only runs from Core suppression records.
+
+Every input here is SYNTHETIC: incidents built by the real A4a builder from synthetic
+events, then edited in memory, and hand-written suppression records. The one exception
+is the a4b-context-eviction fixture: incidents from PR #25's A4b-B builder on synthetic
+events, and a record converted from that builder's output by a review adapter (see the
+fixture README). Core's own records use another format; the record interface is pending
+agreement, so no record here is in a format Core emits.
+"""
+
+import gzip
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from nexus_eval.__main__ import main
+from test_eval_m7 import ENDPOINT, by_manifest, l2_run
+from test_eval_m8 import stamp
+
+RULE = "NX-LIN-003"
+
+
+def as_context(incident):
+    """SYNTHETIC: the run's events and nodes, its rule match dropped, every item context."""
+    part = deepcopy(incident)
+    for item in part["evidence"]:
+        item["role"] = "context"
+    part["rule_matches"] = []
+    return part
+
+
+def with_context(host, *others, version=1):
+    """SYNTHETIC: `host` with each other run's events added as context (§6 shape)."""
+    result = deepcopy(host)
+    for other in others:
+        for name in ("process_nodes", "relationships", "evidence", "connections"):
+            result[name] = result[name] + deepcopy(as_context(other)[name])
+    result["incident_version"] = version
+    return result
+
+
+def bound(incident):
+    events = {item["event"]["event_type"]: item["event"] for item in incident["evidence"]}
+    return {"bin": events["process_start"], "net": events["network_connect"]}
+
+
+def record(incident, host, occurrence="occ-1", version=1, **changes):
+    """SYNTHETIC suppression record for `incident`'s run, placed in `host`."""
+    events = bound(incident)
+    value = {
+        "record_format_version": "1.0",
+        "occurrence_id": occurrence,
+        "producer": {"synthetic": True},
+        "endpoint_id": ENDPOINT,
+        "os": "linux",
+        "rule_id": RULE,
+        "rule_version": "1.0",
+        "root_process_instance_id": host["root_process_instance_id"],
+        "trigger_event_id": events["net"]["event_id"],
+        "matched_at_utc": events["net"]["timestamp_utc"],
+        "bindings": {step: event["event_id"] for step, event in events.items()},
+        "bound_events": events,
+        "disposition": "added_as_context",
+        "incident_id": host["incident_id"],
+        "incident_version": version,
+    }
+    return value | changes
+
+
+def summary(records, failures=0):
+    return {"kind": "summary", "records": records, "recording_failures": failures}
+
+
+def compare(tmp_path, incidents, manifests, lines=None, expected_exit=0):
+    """Run the real CLI; `lines` (JSON objects or raw strings) becomes the record file."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    inc = tmp_path / "incidents.json"
+    inc.write_text(json.dumps(incidents))
+    directory = tmp_path / "manifests"
+    directory.mkdir()
+    for index, item in enumerate(manifests):
+        (directory / f"{index}.json").write_text(json.dumps(item))
+    md, data = tmp_path / "report.md", tmp_path / "report.json"
+    args = ["compare", "--incidents", str(inc), "--manifests", str(directory)]
+    if lines is not None:
+        path = tmp_path / "records.jsonl"
+        path.write_text(
+            "".join((line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines)
+        )
+        args += ["--suppression-records", str(path)]
+    args += ["--out", str(md), "--json-out", str(data), "--provenance", "synthetic"]
+    assert main(args) == expected_exit
+    if expected_exit:
+        return None
+    return json.loads(data.read_text()) | {"markdown": md.read_text()}
+
+
+@pytest.fixture
+def case():
+    """R1 detected in I1; R2's start and connect sit in I1 as context only."""
+    first, m1 = l2_run(1)
+    second, m2 = l2_run(2)
+    host = with_context(first, second)
+    return host, second, m1, m2
+
+
+# Fields a CONTEXT_ONLY run may change in the detected run's row: it joins the
+# incident's sharing runs (§5, §6 "R1's precision excludes ..."). Everything else,
+# including status, recall, coverage and root, must stay identical.
+SHARING_FIELDS = {
+    "edge_precision", "relationships", "edges_attributed_to_other_runs", "diagnostics",
+    "sharing_runs", "shared_processes", "shared_incident_precision",
+    "verified_correct_with_passing_edge_audit",
+}
+
+
+def only_sharing_changed(after, before):
+    keys = (set(after) | set(before)) - SHARING_FIELDS
+    assert {k: after.get(k) for k in keys} == {k: before.get(k) for k in keys}
+    assert [d for d in after["diagnostics"] if d not in ("SHARED_INCIDENT", "SHARED_PROCESS")] == before["diagnostics"]
+    assert "SHARED_INCIDENT" in after["diagnostics"]
+
+
+def runs(report):
+    rows = by_manifest(report)
+    return rows["0.json"], rows["1.json"]
+
+
+def test_record_makes_the_repeat_context_only_and_leaves_the_detected_run_unchanged(tmp_path, case):
+    host, second, m1, m2 = case
+    plain = runs(compare(tmp_path / "a", [host], [m1, m2]))
+    report = compare(tmp_path / "b", [host], [m1, m2], [record(second, host), summary(1)])
+    r1, r2 = runs(report)
+    # Commit 5: R1's status and figures other than precision are unchanged; its
+    # precision drops the one edge proven correct for R2 (design §5/§6).
+    only_sharing_changed(r1, plain[0])
+    assert r1["status"] == "EVALUATED"
+    assert r1["sharing_runs"] == ["0.json", "1.json"]
+    assert r1["edge_precision"]["excluded_edges"] == 1
+    assert (plain[0]["edge_precision"]["denominator"], r1["edge_precision"]["denominator"]) == (2, 1)
+    assert [e["justified_by"][0]["manifest"]["name"] for e in r1["edges_attributed_to_other_runs"]] == ["1.json"]
+    assert r2["status"] == r2["association"] == "CONTEXT_ONLY"
+    assert r2["detection_credit"] is False
+    assert r2["context_incident"]["incident_id"] == host["incident_id"]
+    assert r2["context_records"] == 1
+    assert r2["diagnostics"] == ["RUN_REPRESENTED_AS_CONTEXT"]
+    assert r2["root"]["reason_code"] == "CONTEXT_ONLY_RUN"
+    assert r2["process_recall"]["value"] is None
+    assert r2["context_tie"] == [
+        {"occurrence_id": "occ-1", "checked_version": 1, "context_steps": ["bin", "net"], "reused_matched_steps": []}
+    ]
+    assert report["status"] == "COMPLETED_WITH_CONTEXT_ONLY_RUNS"
+    assert report["suppression_record_input"] | {"sha256": "-"} == {
+        "name": "records.jsonl", "sha256": "-", "record_lines": 1, "occurrences": 1,
+        "records_file_complete": True, "recording_failures": 0,
+    }
+    rates = report["detection_rates"]["session"]
+    strict = rates["detection_rate_context_only_counted_as_not_detected"]
+    excluded = rates["detection_rate_context_only_excluded"]
+    assert (strict["numerator"], strict["denominator"]) == (1, 2)
+    assert strict["label"] == "recommended official (pending team confirmation)"
+    assert (excluded["numerator"], excluded["denominator"]) == (1, 1)
+    assert rates["status_counts"] == {"CONTEXT_ONLY": 1, "EVALUATED": 1}
+    assert "context-only counted as not detected (recommended official (pending team confirmation))" in report["markdown"]
+    assert "Represented only as context in" in report["markdown"]
+
+
+def test_without_records_the_repeat_keeps_todays_status_and_is_flagged(tmp_path, case):
+    """Control 6."""
+    host, _, m1, m2 = case
+    report = compare(tmp_path, [host], [m1, m2])
+    _, r2 = runs(report)
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["diagnostics"] == ["INSUFFICIENT_RUN_ASSOCIATION", "POSSIBLE_CONTEXT_REPEAT"]
+    assert r2["possible_context_repeat_reason"] == "RECORDS_NOT_SUPPLIED"
+    assert "suppression_record_input" not in report
+    assert "Suppression records — not supplied." in report["markdown"]
+    session = report["detection_rates"]["session"]
+    assert session["possible_context_repeat_runs"] == 1
+    assert session["detection_rate_context_only_excluded"]["denominator"] == 2
+
+
+@pytest.mark.parametrize(
+    "lines,reason",
+    [
+        ([summary(0)], "NO_SUPPRESSION_RECORD"),                     # control 1
+        ([summary(0, failures=1)], "RECORDS_INCOMPLETE"),            # control 18
+        ([], "RECORDS_INCOMPLETE"),                                  # control 18, no summary
+        ([summary(1)], "RECORDS_INCOMPLETE"),                        # count does not match
+        ([summary(0), summary(0)], "RECORDS_INCOMPLETE"),
+    ],
+)
+def test_absence_of_records_is_trusted_only_in_a_complete_file(tmp_path, case, lines, reason):
+    host, _, m1, m2 = case
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == reason
+
+
+def test_present_records_in_an_incomplete_file_stay_usable(tmp_path, case):
+    host, second, m1, m2 = case
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host)])
+    assert runs(report)[1]["status"] == "CONTEXT_ONLY"
+    assert report["suppression_record_input"]["records_file_complete"] is False
+    assert "INCOMPLETE" in report["markdown"]
+
+
+@pytest.mark.parametrize(
+    "tail,complete",
+    [
+        ([], False),                                   # no summary
+        ([summary(1, failures=1)], False),             # a recording failure
+        ([summary(2)], False),                         # count does not match
+        ([summary(1), summary(1)], False),             # two summaries
+        ([summary(1)], True),                          # control: complete
+    ],
+)
+def test_context_only_row_says_when_its_record_file_is_incomplete(tmp_path, case, tail, complete):
+    """Review item 3: a tied record from an incomplete file still gives CONTEXT_ONLY (a lost
+    competing record cannot be ruled out, so C5 is not certified); the row says so."""
+    host, second, m1, m2 = case
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host), *tail])
+    r2 = runs(report)[1]
+    assert r2["status"] == "CONTEXT_ONLY"
+    assert report["suppression_record_input"]["records_file_complete"] is complete
+    expected = ["RUN_REPRESENTED_AS_CONTEXT"] + ([] if complete else ["RECORD_FILE_INCOMPLETE"])
+    assert r2["diagnostics"] == expected
+    assert ("RECORD_FILE_INCOMPLETE" in report["markdown"]) is not complete
+
+
+def test_ambiguous_row_from_records_says_when_its_record_file_is_incomplete(tmp_path, case):
+    """Review item 3: the same diagnostic on a row that records leave ambiguous."""
+    host, second, m1, m2 = case
+    third, _ = l2_run(3)
+    elsewhere = with_context(third, second)
+    lines = [record(second, host, "occ-1"), record(second, elsewhere, "occ-2")]
+    _, r2 = runs(compare(tmp_path, [host, elsewhere], [m1, m2], lines))
+    assert r2["status"] == "AMBIGUOUS_INCIDENT"
+    assert r2["diagnostics"][-2:] == ["MULTIPLE_CONTEXT_REPRESENTATIONS", "RECORD_FILE_INCOMPLETE"]
+
+
+def test_record_for_another_rule_or_endpoint_is_no_record(tmp_path, case):
+    host, second, m1, m2 = case
+    other = record(second, host, rule_id="NX-LIN-001")
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [other, summary(1)]))
+    assert r2["possible_context_repeat_reason"] == "NO_SUPPRESSION_RECORD"
+
+
+@pytest.mark.parametrize("disposition", ["truncated", "refused", "promoted"])
+def test_record_not_added_as_context_never_ties(tmp_path, case, disposition):
+    """Control 5 (truncated, refused); promoted is the capacity path."""
+    host, second, m1, m2 = case
+    lines = [record(second, host, disposition=disposition), summary(1)]
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_IN_INCIDENT"
+
+
+def test_record_whose_events_are_absent_from_the_incident(tmp_path, case):
+    """Control 5 vs rev 5: when the named version is supplied and lacks the events, rev 5's
+    rule gives RECORD_VERSION_LACKS_EVIDENCE (control 5, written in rev 4, says
+    RECORD_NOT_IN_INCIDENT; noted in the PR notes). An unsupplied incident gives
+    RECORD_NOT_IN_INCIDENT."""
+    from nexus_eval.context import NOT_IN_INCIDENT, VERSION_LACKS_EVIDENCE, place
+    from nexus_eval.inputs import load_incidents
+    from nexus_eval.records import SuppressionRecord
+
+    _, second, m1, m2 = case
+    first, _ = l2_run(1)
+    path = tmp_path / "one.json"
+    path.write_text(json.dumps([first]))
+    _, groups = load_incidents(path)
+    value = SuppressionRecord.model_validate(json.loads(json.dumps(record(second, first))))
+    assert place(value, groups).level == VERSION_LACKS_EVIDENCE
+    assert place(value, {}).level == NOT_IN_INCIDENT
+    report = compare(tmp_path / "cli", [first], [m1, m2], [record(second, first), summary(1)])
+    r2 = runs(report)[1]
+    assert r2["status"] == "MISSING_INCIDENT"            # R2 has no node or event in I1
+    assert "possible_context_repeat_reason" not in r2    # no context of R2 anywhere
+
+
+def test_record_reusing_another_runs_matched_start_does_not_tie(tmp_path, case):
+    """§6 C2/C3 (rev 5): a reused matched event is valid in C2, but R1's start plus R2's
+    connect is not one process, so the L2 witness check fails: RECORD_NOT_TIED."""
+    host, second, m1, m2 = case
+    first, _ = l2_run(1)
+    value = record(second, host)
+    value["bindings"]["bin"] = bound(first)["bin"]["event_id"]
+    value["bound_events"]["bin"] = bound(first)["bin"]
+    r1, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+    assert r1["status"] == "EVALUATED" and "own_repeat_records" not in r1
+
+
+def test_record_naming_a_version_that_lacks_the_events(tmp_path, case):
+    """Control 19: v1 is supplied and lacks R2's events; v2 holds them."""
+    host, second, m1, m2 = case
+    first, _ = l2_run(1)
+    later = with_context(first, second, version=2)
+    lines = [record(second, later, version=1), summary(1)]
+    _, r2 = runs(compare(tmp_path, [first, later], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_VERSION_LACKS_EVIDENCE"
+
+
+def test_record_naming_an_unsupplied_version_is_checked_on_a_later_one(tmp_path, case):
+    host, second, m1, m2 = case
+    later = deepcopy(host) | {"incident_version": 2}
+    lines = [record(second, host, version=1), summary(1)]
+    _, r2 = runs(compare(tmp_path, [later], [m1, m2], lines))
+    assert r2["status"] == "CONTEXT_ONLY"
+    assert r2["context_tie"][0]["checked_version"] == 2
+
+
+def without_events(incident, *event_types, of="m7-2"):
+    """SYNTHETIC: `incident` with run `of`'s events of these types dropped, as an A4b-B
+    later version can drop context an earlier version held (PR #25 review N2)."""
+    result = deepcopy(incident)
+    result["evidence"] = [
+        item
+        for item in result["evidence"]
+        if not (
+            item["event"]["process_instance_id"] == f"{ENDPOINT}:{of}"
+            and item["event"]["event_type"] in event_types
+        )
+    ]
+    return result
+
+
+def test_unsupplied_named_version_is_not_blamed_on_a_later_version(tmp_path, case):
+    """Review item 4: v1 (named) is not supplied; v2 kept R2's start but dropped its
+    connect. The record is not shown absent from the incident: its version is missing."""
+    host, second, m1, m2 = case
+    later = without_events(host, "network_connect") | {"incident_version": 2}
+    lines = [record(second, host, version=1), summary(1)]
+    _, r2 = runs(compare(tmp_path, [later], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["diagnostics"] == ["INSUFFICIENT_RUN_ASSOCIATION", "POSSIBLE_CONTEXT_REPEAT"]
+    assert r2["possible_context_repeat_reason"] == "RECORD_NAMED_VERSION_NOT_SUPPLIED"
+
+
+def test_unsupplied_named_version_is_reported_when_the_later_one_kept_only_the_node(tmp_path, case):
+    """Review item 4: v2 dropped all R2's events (its process node stays). The record still
+    names R2's incident, so the row says so instead of carrying no diagnostic at all."""
+    host, second, m1, m2 = case
+    later = without_events(host, "network_connect", "process_start") | {"incident_version": 2}
+    assert not [i for i in later["evidence"] if i["event"]["process_instance_id"].endswith("m7-2")]
+    lines = [record(second, host, version=1), summary(1)]
+    _, r2 = runs(compare(tmp_path, [later], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["diagnostics"] == ["INSUFFICIENT_RUN_ASSOCIATION", "POSSIBLE_CONTEXT_REPEAT"]
+    assert r2["possible_context_repeat_reason"] == "RECORD_NAMED_VERSION_NOT_SUPPLIED"
+
+
+def test_unsupplied_named_version_with_only_older_versions_supplied(tmp_path, case):
+    """The record names v2; only v1, which predates the context, is supplied."""
+    from nexus_eval.context import NAMED_VERSION_NOT_SUPPLIED, place
+    from nexus_eval.inputs import load_incidents
+    from nexus_eval.records import SuppressionRecord
+
+    host, second, m1, m2 = case
+    path = tmp_path / "one.json"
+    path.write_text(json.dumps([host]))
+    _, groups = load_incidents(path)
+    raw = json.loads(json.dumps(record(second, host, version=2)))
+    value = SuppressionRecord.model_validate(raw)
+    assert place(value, groups).level == NAMED_VERSION_NOT_SUPPLIED
+
+
+def test_unsupplied_named_version_needs_a_verified_process_of_the_run(tmp_path, case):
+    """Control: a record that names an unsupplied version flags only a run whose process
+    the checked version holds. R3 is not in the incident at all: no diagnostic."""
+    host, second, m1, m2 = case
+    _, m3 = l2_run(3)
+    later = without_events(host, "network_connect", "process_start") | {"incident_version": 2}
+    lines = [record(second, host, version=1), summary(1)]
+    rows = by_manifest(compare(tmp_path, [later], [m1, m2, m3], lines))
+    assert rows["2.json"]["status"] == "MISSING_INCIDENT"
+    assert "POSSIBLE_CONTEXT_REPEAT" not in rows["2.json"]["diagnostics"]
+    assert rows["1.json"]["possible_context_repeat_reason"] == "RECORD_NAMED_VERSION_NOT_SUPPLIED"
+
+
+@pytest.mark.parametrize(
+    "root",
+    [f"{ENDPOINT}:no-such-process", f"{ENDPOINT}:m7-2"],  # unknown; the repeat's own process
+)
+def test_record_whose_root_contradicts_the_incident_does_not_tie(tmp_path, case, root):
+    """Review item 1: the host incident's root is R1's m7-1. A record naming another root
+    establishes no attribution and says why."""
+    host, second, m1, m2 = case
+    assert host["root_process_instance_id"] == f"{ENDPOINT}:m7-1"
+    lines = [record(second, host, root_process_instance_id=root), summary(1)]
+    r1, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["diagnostics"] == ["INSUFFICIENT_RUN_ASSOCIATION", "POSSIBLE_CONTEXT_REPEAT"]
+    assert r2["possible_context_repeat_reason"] == "RECORD_ROOT_CONTRADICTS_INCIDENT"
+    assert "SHARED_INCIDENT" not in r1["diagnostics"]
+
+
+def test_root_mismatch_ranks_between_missing_evidence_and_not_tied(tmp_path, case):
+    """Provisional reason rule: a root mismatch is further than a version lacking the
+    events and not as far as a record that reached C3."""
+    from nexus_eval.context import NOT_TIED, ROOT_CONTRADICTS_INCIDENT, VERSION_LACKS_EVIDENCE
+
+    assert VERSION_LACKS_EVIDENCE < ROOT_CONTRADICTS_INCIDENT < NOT_TIED
+
+
+def evicted_chain(host):
+    """SYNTHETIC A4b-B shape: v1 holds R2's context, v2 dropped all R2's events."""
+    v2 = without_events(host, "network_connect", "process_start") | {"incident_version": 2}
+    return [host, v2]
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"root_process_instance_id": f"{ENDPOINT}:m7-2"}, "RECORD_ROOT_CONTRADICTS_INCIDENT"),
+        ({"rule_version": "9.9"}, "RECORD_NOT_TIED"),  # C3: not today's rule version
+    ],
+)
+def test_failed_record_is_flagged_when_only_an_earlier_version_holds_the_context(
+    tmp_path, case, change, reason
+):
+    """A4b-B: the named v1 is supplied and holds R2's context, v2 dropped it, and the
+    record fails. The row is flagged; nothing else about it changes."""
+    host, second, m1, m2 = case
+    lines = [record(second, host, version=1, **change), summary(1)]
+    r1, r2 = runs(compare(tmp_path, evicted_chain(host), [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["diagnostics"] == ["INSUFFICIENT_RUN_ASSOCIATION", "POSSIBLE_CONTEXT_REPEAT"]
+    assert r2["possible_context_repeat_reason"] == reason
+    assert "POSSIBLE_CONTEXT_REPEAT" not in r1["diagnostics"]
+
+
+def test_evicted_context_is_flagged_without_a_record_file(tmp_path, case):
+    host, _, m1, m2 = case
+    report = compare(tmp_path, evicted_chain(host), [m1, m2])
+    _, r2 = runs(report)
+    assert r2["possible_context_repeat_reason"] == "RECORDS_NOT_SUPPLIED"
+    assert report["detection_rates"]["session"]["possible_context_repeat_runs"] == 1
+
+
+def test_run_with_no_repeat_is_not_flagged_by_an_earlier_version(tmp_path, case):
+    """Control: R3 never appears in any version; only R2 (evicted context) is flagged,
+    and R3's row is the same as in a report without the earlier version."""
+    host, second, m1, m2 = case
+    _, m3 = l2_run(3)
+    lines = [record(second, host, version=1, rule_version="9.9"), summary(1)]
+    chain = compare(tmp_path / "a", evicted_chain(host), [m1, m2, m3], lines)
+    alone = compare(tmp_path / "b", evicted_chain(host)[1:], [m1, m2, m3], lines)
+    rows, plain = by_manifest(chain), by_manifest(alone)
+    assert rows["2.json"]["status"] == "MISSING_INCIDENT"
+    assert "POSSIBLE_CONTEXT_REPEAT" not in rows["2.json"]["diagnostics"]
+    assert rows["2.json"] == plain["2.json"]
+    assert rows["1.json"]["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+
+
+EVICTION = Path(__file__).parent / "data/eval/a4b-context-eviction"
+
+
+def eviction_fixture():
+    """SYNTHETIC events through PR #25's A4b-B builder (31adeb0); see the fixture README."""
+    incidents = json.loads(gzip.decompress((EVICTION / "incidents.json.gz").read_bytes()))
+    manifests = [json.loads((EVICTION / f"manifests/{n}.json").read_text()) for n in (0, 1)]
+    lines = (EVICTION / "records.jsonl").read_text().splitlines()
+    return incidents, manifests, lines
+
+
+def test_real_builder_context_eviction_fixture_shape():
+    incidents, _, lines = eviction_fixture()
+    p2 = f"{ENDPOINT}:p2"
+    held = [
+        sum(item["event"]["process_instance_id"] == p2 for item in v["evidence"]) for v in incidents
+    ]
+    assert [v["incident_version"] for v in incidents] == [1, 2]
+    assert held == [2, 0]  # v1 holds R2's start and connect as context; v2 evicted both
+    assert any(node["process_instance_id"] == p2 for node in incidents[1]["process_nodes"])
+    assert json.loads(lines[0])["incident_version"] == 1
+
+
+@pytest.mark.parametrize(
+    "supplied,status,reason",
+    [
+        ("all", "CONTEXT_ONLY", None),
+        ("latest", "UNASSOCIATED", "RECORD_NAMED_VERSION_NOT_SUPPLIED"),
+    ],
+)
+def test_real_builder_context_eviction(tmp_path, supplied, status, reason):
+    """Review item 4 on real A4b-B output: with v1 supplied the record ties R2; with only
+    v2, which evicted R2's context, the row names the unsupplied version."""
+    incidents, manifests, lines = eviction_fixture()
+    if supplied == "latest":
+        incidents = incidents[-1:]
+    rows = by_manifest(compare(tmp_path, incidents, manifests, lines))
+    assert rows["1.json"]["status"] == status
+    assert rows["1.json"].get("possible_context_repeat_reason") == reason
+    assert rows["0.json"]["status"] == "EVALUATED"
+
+
+def test_real_builder_record_with_a_rewritten_root_does_not_tie(tmp_path):
+    """Review item 1 on real A4b-B output: the builder's record carries the incident root
+    (`sh`); rewritten to the repeat's own process it no longer ties R2."""
+    incidents, manifests, lines = eviction_fixture()
+    first = json.loads(lines[0])
+    assert first["root_process_instance_id"] == incidents[0]["root_process_instance_id"]
+    lines = [json.dumps(first | {"root_process_instance_id": f"{ENDPOINT}:p2"}), *lines[1:]]
+    rows = by_manifest(compare(tmp_path, incidents, manifests, lines))
+    assert rows["1.json"]["status"] == "UNASSOCIATED"
+    assert "context_records" not in rows["1.json"]
+    # v2 evicted R2's context; the supplied v1 still holds it, so the row is flagged.
+    assert rows["1.json"]["possible_context_repeat_reason"] == "RECORD_ROOT_CONTRADICTS_INCIDENT"
+
+
+def test_record_with_only_pid_and_executable_is_not_tied(tmp_path, case):
+    """Control 4: R2's manifest tuple no longer matches the bound connect."""
+    host, second, m1, m2 = case
+    m2 = deepcopy(m2)
+    m2["steps"][1]["src_port"] += 1
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [record(second, host), summary(1)]))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+
+
+def test_record_binding_a_start_outside_lab_bin_is_not_tied(tmp_path):
+    """Control 2: hand-built record; the bin predicate fails on the bound start."""
+    first, m1 = l2_run(1)
+    second, m2 = l2_run(2)
+    for item in second["evidence"]:
+        item["event"]["binary"] = "/tmp/lab-test"
+    for node in second["process_nodes"]:
+        node["binary"] = "/tmp/lab-test"
+    m2 = deepcopy(m2)
+    m2["steps"][0]["binary"] = "/tmp/lab-test"
+    host = with_context(first, second)
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [record(second, host), summary(1)]))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+
+
+def test_furthest_reason_wins_when_records_fail_at_different_conditions(tmp_path, case):
+    """Provisional reason rule (decision 6): NOT_TIED is further than NOT_IN_INCIDENT."""
+    host, second, m1, m2 = case
+    m2 = deepcopy(m2)
+    m2["steps"][1]["src_port"] += 1
+    lines = [
+        record(second, host, "occ-1", disposition="truncated"),
+        record(second, host, "occ-2"),
+        summary(2),
+    ]
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+    assert r2["status"] == "UNASSOCIATED"
+
+
+def test_several_compatible_records_tie_one_run(tmp_path, case):
+    """Control 15."""
+    host, second, m1, m2 = case
+    lines = [record(second, host, f"occ-{n}") for n in range(3)] + [summary(3)]
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert r2["status"] == "CONTEXT_ONLY"
+    assert r2["context_records"] == 3
+    assert [r["occurrence_id"] for r in r2["suppression_records"]] == ["occ-0", "occ-1", "occ-2"]
+
+
+def test_identical_retry_counts_once_and_conflicting_retry_is_an_input_error(tmp_path, case):
+    """Control 16."""
+    host, second, m1, m2 = case
+    again = record(second, host)
+    report = compare(tmp_path / "a", [host], [m1, m2], [again, again, summary(2)])
+    assert runs(report)[1]["context_records"] == 1
+    assert report["suppression_record_input"]["occurrences"] == 1
+    assert report["suppression_record_input"]["record_lines"] == 2
+    changed = record(second, host, producer={"synthetic": "other"})
+    compare(tmp_path / "b", [host], [m1, m2], [again, changed, summary(2)], expected_exit=2)
+
+
+def test_records_placing_the_run_in_two_incidents_are_ambiguous(tmp_path, case):
+    """Control 8: MULTIPLE_CONTEXT_REPRESENTATIONS."""
+    host, second, m1, m2 = case
+    third, _ = l2_run(3)
+    elsewhere = with_context(third, second)
+    lines = [record(second, host, "occ-1"), record(second, elsewhere, "occ-2"), summary(2)]
+    _, r2 = runs(compare(tmp_path, [host, elsewhere], [m1, m2], lines))
+    assert r2["status"] == "AMBIGUOUS_INCIDENT"
+    assert r2["association"] == "AMBIGUOUS"
+    assert "MULTIPLE_CONTEXT_REPRESENTATIONS" in r2["diagnostics"]
+    assert len(r2["suppression_records"]) == 2
+
+
+def test_record_tying_two_unanchored_runs_is_ambiguous_for_both(tmp_path, case):
+    """Control 8: CONTEXT_RECORD_TIES_MULTIPLE_RUNS (two manifests for one run)."""
+    host, second, m1, m2 = case
+    twin = deepcopy(m2) | {"start_utc": stamp(39.999)}  # distinct bounds, same observations
+    report = compare(tmp_path, [host], [m1, m2, twin], [record(second, host), summary(1)])
+    rows = by_manifest(report)
+    for name in ("1.json", "2.json"):
+        assert rows[name]["status"] == "AMBIGUOUS_INCIDENT"
+        assert "CONTEXT_RECORD_TIES_MULTIPLE_RUNS" in rows[name]["diagnostics"]
+    assert report["status"] == "COMPLETED_WITH_UNRESOLVED_RUNS"
+
+
+def test_record_of_only_reused_matched_events_ties_nothing(tmp_path, case):
+    """Control 17: R1's own matched events, no context event."""
+    host, _, m1, m2 = case
+    first, _ = l2_run(1)
+    plain = runs(compare(tmp_path / "a", [host], [m1, m2]))
+    lines = [record(first, host), summary(1)]
+    r1, r2 = runs(compare(tmp_path / "b", [host], [m1, m2], lines))
+    assert r1 == plain[0]
+    assert "own_repeat_records" not in r1
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_IN_INCIDENT"
+
+
+def test_record_repeating_the_detected_runs_own_activity_is_informational(tmp_path):
+    """A record that ties only to an EVALUATED run is that run's own repeat."""
+    first, m1 = l2_run(1)
+    again, _ = l2_run(1)
+    event = deepcopy(bound(again)["net"])
+    event["event_id"] = f"{ENDPOINT}:evt-0001000000aa"
+    event["timestamp_utc"] = stamp(21)
+    event["network"]["src_port"] = 50555
+    host = deepcopy(first)
+    host["evidence"].append({"event_id": event["event_id"], "role": "context", "event": event})
+    m1 = deepcopy(m1)
+    step = deepcopy(m1["steps"][1]) | {
+        "src_port": 50555,
+        "start_utc": stamp(20.999),
+        "end_utc": stamp(21.001),
+    }
+    m1["steps"].append(step)
+    start = bound(first)["bin"]
+    value = record(first, host)
+    value |= {
+        "trigger_event_id": event["event_id"],
+        "matched_at_utc": event["timestamp_utc"],
+        "bindings": {"bin": start["event_id"], "net": event["event_id"]},
+        "bound_events": {"bin": start, "net": event},
+    }
+    (r1,) = compare(tmp_path, [host], [m1], [value, summary(1)])["runs"]
+    assert r1["status"] == "EVALUATED"
+    assert r1["own_repeat_records"] == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"matched_at_utc": stamp(59)},                      # not the latest bound event time
+        {"trigger_event_id": "linux-vm-01:evt-unknown"},    # not one of the bindings
+        {"record_format_version": "2.0"},
+        {"incident_version": None},                         # added_as_context needs it
+        {"unexpected": 1},
+    ],
+)
+def test_malformed_record_is_an_input_error(tmp_path, case, change):
+    host, second, m1, m2 = case
+    value = {k: v for k, v in (record(second, host) | change).items() if v is not None}
+    compare(tmp_path, [host], [m1, m2], [value, summary(1)], expected_exit=2)
+
+
+def test_non_json_record_line_is_an_input_error(tmp_path, case):
+    host, _, m1, m2 = case
+    compare(tmp_path, [host], [m1, m2], ["{not json", summary(1)], expected_exit=2)
+
+
+# --- L1 and L3 context paths (commit 5) ---
+
+from datetime import datetime, timedelta  # noqa: E402
+
+from test_eval_m7 import l1  # noqa: E402
+from test_eval_m8 import fixture  # noqa: E402
+
+TIME_FIELDS = {
+    "timestamp_utc", "process_start_time_utc", "start_time_utc", "end_time_utc",
+    "first_seen_utc", "last_seen_utc", "start_utc", "end_utc", "observed_at_utc",
+    "matched_at_utc",
+}
+
+
+def shifted(value, ids, pids, seconds, port_delta):
+    """SYNTHETIC: a copy for a second run. Renames process and event IDs (`ids`), maps PIDs
+    (`pids`, also parent PIDs), moves every time by `seconds` and source ports by
+    `port_delta`. Values not named in the maps are kept, e.g. a shared interpreter."""
+    if isinstance(value, list):
+        return [shifted(v, ids, pids, seconds, port_delta) for v in value]
+    if isinstance(value, str):
+        return ids.get(value, value)
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        if key in TIME_FIELDS and isinstance(item, str):
+            moment = datetime.fromisoformat(item.replace("Z", "+00:00")) + timedelta(seconds=seconds)
+            item = moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        elif key in ("pid", "ppid", "parent_pid") and isinstance(item, int):
+            item = pids.get(item, item)
+        elif key == "src_port" and isinstance(item, int):
+            item += port_delta
+        elif key == "connection_id":
+            item += "-2"
+        else:
+            item = shifted(item, ids, pids, seconds, port_delta)
+        result[key] = item
+    return result
+
+
+def l1_second_run():
+    """SYNTHETIC L1 repeat: the fixture's shell, reader and client copied 30 s later under
+    the SAME interpreter (py01), added to the fixture incident as context (control 14)."""
+    incident, m1 = l1()
+    ids = {f"linux-vm-01:exec-{name}01": f"linux-vm-01:exec-{name}02" for name in ("bash", "cat", "curl")}
+    ids |= {f"linux-vm-01:evt-00000000000{n}": f"linux-vm-01:evt-00000000010{n}" for n in range(2, 8)}
+    pids = {4211: 4221, 4212: 4222, 4215: 4225}
+    copy = lambda items: shifted(items, ids, pids, 30, 100)  # noqa: E731
+    renamed = set(ids.values())
+    nodes = [n for n in copy(incident["process_nodes"]) if n["process_instance_id"] in renamed]
+    evidence = [e for e in copy(incident["evidence"]) if e["event_id"] in renamed]
+    for item in evidence:
+        item["role"] = "context"
+    relationships = [
+        r for r in copy(incident["relationships"]) if set(r["evidence_event_ids"]) <= renamed
+    ]
+    host = deepcopy(incident)
+    host["process_nodes"] += nodes
+    host["evidence"] += evidence
+    host["relationships"] += relationships
+    host["connections"] += copy(incident["connections"])
+    m2 = copy(m1)
+    m2["steps"][0]["observed_at_utc"] = m2["start_utc"]  # the interpreter, still running
+    bindings = {
+        step: ids.get(ref, ref) for step, ref in incident["rule_matches"][0]["bindings"].items()
+    }
+    events = {item["event_id"]: item["event"] for item in host["evidence"]}
+    value = {
+        "record_format_version": "1.0",
+        "occurrence_id": "occ-l1",
+        "producer": {"synthetic": True},
+        "endpoint_id": "linux-vm-01",
+        "os": "linux",
+        "rule_id": "NX-LIN-001",
+        "rule_version": "1.0",
+        "root_process_instance_id": host["root_process_instance_id"],
+        "trigger_event_id": bindings["net"],
+        "matched_at_utc": events[bindings["net"]]["timestamp_utc"],
+        "bindings": bindings,
+        "bound_events": {step: events[ref] for step, ref in bindings.items()},
+        "disposition": "added_as_context",
+        "incident_id": host["incident_id"],
+        "incident_version": host["incident_version"],
+    }
+    return host, m1, m2, value
+
+
+def test_l1_record_reusing_r1s_matched_interpreter_is_context_only(tmp_path):
+    """Control 14: interp is R1's matched start (reused); shell, read and net are R2's
+    context events. The record is valid, R2 is CONTEXT_ONLY, R1 is unchanged."""
+    host, m1, m2, value = l1_second_run()
+    plain = runs(compare(tmp_path / "a", [host], [m1, m2]))
+    assert plain[1]["status"] == "UNASSOCIATED"
+    r1, r2 = runs(compare(tmp_path / "b", [host], [m1, m2], [value, summary(1)]))
+    only_sharing_changed(r1, plain[0])  # commit 5: R2's 4 proven edges leave R1's precision
+    assert r1["status"] == "EVALUATED"
+    assert (r1["edge_precision"]["excluded_edges"], r1["edge_precision"]["denominator"]) == (4, 6)
+    assert r2["status"] == "CONTEXT_ONLY"
+    assert r2["context_tie"] == [
+        {
+            "occurrence_id": "occ-l1",
+            "checked_version": 1,
+            "context_steps": ["net", "read", "shell"],
+            "reused_matched_steps": ["interp"],
+        }
+    ]
+
+
+def test_l1_record_with_broken_lineage_is_not_tied(tmp_path):
+    """Control 3: R2's shell is no longer a descendant of interp, so C3 fails at lineage."""
+    host, m1, m2, value = l1_second_run()
+    for relationship in host["relationships"]:
+        if relationship["to"] == "linux-vm-01:exec-bash02":
+            relationship["from"] = "linux-vm-01:exec-systemd-user"
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+
+
+def l3_second_run():
+    """SYNTHETIC L3 repeat: the M8 scanner copied 30 s later as another process (m8b, PID
+    901), its events added to the fixture incident as context."""
+    incident, m1 = fixture("L3")
+    ids = {f"{ENDPOINT}:m8": f"{ENDPOINT}:m8b"}
+    ids |= {
+        item["event_id"]: item["event_id"].replace("evt-0", "evt-b") for item in incident["evidence"]
+    }
+    copy = lambda items: shifted(items, ids, {900: 901}, 30, 100)  # noqa: E731
+    second = as_context(copy(incident))
+    host = deepcopy(incident)
+    for name in ("process_nodes", "relationships", "evidence", "connections"):
+        host[name] += second[name]
+    match = copy(incident["rule_matches"][0])
+    events = {item["event_id"]: item["event"] for item in host["evidence"]}
+    trigger = max(match["bindings"].values(), key=lambda ref: events[ref]["timestamp_utc"])
+    value = {
+        "record_format_version": "1.0",
+        "occurrence_id": "occ-l3",
+        "producer": {"synthetic": True},
+        "endpoint_id": ENDPOINT,
+        "os": "linux",
+        "rule_id": "NX-LIN-002",
+        "rule_version": match["rule_version"],
+        "root_process_instance_id": host["root_process_instance_id"],
+        "counting_process_instance_id": f"{ENDPOINT}:m8b",
+        "trigger_event_id": trigger,
+        "matched_at_utc": match["matched_at_utc"],
+        "bindings": match["bindings"],
+        "bound_events": {step: events[ref] for step, ref in match["bindings"].items()},
+        "disposition": "added_as_context",
+        "incident_id": host["incident_id"],
+        "incident_version": host["incident_version"],
+    }
+    return host, m1, copy(m1), value
+
+
+def test_l3_record_of_another_scanner_process_is_context_only(tmp_path):
+    host, m1, m2, value = l3_second_run()
+    r1, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
+    assert r1["status"] == "EVALUATED"
+    assert r2["status"] == "CONTEXT_ONLY"
+    assert r2["context_records"] == 1
+
+
+@pytest.mark.parametrize(
+    "counting", [f"{ENDPOINT}:m8", f"{ENDPOINT}:elsewhere"]  # R1's process; no such process
+)
+def test_l3_record_whose_counting_process_is_not_the_bound_process_is_not_tied(tmp_path, counting):
+    """§6 C3: counting_process_instance_id must equal every bound event's process and the
+    process verified for R2's workload."""
+    host, m1, m2, value = l3_second_run()
+    value["counting_process_instance_id"] = counting
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+
+
+def test_l3_threshold_record_without_counting_process_is_an_input_error(tmp_path):
+    host, m1, m2, value = l3_second_run()
+    del value["counting_process_instance_id"]
+    compare(tmp_path, [host], [m1, m2], [value, summary(1)], expected_exit=2)
+
+
+# --- context_reconstruction and R1's precision (commit 5; controls 12, 13) ---
+
+
+def test_context_reconstruction_is_informational_and_rates_ignore_it(tmp_path, case):
+    """Control 12: R2's context recall is 1.0, but its top-level figures stay N/A, and the
+    rates count only EVALUATED runs."""
+    host, second, m1, m2 = case
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host), summary(1)])
+    _, r2 = runs(report)
+    block = r2["context_reconstruction"]
+    assert block["incident"]["incident_id"] == host["incident_id"]
+    assert block["process_recall"]["value"] == 1.0
+    assert block["expected_edge_coverage"]["value"] == 1.0
+    assert block["sharing_runs"] == ["0.json", "1.json"]
+    assert r2["process_recall"]["value"] is None
+    assert r2["edge_precision"]["denominator"] == 0
+    assert r2["expected_edge_coverage"]["value"] is None
+    session = report["detection_rates"]["session"]
+    assert session["detected_runs"] == 1
+    assert "Context reconstruction (informational, never counted): recall 1/1" in report["markdown"]
+
+
+def test_edges_cross_between_detected_and_context_runs_only_when_proven(tmp_path, case):
+    """Control 13: R1's correct edge leaves R2's context precision; an R2 edge incorrect
+    against R2 stays in R1's precision as UNVERIFIABLE (not excluded)."""
+    host, second, m1, m2 = case
+    wrong = next(
+        r for r in host["relationships"]
+        if r["type"] == "CONNECTED_TO" and r["from"].endswith("m7-2")
+    )
+    wrong["to"] = "net:192.168.20.10:9999/TCP"
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host), summary(1)])
+    r1, r2 = runs(report)
+    block = r2["context_reconstruction"]
+    assert [e["relationship_index"] for e in block["edges_attributed_to_other_runs"]] == [
+        next(e["relationship_index"] for e in r1["relationships"] if e["classification"] == "VERIFIED_CORRECT")
+    ]
+    mine = next(e for e in block["relationships"] if e["to"] == wrong["to"])
+    assert mine["classification"] == "VERIFIED_INCORRECT"
+    in_r1 = next(e for e in r1["relationships"] if e["to"] == wrong["to"])
+    assert in_r1["classification"] == "UNVERIFIABLE"
+    assert "edges_attributed_to_other_runs" not in r1
+    assert "EDGE_VERDICTS_DIFFER_ACROSS_RUNS" not in r1["diagnostics"]
+
+
+def test_without_a_context_only_run_r1_is_scored_alone(tmp_path, case):
+    """A failed record (here: truncated) never adds R2 to R1's sharing runs."""
+    host, second, m1, m2 = case
+    plain = runs(compare(tmp_path / "a", [host], [m1, m2]))
+    lines = [record(second, host, disposition="truncated"), summary(1)]
+    r1, _ = runs(compare(tmp_path / "b", [host], [m1, m2], lines))
+    assert r1 == plain[0]
+
+
+def test_l3_second_process_whose_detection_is_not_supplied_is_a_miss(tmp_path):
+    """§6 control 7: two scanner processes; R2's own fresh match is in no supplied
+    incident, and there is no record. R2 is missed, never CONTEXT_ONLY."""
+    first, m1 = fixture("L3")
+    _, _, m2, _ = l3_second_run()
+    report = compare(tmp_path, [first], [m1, m2], [summary(0)])
+    r1, r2 = runs(report)
+    assert r1["status"] == "EVALUATED"
+    assert r2["status"] in ("MISSING_INCIDENT", "UNASSOCIATED")
+    assert r2["status"] != "CONTEXT_ONLY"
+    strict = report["detection_rates"]["session"]["detection_rate_context_only_counted_as_not_detected"]
+    assert (strict["numerator"], strict["denominator"]) == (1, 2)

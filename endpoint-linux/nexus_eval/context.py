@@ -1,0 +1,441 @@
+"""Case C (design §6): a run present only as context, proven by a Core suppression record.
+
+M7 does not decide whether the engine would have suppressed a run. A run is
+CONTEXT_ONLY only when a supplied record satisfies C1-C5. Records never anchor a run and
+never change an anchored run's status. Every input in the tests is SYNTHETIC: Core's
+recorder (PR #25) writes another format, and the record interface is pending agreement.
+"""
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from typing import Any
+
+from nexus_contracts.models import RuleMatch
+
+from .compare import (
+    UNVERIFIABLE,
+    fraction,
+    match_processes,
+    sequence_rule_supported,
+    single_process_run_supported,
+    version_ref,
+)
+from .evidence import Evidence
+from .inputs import SINGLE_PROCESS_SCENARIOS, Run, Version
+from .links import canonical
+from .records import RecordFile, SuppressionRecord
+
+SCENARIO_RULES = {"L1": "NX-LIN-001", **SINGLE_PROCESS_SCENARIOS}
+
+# How far a record got towards tying a run. Higher is further.
+(
+    NO_RECORD,
+    NOT_IN_INCIDENT,
+    NAMED_VERSION_NOT_SUPPLIED,
+    VERSION_LACKS_EVIDENCE,
+    ROOT_CONTRADICTS_INCIDENT,
+    NOT_TIED,
+    TIED,
+) = range(7)
+REASONS = {
+    NOT_IN_INCIDENT: "RECORD_NOT_IN_INCIDENT",
+    NAMED_VERSION_NOT_SUPPLIED: "RECORD_NAMED_VERSION_NOT_SUPPLIED",
+    VERSION_LACKS_EVIDENCE: "RECORD_VERSION_LACKS_EVIDENCE",
+    ROOT_CONTRADICTS_INCIDENT: "RECORD_ROOT_CONTRADICTS_INCIDENT",
+    NOT_TIED: "RECORD_NOT_TIED",
+}
+UNRESOLVED = ("UNASSOCIATED", "MISSING_INCIDENT")
+REPLACED_DIAGNOSTICS = {"INSUFFICIENT_RUN_ASSOCIATION", "NO_INCIDENT_WITH_RUN_ANCHOR"}
+STRICT_LABEL = "recommended official (pending team confirmation)"
+
+
+@dataclass
+class Placement:
+    """C2's result for one record: the version checked and the roles of its bound events."""
+
+    level: int  # a failure level below TIED, or TIED when it holds
+    version: Version | None = None
+    context_steps: list[str] = field(default_factory=list)
+    reused_steps: list[str] = field(default_factory=list)
+    view: tuple[Evidence, RuleMatch, bool] | None = None
+
+
+def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placement:
+    """C1 disposition and C2 (design §6, rev 5 'The named version').
+
+    Under A4b-B a later version can drop context an earlier one held (`_merge` re-ranks
+    the context pool), so when the named version is not supplied a later version may
+    still tie the record, but its failure is NAMED_VERSION_NOT_SUPPLIED, not the
+    record's absence. That placement keeps the checked version."""
+    if record.disposition != "added_as_context":
+        return Placement(NOT_IN_INCIDENT)
+    versions = groups.get(record.incident_id or "", [])
+    named = [v for v in versions if v.incident.incident_version == record.incident_version]
+    later = [
+        v for v in versions if v.incident.incident_version > (record.incident_version or 0)
+    ]
+    if named:
+        version, failure = named[0], VERSION_LACKS_EVIDENCE
+    elif later:
+        version, failure = later[-1], NAMED_VERSION_NOT_SUPPLIED
+    elif versions:
+        return Placement(NAMED_VERSION_NOT_SUPPLIED)  # only older versions supplied
+    else:
+        return Placement(NOT_IN_INCIDENT)
+    incident = version.incident
+    if (incident.endpoint_id, incident.os) != (record.endpoint_id, record.os):
+        return Placement(failure)
+    published: dict[str, set[str | None]] = defaultdict(set)
+    roles: dict[str, set[str]] = defaultdict(set)
+    for item in incident.evidence:
+        published[item.event_id].add(canonical(item.event))
+        roles[item.event_id].add(item.role)
+    bound = {ref for rule in incident.rule_matches for ref in rule.bindings.values()}
+    placement = Placement(TIED, version)
+    for step, ref in sorted(record.bindings.items()):
+        # Copies are exact (§2.1, decision D): same event_id and identical content.
+        if published.get(ref) != {canonical(record.bound_events[step])} or len(roles[ref]) != 1:
+            return Placement(failure, version)
+        (role,) = roles[ref]
+        if role == "context" and ref not in bound:
+            placement.context_steps.append(step)
+        elif role == "matched" and ref in bound:
+            placement.reused_steps.append(step)
+        else:
+            return Placement(failure, version)
+    if not placement.context_steps:
+        return Placement(NOT_IN_INCIDENT if named else failure, version)
+    # The record's suppression key belongs to the incident that holds the context, and a
+    # rolled-over successor keeps that root: another root contradicts the placement.
+    if record.root_process_instance_id != incident.root_process_instance_id:
+        return Placement(ROOT_CONTRADICTS_INCIDENT, version)
+    placement.view = record_view(record, version, placement.context_steps)
+    return placement
+
+
+def record_view(
+    record: SuppressionRecord, version: Version, context_steps: list[str]
+) -> tuple[Evidence, RuleMatch, bool]:
+    """The checked version with the record as one more rule match, its context events
+    in the matched role (§6 C3: the only change). Returns the view, the record's rule
+    match, and whether the existing binding checks (type, predicates, lineage, witness
+    set) accept it."""
+    incident = version.incident
+    switched = {record.bindings[step] for step in context_steps}
+    evidence = [
+        item.model_copy(update={"role": "matched"}) if item.event_id in switched else item
+        for item in incident.evidence
+    ]
+    rule = RuleMatch(
+        rule_id=record.rule_id,
+        rule_version=record.rule_version,
+        matched_at_utc=record.matched_at_utc,
+        bindings=dict(record.bindings),
+    )
+    position = len(incident.rule_matches)
+    view = Evidence(
+        incident.model_copy(
+            update={"evidence": evidence, "rule_matches": [*incident.rule_matches, rule]}
+        )
+    )
+    view.audit()
+    prefix = f"rule_matches/{position}"
+    accepted = not any(
+        finding["location"] == prefix or finding["location"].startswith(prefix + "/")
+        for finding in view.findings
+    )
+    return view, rule, accepted
+
+
+def tie(record: SuppressionRecord, placement: Placement, run: Run) -> int:
+    """C1 identity and C3 for one run; returns how far the record got."""
+    manifest = run.manifest
+    if (
+        record.endpoint_id != manifest.endpoint_id
+        or record.os != "linux"
+        or record.rule_id != SCENARIO_RULES.get(manifest.scenario)
+    ):
+        return NO_RECORD
+    if placement.level != TIED or placement.view is None:
+        return placement.level
+    view, rule, accepted = placement.view
+    if not accepted:
+        return NOT_TIED
+    assignments = {
+        row["manifest_step"]: row["process_instance_id"]
+        for row in match_processes(run, view)
+        if row["classification"] == "VERIFIED"
+    }
+    own = {record.bindings[step] for step in placement.context_steps}
+    if manifest.scenario in SINGLE_PROCESS_SCENARIOS:
+        witnesses, _ = view.single_process_witnesses(rule)
+        context_witnesses = [event for event in witnesses if event.event_id in own]
+        if record.counting_process_instance_id is not None and (
+            any(
+                event.process_instance_id != record.counting_process_instance_id
+                for event in witnesses
+            )
+            or record.counting_process_instance_id not in assignments.values()
+        ):
+            return NOT_TIED
+        supported = single_process_run_supported(
+            run, view, assignments, rule, witnesses=context_witnesses
+        )
+    else:
+        # Reused matched events do not tie by themselves (§6 C3, rev 5).
+        restricted = rule.model_copy(
+            update={"bindings": {s: r for s, r in rule.bindings.items() if r in own}}
+        )
+        supported = sequence_rule_supported(run, view, assignments, restricted)
+    return TIED if supported else NOT_TIED
+
+
+def context_present(run: Run, evidence: list[Evidence]) -> bool:
+    """§6: some supplied incident version holds context-role evidence of a process
+    verified for the run. Every version is checked, not only the latest: under A4b-B a
+    later version can drop context an earlier one held."""
+    for found in evidence:
+        incident = found.incident
+        if incident.os != "linux" or incident.endpoint_id != run.manifest.endpoint_id:
+            continue
+        verified = {
+            row["process_instance_id"]
+            for row in match_processes(run, found)
+            if row["classification"] == "VERIFIED"
+        }
+        if any(
+            item.role == "context" and item.event.process_instance_id in verified
+            for item in found.items.values()
+        ):
+            return True
+    return False
+
+
+def holds_run_process(run: Run, version: Version | None) -> bool:
+    """The version holds a process verified for the run (node or event)."""
+    if version is None:
+        return False
+    rows = match_processes(run, Evidence(version.incident))
+    return any(row["classification"] == "VERIFIED" for row in rows)
+
+
+def possible_repeat_reason(records: RecordFile | None, levels: list[int]) -> str:
+    """PROVISIONAL (decision 6, until Anas confirms): NO_SUPPRESSION_RECORD only when the
+    file holds no record for the run's rule and endpoint; otherwise the furthest
+    condition any record reached. It names the diagnostic's reason only."""
+    if records is None:
+        return "RECORDS_NOT_SUPPLIED"
+    furthest = max(levels, default=NO_RECORD)
+    if furthest == NO_RECORD:
+        return "NO_SUPPRESSION_RECORD" if records.complete else "RECORDS_INCOMPLETE"
+    return REASONS[furthest]
+
+
+def unresolved_row(row: dict[str, Any], status: str, diagnostic: str) -> None:
+    row["diagnostics"] = [
+        code for code in row["diagnostics"] if code not in REPLACED_DIAGNOSTICS
+    ] + [diagnostic]
+    row.update(
+        status=status,
+        processes=[],
+        missing_processes=[],
+        ambiguous_processes=[],
+        unverifiable_processes=[],
+        unverified_expected_relationships=[],
+    )
+
+
+@dataclass
+class Resolution:
+    """C1-C5 decided before any run is scored, because a CONTEXT_ONLY run joins its
+    incident's sharing runs (§5) and so changes the detected run's precision."""
+
+    records: RecordFile | None
+    placements: list[Placement]
+    levels: list[list[int]]  # per record, per run
+    unanchored: set[int]
+    context: dict[int, list[int]]  # run -> records tying it alone
+    competing: dict[int, list[int]]
+    own_repeats: Counter[int]
+
+    def context_only(self) -> dict[int, str]:
+        """Run -> its single context incident (C5 compatible records only)."""
+        assert self.records is not None or not self.context
+        result = {}
+        for index, positions in self.context.items():
+            incidents = {self.records.entries[p].record.incident_id for p in positions}  # type: ignore[union-attr]
+            if positions and index not in self.competing and len(incidents) == 1:
+                (key,) = incidents
+                assert key is not None
+                result[index] = key
+        return result
+
+
+def resolve_context(
+    runs: list[Run],
+    groups: dict[str, list[Version]],
+    records: RecordFile | None,
+    anchored: set[int],
+    evaluated: set[int],
+) -> Resolution:
+    """C1-C5 per record and run. `anchored` holds every run some rule match anchors (C4
+    fails); `evaluated` the runs that are EVALUATED."""
+    entries = records.entries if records else []
+    placements = [place(entry.record, groups) for entry in entries]
+    levels = [
+        [tie(entry.record, placement, run) for run in runs]
+        for entry, placement in zip(entries, placements, strict=True)
+    ]
+    unanchored = set(range(len(runs))) - anchored
+    context: dict[int, list[int]] = defaultdict(list)
+    competing: dict[int, list[int]] = defaultdict(list)
+    own_repeats: Counter[int] = Counter()
+    for position, row_levels in enumerate(levels):
+        tied = {i for i, level in enumerate(row_levels) if level == TIED}
+        loose = tied & unanchored
+        if len(loose) > 1 or (loose and tied - loose):
+            for i in loose:
+                competing[i].append(position)
+        elif loose:
+            context[next(iter(loose))].append(position)
+        elif len(tied) == 1 and next(iter(tied)) in evaluated:
+            own_repeats[next(iter(tied))] += 1
+    return Resolution(
+        records, placements, levels, unanchored, dict(context), dict(competing), own_repeats
+    )
+
+
+def apply_context_records(
+    runs: list[Run],
+    results: list[dict[str, Any]],
+    groups: dict[str, list[Version]],
+    supplied: list[Evidence],
+    resolution: Resolution,
+    reconstruction: dict[int, dict[str, Any]],
+) -> None:
+    """Write the C1-C5 outcome and POSSIBLE_CONTEXT_REPEAT into the rows `evaluate` built."""
+    records, placements, levels = resolution.records, resolution.placements, resolution.levels
+    entries = records.entries if records else []
+    context, competing = resolution.context, resolution.competing
+    unresolved = {i for i, row in enumerate(results) if row["status"] in UNRESOLVED}
+    assert unresolved == resolution.unanchored
+
+    def refs(positions: list[int]) -> list[dict[str, Any]]:
+        assert records is not None
+        return [records.ref(entries[p]) for p in positions]
+
+    def from_records(row: dict[str, Any], status: str, diagnostic: str) -> None:
+        """A row resolved from records. From an incomplete file a competing record may
+        be lost, so C5 uniqueness cannot be certified: the row says so (review item 3)."""
+        assert records is not None
+        unresolved_row(row, status, diagnostic)
+        if not records.complete:
+            row["diagnostics"].append("RECORD_FILE_INCOMPLETE")
+
+    for index in sorted(unresolved):
+        row = results[index]
+        if competing.get(index):
+            from_records(row, "AMBIGUOUS_INCIDENT", "CONTEXT_RECORD_TIES_MULTIPLE_RUNS")
+            row.update(
+                association="AMBIGUOUS",
+                suppression_records=refs(competing[index]),
+                root={
+                    "classification": UNVERIFIABLE,
+                    "reason": "One suppression record ties this run and another run.",
+                },
+            )
+            continue
+        if not context.get(index):
+            continue
+        incidents = {entries[p].record.incident_id for p in context[index]}
+        if len(incidents) > 1:
+            from_records(row, "AMBIGUOUS_INCIDENT", "MULTIPLE_CONTEXT_REPRESENTATIONS")
+            row.update(
+                association="AMBIGUOUS",
+                suppression_records=refs(context[index]),
+                root={
+                    "classification": UNVERIFIABLE,
+                    "reason": "Suppression records place this run in different incidents.",
+                },
+            )
+            continue
+        (key,) = incidents
+        assert key is not None
+        from_records(row, "CONTEXT_ONLY", "RUN_REPRESENTED_AS_CONTEXT")
+        row.update(
+            association="CONTEXT_ONLY",
+            detection_credit=False,
+            context_incident=version_ref(groups[key][-1]),
+            context_records=len(context[index]),
+            suppression_records=refs(context[index]),
+            context_tie=[
+                {
+                    "occurrence_id": entries[p].record.occurrence_id,
+                    "checked_version": placements[p].version.incident.incident_version,
+                    "context_steps": placements[p].context_steps,
+                    "reused_matched_steps": placements[p].reused_steps,
+                }
+                for p in context[index]
+                if placements[p].version is not None
+            ],
+            root={
+                "classification": UNVERIFIABLE,
+                "reason_code": "CONTEXT_ONLY_RUN",
+                "reason": "The incident's root belongs to the detection that opened it.",
+            },
+        )
+        if index in reconstruction:
+            row["context_reconstruction"] = reconstruction[index]
+    for index, count in resolution.own_repeats.items():
+        results[index]["own_repeat_records"] = count
+    for index, (run, row) in enumerate(zip(runs, results, strict=True)):
+        if row["status"] not in UNRESOLVED:
+            continue
+        # A record naming an unsupplied version flags the run even when the later version
+        # dropped its context events, if that version still holds the run's process.
+        unsupplied = any(
+            row_levels[index] == NAMED_VERSION_NOT_SUPPLIED
+            and holds_run_process(run, placements[p].version)
+            for p, row_levels in enumerate(levels)
+        )
+        if unsupplied or context_present(run, supplied):
+            row["diagnostics"].append("POSSIBLE_CONTEXT_REPEAT")
+            row["possible_context_repeat_reason"] = possible_repeat_reason(
+                records, [row_levels[index] for row_levels in levels]
+            )
+
+
+def detection_rates(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """M13 (design §6): both rates, always together, with the counts."""
+
+    def block(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        counts = Counter(row["status"] for row in rows)
+        supplied, detected = len(rows), counts["EVALUATED"]
+        context_only = counts["CONTEXT_ONLY"]
+        return {
+            "supplied_runs": supplied,
+            "status_counts": dict(sorted(counts.items())),
+            "detected_runs": detected,
+            "context_only_runs": context_only,
+            "possible_context_repeat_runs": sum(
+                "POSSIBLE_CONTEXT_REPEAT" in row["diagnostics"] for row in rows
+            ),
+            "detection_rate_context_only_counted_as_not_detected": fraction(
+                detected, supplied
+            )
+            | {"label": STRICT_LABEL},
+            "detection_rate_context_only_excluded": fraction(
+                detected, supplied - context_only
+            )
+            | {"label": "informational"},
+        }
+
+    scenarios = sorted({row["scenario"] for row in results})
+    return {
+        "session": block(results),
+        "per_scenario": {
+            name: block([row for row in results if row["scenario"] == name])
+            for name in scenarios
+        },
+    }
+
