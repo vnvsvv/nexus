@@ -1452,3 +1452,33 @@ def test_a_predecessor_created_and_rolled_over_in_one_call_is_still_retained_aft
     assert pipe.builder.incident_ids() == (old, new)                          # not due: retained, with its keys
     assert any(owner == old for owner in pipe.builder._keys.values())
     assert pipe.builder.stats().incidents_released == 0
+
+
+def natural_same_call_story() -> list:
+    """Real engine output, no hand-built EngineResult (Omar's review of 37f980f): one event completes NX-LIN-001 and
+    NX-LIN-003 for the same root, and a later connection repeats both detections inside their window."""
+    exfil = "/lab/bin/exfil"
+    return [lin("process_start", "sshd", 0.0, binary="/usr/sbin/sshd"),
+            lin("process_start", "py", 0.5, parent="sshd", binary=PY),
+            lin("process_start", "sh", 1.0, parent="py", binary=BASH),
+            lin("process_start", "x", 1.5, parent="sh", binary=exfil),
+            lin("file_access", "x", 2.0, parent="sh", binary=exfil,
+                file={"path": "/lab/protected/confidential.txt", "operation": "read"}),
+            lin("network_connect", "x", 2.5, parent="sh", binary=exfil, network={"dst_ip": "192.168.20.10", "dst_port": 4444}),
+            lin("network_connect", "x", 10.0, parent="sh", binary=exfil, network={"dst_ip": "192.168.20.10", "dst_port": 4445})]
+
+
+@pytest.mark.parametrize("ack_each", [True, False], ids=["ack-after-every-event", "ack-at-the-end"])
+def test_a_natural_single_event_rollover_keeps_its_predecessor_whatever_the_ack_timing(shipped, ack_each):
+    pipe = Pipe(shipped, limits=IncidentLimits(max_rule_matches=1))
+    for event in natural_same_call_story():
+        pipe.feed(event)
+        if ack_each:
+            for pending in pipe.builder.flush():
+                pipe.builder.ack(pending)
+    assert [m.rule.id for m in pipe.results[5].matches] == ["NX-LIN-001", "NX-LIN-003"]     # one real call, two fresh matches
+    for pending in pipe.builder.flush():
+        pipe.builder.ack(pending)
+    stats = pipe.builder.stats()
+    assert (stats.merges_overflowed, stats.orphans_promoted, stats.incidents_created, stats.incidents_released) == (1, 0, 2, 0)
+    assert stats.repeats_merged == 2 and len(pipe.builder.incident_ids()) == 2
