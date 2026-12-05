@@ -31,7 +31,7 @@ def init_db() -> None:
 
 
 def gen_token(endpoint_id: str, os_name: str) -> str:
-    if not ENDPOINT_ID.match(endpoint_id):
+    if not ENDPOINT_ID.fullmatch(endpoint_id):
         raise SystemExit(f"endpoint_id must be a lowercase slug, got {endpoint_id!r}")
     token = secrets.token_urlsafe(32)
     stmt = pg_insert(db.endpoints).values(
@@ -39,7 +39,7 @@ def gen_token(endpoint_id: str, os_name: str) -> str:
     )
     stmt = stmt.on_conflict_do_update(
         index_elements=[db.endpoints.c.endpoint_id],
-        set_={"token_hash": stmt.excluded.token_hash},
+        set_={"token_hash": stmt.excluded.token_hash, "os": stmt.excluded.os},
     )
     with db.get_engine().begin() as conn:
         conn.execute(stmt)

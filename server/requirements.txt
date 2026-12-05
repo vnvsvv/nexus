@@ -6,3 +6,5 @@ fastapi==0.165.0
 uvicorn[standard]==0.54.0
 httpx==0.29.0
 pytest==9.1.1
+# Makes jsonschema enforce "format": "date-time" (otherwise silently ignored).
+rfc3339-validator==0.1.4
