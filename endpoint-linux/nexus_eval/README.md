@@ -291,7 +291,16 @@ lifetime conflict, an ambiguous candidate) makes the step unverifiable with
 compared against that run-level identity map, then grouped into claims (type,
 source, normalized target). A claim correct in one member and incorrect in
 another is `VERIFIED_INCORRECT` with `LINKED_CLAIM_VERDICTS_DIFFER` and earns no
-coverage. Precision and coverage count each claim and each manifest link once.
+coverage. A claim correct in one member and **disputed** in another is
+`UNVERIFIABLE` with `reason_code: MEMBER_DISPUTES_CLAIM` and earns no coverage. A
+member row disputes the claim unless it is `UNVERIFIABLE` only for missing evidence:
+its reason is one of an explicit list in `linked.py` (`MISSING_EVIDENCE_REASONS`:
+source or child not identified, manifest parent PID unavailable, no usable file or
+network event, no or no identifying socket observation, socket fields missing), it
+has no `reason_code`, and its member's own audit finds nothing on the edge except
+`UNKNOWN_EVIDENCE_ID` or `RELATIONSHIP_PROCESS_MISSING` (the support is held by
+another member). Any other or unknown reason or finding is a dispute. Precision and
+coverage count each claim and each manifest link once.
 `member_metrics` shows each member evaluated alone with today's rules; those
 figures are informational and are not summed.
 
@@ -313,7 +322,9 @@ computed exactly as for a single run. A process verified for two of the runs is
 listed in `shared_processes` with `SHARED_PROCESS`.
 
 Edge precision for run A excludes an edge only when it is `UNVERIFIABLE` against
-A **and** `VERIFIED_CORRECT` against another supplied run sharing the incident.
+A for missing evidence alone (the same rule as for linked members; a disputed edge
+stays in A's denominator) **and** `VERIFIED_CORRECT` against another supplied run
+sharing the incident.
 Each excluded edge is listed in `edges_attributed_to_other_runs` with every
 justifying manifest (`justified_by`: name, SHA-256, verdict, manifest steps), and
 `edge_precision.excluded_edges` gives their number (absent when zero). Incorrect

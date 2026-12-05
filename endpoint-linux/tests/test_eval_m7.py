@@ -364,6 +364,8 @@ def rows(verdicts):
             "manifest_steps": [i] if v == "VERIFIED_CORRECT" else [],
             "evidence_event_ids": [f"e{i}"],
         }
+        # Review item 2: an UNVERIFIABLE row states why; these lack evidence only.
+        | ({"reason": "Source process was not independently identified."} if v == U else {})
         for i, v in enumerate(verdicts, 1)
     ]
 
@@ -1003,6 +1005,201 @@ def test_socket_present_in_both_members_counts_once(tmp_path):
     p = row["edge_precision"]
     assert (p["numerator"], p["denominator"]) == (29, 29)  # the shared claim once
     assert [m["expected_edge_coverage"]["numerator"] for m in row["member_metrics"]] == [15, 15]
+
+
+# --- Review item 2: a member that disputes a claim withholds combined credit ---
+
+PORT15 = ":9114/TCP"  # the observation both members of the L3 chain hold (see above)
+
+
+def port15_chain(cite_start=False, shift_first_seen=False):
+    """SYNTHETIC: the L3 chain sharing port 15. `cite_start`: in I2 only, the port-15
+    edge cites the scanner's process_start, so I2's own audit cannot support it.
+    `shift_first_seen`: in I2 only, the port-15 connection record is 1 s later."""
+    first = l3_incident(range(1, 16), I1)
+    second = l3_incident(range(15, 30), I2, related=[I1])
+    if cite_start:
+        edge = next(r for r in second["relationships"] if r["to"].endswith(PORT15))
+        edge["evidence_event_ids"] = [
+            next(e["event"]["event_id"] for e in second["evidence"]
+                 if e["event"]["event_type"] == "process_start")
+        ]
+    if shift_first_seen:
+        conn = next(c for c in second["connections"] if c["dst_port"] == 9114)
+        t = conn["first_seen_utc"]
+        conn["first_seen_utc"] = t[:17] + f"{int(t[17:19]) + 1:02d}" + t[19:]
+    return first, second
+
+
+def port15_claim(row):
+    return next(e for e in row["relationships"] if e["to"].endswith(PORT15))
+
+
+@pytest.mark.parametrize("order", ["I1,I2", "I2,I1"])
+def test_member_whose_own_audit_disputes_a_claim_withholds_combined_credit(tmp_path, order):
+    """Review item 2 regression: I1 verifies the port-15 claim; I2's copy of the edge
+    fails I2's own audit (its evidence is a process_start), so I2 disputes it."""
+    first, second = port15_chain(cite_start=True)
+    supplied = [first, second] if order == "I1,I2" else [second, first]
+    row = evaluate_cli(tmp_path, supplied, l3_chain()[2])
+    claim = port15_claim(row)
+    members = {m["incident_id"]: m["classification"] for m in claim["member_rows"]}
+    assert members == {I1: C, I2: U}
+    assert claim["classification"] == U
+    assert claim["reason_code"] == "MEMBER_DISPUTES_CLAIM"
+    p = row["edge_precision"]
+    assert (p["numerator"], p["unverifiable"], p["denominator"]) == (28, 1, 29)
+    assert row["expected_edge_coverage"]["numerator"] == 28  # port 15 earns no coverage
+
+
+def test_conflicting_copies_of_the_shared_socket_stay_a_cross_conflict(tmp_path):
+    """Control: I2's copy of the port-15 connection differs, which the existing
+    cross-member check already catches (CROSS_INCIDENT_CONFLICT), unchanged."""
+    first, second = port15_chain(shift_first_seen=True)
+    row = evaluate_cli(tmp_path, [first, second], l3_chain()[2])
+    claim = port15_claim(row)
+    assert claim["classification"] == U
+    assert claim["reason_code"] == "CROSS_INCIDENT_CONFLICT"
+    assert row["edge_precision"]["numerator"] == 28
+
+
+def test_correct_plus_missing_evidence_stays_correct():
+    """Control (§4 'unverifiable is not a contradiction'): missing evidence in one member
+    lets the other member's correct verdict stand."""
+    from nexus_eval.linked import combine_claims
+
+    a = claim_rows([("CONNECTED_TO", "p", "net:10.0.0.1:1/TCP", C, [5])])
+    b = claim_rows([("CONNECTED_TO", "p", "net:10.0.0.1:1/TCP", U, [])])
+    b[0]["reason"] = "No usable network event locates the reported connection in time."
+    (row,) = combine_claims([(FakeIncident("I1"), a), (FakeIncident("I2"), b)])
+    assert row["classification"] == C and "reason_code" not in row
+
+
+def unverifiable_reasons():
+    """Every UNVERIFIABLE edge reason compare.py can produce (dynamic suffix elided)."""
+    import re
+
+    from nexus_eval import compare
+
+    source = Path(compare.__file__).read_text()
+    constant = getattr(compare, "SOCKET_FIELDS_MISSING", None)
+    if constant is not None:  # the message is built from the shared constant
+        source = source.replace("{SOCKET_FIELDS_MISSING}", constant)
+    found = re.findall(r'verdict\(\s*UNVERIFIABLE,\s*(f?)"([^"]+)"', source)
+    return sorted({text.split("{")[0] if fmt else text for fmt, text in found})
+
+
+def test_reason_list_is_explicit_and_complete():
+    """Every edge reason is classified on purpose: the missing-evidence ones are listed
+    by exact text; every other reason in compare.py is a dispute."""
+    from nexus_eval.linked import MISSING_EVIDENCE_REASONS, SOCKET_FIELDS_MISSING
+
+    reasons = unverifiable_reasons()
+    listed = set(MISSING_EVIDENCE_REASONS) | {SOCKET_FIELDS_MISSING + ": "}
+    assert listed <= set(reasons) | {SOCKET_FIELDS_MISSING + ": "}
+    assert len(reasons) == 18 and len(listed) == 8
+    disputed = [r for r in reasons if r not in listed]
+    assert len(disputed) == 10
+    for text in ("lifetime", "first-seen", "wait bound", "Multiple", "malformed", "Several"):
+        assert any(text in r for r in disputed)
+
+
+@pytest.mark.parametrize("reason", unverifiable_reasons() + ["synthetic", ""])
+def test_only_listed_missing_evidence_reasons_let_a_correct_verdict_stand(reason):
+    from nexus_eval.linked import MISSING_EVIDENCE_REASONS, SOCKET_FIELDS_MISSING, combine_claims
+
+    a = claim_rows([("CONNECTED_TO", "p", "net:10.0.0.1:1/TCP", C, [5])])
+    b = claim_rows([("CONNECTED_TO", "p", "net:10.0.0.1:1/TCP", U, [])])
+    b[0]["reason"] = reason + ("dst_port." if reason == SOCKET_FIELDS_MISSING + ": " else "")
+    missing = reason in MISSING_EVIDENCE_REASONS or reason == SOCKET_FIELDS_MISSING + ": "
+    for order in ([(FakeIncident("I1"), a), (FakeIncident("I2"), b)],
+                  [(FakeIncident("I2"), b), (FakeIncident("I1"), a)]):
+        (row,) = combine_claims(order)
+        assert row["classification"] == (C if missing else U)
+        assert row.get("reason_code") == (None if missing else "MEMBER_DISPUTES_CLAIM")
+
+
+def test_unverifiable_row_without_a_reason_is_a_dispute():
+    from nexus_eval.linked import combine_claims
+
+    a = claim_rows([("CONNECTED_TO", "p", "net:10.0.0.1:1/TCP", C, [5])])
+    b = claim_rows([("CONNECTED_TO", "p", "net:10.0.0.1:1/TCP", U, [])])
+    del b[0]["reason"]
+    (row,) = combine_claims([(FakeIncident("I1"), a), (FakeIncident("I2"), b)])
+    assert row["classification"] == U and row["reason_code"] == "MEMBER_DISPUTES_CLAIM"
+
+
+def test_member_audit_dispute_without_a_contradicting_reason():
+    """The member's own audit disputes the edge although its reason is missing evidence."""
+    from nexus_eval.linked import combine_claims
+
+    a = claim_rows([("CONNECTED_TO", "p", "net:10.0.0.1:1/TCP", C, [5])])
+    b = claim_rows([("CONNECTED_TO", "p", "net:10.0.0.1:1/TCP", U, [])])
+    b[0]["reason"] = "No usable network event locates the reported connection in time."
+    members = [(FakeIncident("I1"), a), (FakeIncident("I2"), b)]
+    (row,) = combine_claims(members, {"I1": set(), "I2": {0}})
+    assert row["classification"] == U and row["reason_code"] == "MEMBER_DISPUTES_CLAIM"
+    (row,) = combine_claims(members, {"I1": set(), "I2": set()})
+    assert row["classification"] == C
+
+
+def finding(code, location="relationships/3"):
+    return {"code": code, "location": location, "detail": "synthetic"}
+
+
+@pytest.mark.parametrize(
+    "findings,disputed",
+    [
+        ([finding("UNKNOWN_EVIDENCE_ID")], set()),                  # support held elsewhere
+        ([finding("RELATIONSHIP_PROCESS_MISSING")], set()),
+        ([finding("IRRELEVANT_RELATIONSHIP_EVIDENCE")], {3}),
+        ([finding("RELATIONSHIP_IDENTITY_CONFLICT")], {3}),
+        ([finding("NETWORK_EVENT_PROCESS_LIFETIME_CONFLICT")], {3}),
+        ([finding("MISSING_UNCERTAINTY_GAP")], {3}),
+        ([finding("SOME_FUTURE_CODE")], {3}),                       # unknown: a dispute
+        ([finding("UNKNOWN_EVIDENCE_ID"), finding("OVERSTATED_EDGE_BASIS")], {3}),
+        ([finding("IRRELEVANT_RELATIONSHIP_EVIDENCE", "evidence/3")], set()),  # not an edge
+    ],
+)
+def test_only_listed_audit_findings_mean_missing_evidence(findings, disputed):
+    from nexus_eval.linked import audit_disputes
+
+    assert audit_disputes({"findings": findings}) == disputed
+
+
+def test_successor_edge_citing_an_event_held_by_its_predecessor_is_not_a_dispute(tmp_path):
+    """Control: the successor dropped cat's events (as in the unknown-timing test), so its
+    file edge cites an event only the predecessor holds (UNKNOWN_EVIDENCE_ID). That is
+    missing evidence: the claim stays correct, as before."""
+    incident, successor, manifest = l1_chain()
+    node = cat_node(successor)
+    successor["evidence"] = [
+        e for e in successor["evidence"]
+        if e["event"]["process_instance_id"] != node["process_instance_id"]
+    ]
+    row = evaluate_cli(tmp_path, [incident, successor], manifest)
+    edge = next(e for e in row["relationships"] if e["type"] == "ACCESSED_FILE")
+    assert [m["classification"] for m in edge["member_rows"]] == [C, U]
+    assert edge["classification"] == C and "reason_code" not in edge
+
+
+def test_shared_edge_disputed_for_run_a_stays_in_its_denominator():
+    """Review item 2, shared_edges: A's row disputes the edge (a contradiction), B has it
+    correct: the edge stays in A's denominator."""
+    edges = {0: rows([U]), 1: rows([C])}
+    edges[0][0]["reason"] = "Reported network timing exceeds the source process's recorded wait bound."
+    kept, excluded, _ = shared_edges(0, [0, 1], edges, [FakeRun("A"), FakeRun("B")])
+    assert [r["classification"] for r in kept] == [U] and not excluded
+    assert precision(deepcopy(kept))["denominator"] == 1
+
+
+def test_shared_edge_failing_the_incident_audit_stays_in_a_denominator():
+    edges = {0: rows([U]), 1: rows([C])}
+    runs = [FakeRun("A"), FakeRun("B")]
+    kept, excluded, _ = shared_edges(0, [0, 1], edges, runs, audit_disputed={1})
+    assert len(kept) == 1 and not excluded
+    kept, excluded, _ = shared_edges(0, [0, 1], edges, runs, audit_disputed=set())
+    assert not kept and len(excluded) == 1  # control: no dispute, missing evidence
 
 
 def test_linked_successor_anchoring_a_different_run_is_not_merged(tmp_path):

@@ -17,7 +17,16 @@ from .evidence import (
     rule_steps,
     target_tuple,
 )
-from .linked import combine_claims, combine_processes, combine_roots, cross_conflicts, mark_conflicts
+from .linked import (
+    SOCKET_FIELDS_MISSING,
+    audit_disputes,
+    combine_claims,
+    combine_processes,
+    combine_roots,
+    cross_conflicts,
+    disputes,
+    mark_conflicts,
+)
 from .links import (
     build_links,
     chain_order,
@@ -720,7 +729,7 @@ def compare_network(
     if missing:
         return verdict(
             UNVERIFIABLE,
-            f"Socket comparison lacks independent or reported fields: {', '.join(sorted(missing))}.",
+            f"{SOCKET_FIELDS_MISSING}: {', '.join(sorted(missing))}.",
             [index],
         )
     return verdict(
@@ -850,10 +859,16 @@ def anchor_processes(evidence: Evidence, positions: set[int]) -> set[str]:
 
 
 def shared_edges(
-    index: int, group: list[int], edges_by_run: dict[int, list[dict[str, Any]]], runs: list[Run]
+    index: int,
+    group: list[int],
+    edges_by_run: dict[int, list[dict[str, Any]]],
+    runs: list[Run],
+    audit_disputed: set[int] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
-    """Design §5: drop an edge from run A only if it is UNVERIFIABLE against A and
-    VERIFIED_CORRECT against another supplied run sharing the incident."""
+    """Design §5: drop an edge from run A only if it is UNVERIFIABLE against A for
+    missing evidence alone (not disputed, linked.disputes; `audit_disputed` is the
+    incident's linked.audit_disputes) and VERIFIED_CORRECT against another supplied run
+    sharing the incident. A disputed edge stays in A's denominator (review item 2)."""
     by_other = {
         other: {row["relationship_index"]: row for row in edges_by_run[other]}
         for other in group
@@ -871,7 +886,8 @@ def shared_edges(
             if (match := rows.get(row["relationship_index"])) is not None
             and match["classification"] == CORRECT
         ]
-        if row["classification"] == UNVERIFIABLE and justified:
+        missing_only = row["classification"] == UNVERIFIABLE and not disputes(row, audit_disputed)
+        if missing_only and justified:
             excluded.append(
                 {
                     key: row[key]
@@ -1256,7 +1272,8 @@ def evaluate(
                 if len(group) > 1:
                     shared_with.update(group)
                     kept[key], excluded, found_differ = shared_edges(
-                        index, group, rows_by_key[key], runs
+                        index, group, rows_by_key[key], runs,
+                        audit_disputes(audits[latest_identity[key]]),
                     )
                     differ = differ or found_differ
                     excluded_all += [
@@ -1311,7 +1328,8 @@ def evaluate(
                     [
                         (evidence.incident, mark_conflicts(kept[key], conflicts))
                         for key, evidence in zip(members, member_evidence, strict=True)
-                    ]
+                    ],
+                    {key: audit_disputes(audits[latest_identity[key]]) for key in members},
                 )
                 root, member_roots, root_diagnostics = combine_roots(
                     run,
@@ -1501,7 +1519,10 @@ def evaluate(
         run, part = runs[index], parts[index]
         edges, excluded, differ = part["rows"][key], [], False
         if len(sharing[key]) > 1:
-            edges, excluded, differ = shared_edges(index, sharing[key], rows_by_key[key], runs)
+            edges, excluded, differ = shared_edges(
+                index, sharing[key], rows_by_key[key], runs,
+                audit_disputes(audits[latest_identity[key]]),
+            )
         edge_precision = precision(edges)
         if excluded:
             edge_precision["excluded_edges"] = len(excluded)

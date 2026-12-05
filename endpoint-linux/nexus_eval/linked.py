@@ -250,6 +250,57 @@ def combine_processes(
     return combined
 
 
+# Review item 2. The ONLY edge reasons that mean a member merely lacks evidence for a
+# claim. Any other UNVERIFIABLE row (a contradiction, an ambiguity, a reason_code, an
+# unknown or absent reason) or a row that fails its member's own edge audit disputes
+# the claim: it withholds another member's correct verdict and stays in a shared
+# run's denominator. compare.py builds these exact texts.
+SOCKET_FIELDS_MISSING = "Socket comparison lacks independent or reported fields"
+MISSING_EVIDENCE_REASONS = frozenset(
+    {
+        "Child process was not independently identified.",
+        "Source process was not independently identified.",
+        "Manifest parent PID or reported parent process identity is unavailable.",
+        "No usable file event locates the reported access in time.",
+        "No usable network event locates the reported connection in time.",
+        "No socket observation for this process and time.",
+        "No independent socket observation identifies this occurrence.",
+    }
+)
+# The only edge-audit findings that mean the member merely does not hold the support
+# (it lives in another member). Any other finding on the edge is a dispute.
+MISSING_EVIDENCE_FINDINGS = frozenset({"UNKNOWN_EVIDENCE_ID", "RELATIONSHIP_PROCESS_MISSING"})
+DISPUTED = "MEMBER_DISPUTES_CLAIM"
+
+
+def audit_disputes(audit: dict[str, Any]) -> set[int]:
+    """Relationship indices whose own audit disputes them: a finding on the edge whose
+    code is not in MISSING_EVIDENCE_FINDINGS."""
+    disputed = set()
+    for finding in audit["findings"]:
+        kind, _, rest = finding["location"].partition("/")
+        index = rest.split("/")[0]
+        if kind == "relationships" and index.isdigit():
+            if finding["code"] not in MISSING_EVIDENCE_FINDINGS:
+                disputed.add(int(index))
+    return disputed
+
+
+def disputes(row: dict[str, Any], audit_disputed: set[int] | None) -> bool:
+    """A non-correct edge row that contradicts, rather than merely fails to verify, its
+    claim. `audit_disputed` comes from `audit_disputes` for the row's member (None:
+    no audit known here)."""
+    if row["classification"] == CORRECT:
+        return False
+    if audit_disputed is not None and row["relationship_index"] in audit_disputed:
+        return True
+    reason = row.get("reason", "")
+    missing = reason in MISSING_EVIDENCE_REASONS or (
+        reason.startswith(SOCKET_FIELDS_MISSING + ": ")
+    )
+    return row["classification"] != UNVERIFIABLE or "reason_code" in row or not missing
+
+
 def mark_conflicts(rows: list[dict[str, Any]], conflicts: dict[str, Any]) -> list[dict[str, Any]]:
     """An edge that depends on a conflicting process or event gets no credit."""
     marked = []
@@ -272,21 +323,33 @@ def claim_key(row: dict[str, Any]) -> tuple[Any, ...]:
 
 def combine_claims(
     member_rows: list[tuple[Incident, list[dict[str, Any]]]],
+    audit_disputed: dict[str, set[int]] | None = None,
 ) -> list[dict[str, Any]]:
     """§4 precision: one row per claim (type, from, to), with one combined verdict.
-    Correct plus incorrect is incorrect; a conflicting member makes it unverifiable."""
+    Correct plus incorrect is incorrect; a conflicting member makes it unverifiable; a
+    member that disputes the claim (`disputes`) makes a correct one unverifiable
+    (MEMBER_DISPUTES_CLAIM). `audit_disputed` maps incident_id to that member's
+    `audit_disputes`."""
     claims: dict[tuple[Any, ...], list[tuple[Incident, dict[str, Any]]]] = {}
     for incident, rows in member_rows:
         for row in rows:
             claims.setdefault(claim_key(row), []).append((incident, row))
+    audit = audit_disputed or {}
+    no_reason = "A linked member disputes this claim (no reason given)."
     combined = []
     for position, entries in enumerate(claims.values()):
         rows = [row for _, row in entries]
         verdicts = {row["classification"] for row in rows}
         conflict = any(row.get("reason_code") == CROSS for row in rows)
+        disputing = [
+            row for incident, row in entries
+            if disputes(row, None if audit_disputed is None else audit.get(incident.incident_id))
+        ]
         if INCORRECT in verdicts:
             verdict = INCORRECT
         elif conflict:
+            verdict = UNVERIFIABLE
+        elif CORRECT in verdicts and disputing:
             verdict = UNVERIFIABLE
         elif CORRECT in verdicts:
             verdict = CORRECT
@@ -295,6 +358,8 @@ def combine_claims(
         preferred = [row for row in rows if row["classification"] == verdict]
         if verdict == UNVERIFIABLE and conflict:
             preferred = [row for row in rows if row.get("reason_code") == CROSS]
+        elif verdict == UNVERIFIABLE and CORRECT in verdicts:
+            preferred = disputing
         chosen = (preferred or rows)[0]
         result = {
             "relationship_index": position,
@@ -304,7 +369,7 @@ def combine_claims(
             "basis": chosen["basis"],
             "evidence_event_ids": sorted({e for row in rows for e in row["evidence_event_ids"]}),
             "classification": verdict,
-            "reason": chosen["reason"],
+            "reason": chosen.get("reason", no_reason),
             "manifest_steps": chosen["manifest_steps"] if verdict == chosen["classification"] else [],
             "member_rows": [
                 ref(incident) | {"relationship_index": row["relationship_index"],
@@ -314,6 +379,8 @@ def combine_claims(
         }
         if conflict and verdict == UNVERIFIABLE:
             result["reason_code"] = CROSS
+        elif verdict == UNVERIFIABLE and CORRECT in verdicts:
+            result["reason_code"] = DISPUTED
         if CORRECT in verdicts and INCORRECT in verdicts:
             result["linked_verdicts_differ"] = True
         combined.append(result)
