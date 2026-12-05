@@ -149,6 +149,10 @@ def parse_line(line: str) -> ConntrackEvent | None:
         (orig if seen_src <= 1 else reply).setdefault(k, v)
     if "src" not in orig or "dst" not in orig:
         return None
+    try:
+        ts = _ts(m.group("sec"), m.group("frac"))
+    except (OverflowError, OSError, ValueError):  # timestamp out of range
+        return None
     return ConntrackEvent(
         event=m.group("ev"),
         protocol=m.group("proto").upper(),
@@ -156,7 +160,7 @@ def parse_line(line: str) -> ConntrackEvent | None:
         src_port=_int(orig, "sport") or 0,  # ICMP has no ports
         dst_ip=orig["dst"],
         dst_port=_int(orig, "dport") or 0,
-        ts=_ts(m.group("sec"), m.group("frac")),
+        ts=ts,
         packets_orig=_int(orig, "packets"),
         bytes_orig=_int(orig, "bytes"),
         packets_reply=_int(reply, "packets"),
@@ -172,6 +176,10 @@ def connection_id(ev: ConntrackEvent) -> str:
 
 
 def ingress_interface(src_ip: str, s: RegistrySettings) -> str | None:
+    """Interface the initiator's packets arrived on; None when the gateway itself
+    originated the connection (nothing ingressed)."""
+    if src_ip in s.gateway_ips:
+        return None
     ip = ipaddress.IPv4Address(src_ip)
     for name, net in s.interface_subnets:
         if ip in net:
@@ -283,15 +291,17 @@ def process_lines(engine: Engine, lines: Iterable[str], s: RegistrySettings) -> 
     for line in lines:
         if not line.strip():
             continue
-        ev = parse_line(line)
-        if ev is None:
-            log.debug("unparsed line", extra={"fields": {"line": line.strip()[:200]}})
-            continue
-        try:
+        try:  # one bad line never stops the loop, whether parsing or writing fails
+            ev = parse_line(line)
+            if ev is None:
+                log.debug(
+                    "unparsed line", extra={"fields": {"line": line.strip()[:200]}}
+                )
+                continue
             if handle(engine, ev, s):
                 written += 1
-        except Exception:  # one bad line never stops the loop
-            log.exception("event failed", extra={"fields": {"tuple": _tuple(ev)}})
+        except Exception:
+            log.exception("line failed", extra={"fields": {"line": line.strip()[:200]}})
     return written
 
 

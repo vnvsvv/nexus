@@ -48,6 +48,13 @@ IPV6_NEW = (
     "src=fd00::10 dst=fd00::20 sport=1 dport=2 [UNREPLIED] src=fd00::20 dst=fd00::10 sport=2 dport=1"
 )
 
+GATEWAY_ORIGINATED = (
+    "[1794738614.000000]     [NEW] ipv4     2 udp      17 30 "
+    "src=192.168.10.1 dst=192.168.10.10 sport=123 dport=123 [UNREPLIED] "
+    "src=192.168.10.10 dst=192.168.10.1 sport=123 dport=123"
+)
+TS_OVERFLOW = L1_NEW.replace("1794738606.012345", "99999999999999999999.0")
+
 S = registry.load_registry_settings({})  # lab defaults
 
 
@@ -157,6 +164,47 @@ def test_gateway_ip_means_gateway_internal() -> None:
     conn = registry.new_connection(ev, S)
     assert conn.scope == "gateway-internal"
     assert conn.dst_endpoint_id is None
+
+
+def test_timestamp_overflow_returns_none() -> None:
+    # regression (Anas, PR #22): used to raise OverflowError out of parse_line
+    assert registry.parse_line(TS_OVERFLOW) is None
+
+
+def test_gateway_originated_has_no_ingress_interface() -> None:
+    # regression (Anas, PR #22): was the interface of the gateway's own source IP
+    ev = registry.parse_line(GATEWAY_ORIGINATED)
+    assert ev is not None
+    conn = registry.new_connection(ev, S)
+    assert conn.ingress_interface is None
+    assert conn.scope == "gateway-internal"
+    # traffic *to* the gateway did arrive on an interface
+    to_gw = registry.parse_line(DNS_TO_GATEWAY)
+    assert to_gw is not None
+    assert registry.new_connection(to_gw, S).ingress_interface == "ens-lin"
+
+
+def test_parse_failure_does_not_stop_the_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # regression (Anas, PR #22): parse_line was outside the per-line guard
+    real = registry.parse_line
+
+    def flaky(line: str) -> registry.ConntrackEvent | None:
+        if "boom" in line:
+            raise ValueError("unexpected parser failure")
+        return real(line)
+
+    handled: list[str] = []
+    monkeypatch.setattr(registry, "parse_line", flaky)
+    monkeypatch.setattr(
+        registry, "handle", lambda _e, ev, _s: handled.append(ev.protocol) or "id"
+    )
+    n = registry.process_lines(
+        None, [L1_NEW, "boom", TS_OVERFLOW, UDP_NEW], S  # type: ignore[arg-type]
+    )
+    assert n == 2
+    assert handled == ["TCP", "UDP"]
 
 
 def test_connection_id_is_stable_and_time_sensitive() -> None:
@@ -308,6 +356,14 @@ def test_db_bad_line_does_not_stop_the_loop(engine: Engine) -> None:
     n = registry.process_lines(engine, ["garbage", IPV6_NEW, L1_NEW, ICMP_NEW], S)
     assert n == 2
     assert {r["protocol"] for r in _rows(engine)} == {"TCP", "ICMP"}
+
+
+@requires_db
+def test_db_overflow_timestamp_between_good_lines(engine: Engine) -> None:
+    n = registry.process_lines(engine, [L1_NEW, TS_OVERFLOW, L1_DESTROY], S)
+    assert n == 2
+    [row] = _rows(engine)
+    assert row["state"] == "closed"
 
 
 @requires_db
