@@ -2,7 +2,8 @@
 
 The 11 tables of docs/02-CORRELATION.md section 6, plus the server-only columns needed
 by the contract models (marked "ADD" below), the two composite indexes on
-gateway_connections, get_engine() and create_all().
+gateway_connections, the two server-only session tables (analysts, analyst_sessions;
+R3c), get_engine() and create_all().
 """
 
 from __future__ import annotations
@@ -262,6 +263,41 @@ response_results = Table(
     Column("status", Text),
     Column("detail", JSONB),
     Column("executor", Text, nullable=False),  # ADD: response_result.schema.json
+)
+
+# Server-only tables for the browser session layer (R3c). Not contract objects: the
+# dashboard logs in with a cookie, endpoint agents keep their bearer tokens.
+analysts = Table(
+    "analysts",
+    metadata,
+    Column("analyst_id", BigInteger, Identity(), primary_key=True),
+    Column("username", Text, nullable=False, unique=True),
+    Column("password_hash", Text, nullable=False),
+    Column("role", Text, nullable=False),
+    Column("disabled", Boolean, nullable=False, server_default=text("false")),
+    Column("failed_logins", Integer, nullable=False, server_default=text("0")),
+    Column("locked_until_utc", TS, nullable=True),
+    Column("created_utc", TS, nullable=False),
+    Column("password_changed_utc", TS, nullable=False),
+    CheckConstraint("role IN ('viewer', 'responder')", name="ck_analysts_role"),
+)
+
+analyst_sessions = Table(
+    "analyst_sessions",
+    metadata,
+    Column("session_hash", Text, primary_key=True),  # sha256 of the cookie value
+    Column(
+        "analyst_id",
+        BigInteger,
+        ForeignKey("analysts.analyst_id"),
+        nullable=False,
+        index=True,
+    ),
+    Column("csrf_token", Text, nullable=False),
+    Column("created_utc", TS, nullable=False),
+    Column("last_seen_utc", TS, nullable=False),
+    Column("expires_utc", TS, nullable=False),
+    Column("revoked_utc", TS, nullable=True),
 )
 
 

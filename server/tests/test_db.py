@@ -23,14 +23,19 @@ EXPECTED_PK = {
     "response_commands": ["command_id"],
     "response_results": ["command_id"],
 }
+# Server-only tables of the browser session layer (R3c), not part of §6.
+SESSION_PK = {
+    "analysts": ["analyst_id"],
+    "analyst_sessions": ["session_hash"],
+}
 
 
 # ---------- no database needed ----------
 def test_all_eleven_tables_exist() -> None:
-    assert set(db.metadata.tables) == set(EXPECTED_PK)
+    assert set(db.metadata.tables) == set(EXPECTED_PK) | set(SESSION_PK)
 
 
-@pytest.mark.parametrize("table,pk", sorted(EXPECTED_PK.items()))
+@pytest.mark.parametrize("table,pk", sorted({**EXPECTED_PK, **SESSION_PK}.items()))
 def test_primary_keys(table: str, pk: list[str]) -> None:
     assert [c.name for c in db.metadata.tables[table].primary_key.columns] == pk
 
