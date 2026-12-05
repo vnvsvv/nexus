@@ -579,3 +579,81 @@ def test_heartbeat_unstorable_values_are_400(
             select(db.endpoints).where(db.endpoints.c.endpoint_id == "linux-vm-01")
         ).one()
     assert row.last_heartbeat_utc is None and row.clock_offset_ms is None
+
+
+# ---------- review N4: process ids stay in the endpoint's namespace ----------
+def _set(doc: dict, path: str, value: Any) -> None:
+    node: Any = doc
+    *parents, leaf = path.split("/")
+    for p in parents:
+        node = node[int(p)] if p.isdigit() else node[p]
+    node[leaf] = value
+
+
+@requires_db
+@pytest.mark.parametrize(
+    "path",
+    [
+        "root_process_instance_id",
+        "process_nodes/0/process_instance_id",
+        "process_nodes/1/parent_process_instance_id",
+        "evidence/0/event/process_instance_id",
+        "connections/0/process_instance_id",
+    ],
+)
+def test_foreign_process_ids_are_400(client, engine, path: str) -> None:
+    doc = _incident()
+    _set(doc, path, "windows-vm-01:proc-1")
+    r = client.post(INC, json=doc, headers=_h(LIN_TOKEN))
+    assert r.status_code == 400, r.text
+    assert any(d.startswith(path) for d in r.json()["details"])
+    assert _state(engine) == ([], [])
+
+
+@requires_db
+def test_free_form_process_references_are_not_checked(client) -> None:
+    doc = _incident()
+    doc["evidence"][0]["event"]["attributes"] = {
+        "process_instance_id": "windows-vm-01:x"
+    }
+    assert (
+        client.post(INC, json=doc, headers=_h(LIN_TOKEN)).json()["status"] == "stored"
+    )
+
+
+# ---------- review N2: a 500 never logs document content ----------
+def test_get_engine_hides_parameters() -> None:
+    assert db.get_engine(
+        "postgresql+psycopg://nobody@127.0.0.1:1/never_used"
+    ).hide_parameters
+
+
+@requires_db
+def test_500_log_has_no_document_content(client, monkeypatch, caplog) -> None:
+    import psycopg.errors
+    from sqlalchemy.exc import OperationalError
+
+    import server.api as api_mod
+
+    sentinel = "N2-SENTINEL-7f3a"
+    orig = psycopg.errors.LockNotAvailable(
+        f'CONTEXT: JSON data, line 1: "title": "{sentinel}"'
+    )
+
+    def boom(*_a: Any, **_k: Any) -> str:
+        raise OperationalError("INSERT ...", {"document": {"title": sentinel}}, orig)
+
+    monkeypatch.setattr(api_mod, "_store_incident", boom)
+    doc = _incident()
+    doc["title"] = sentinel
+    caplog.set_level("ERROR", logger="nexus.api")
+    c = TestClient(client.app, raise_server_exceptions=False)
+    r = c.post(INC, json=doc, headers=_h(LIN_TOKEN))
+    assert r.status_code == 500 and r.json() == {"error": "internal error"}
+    records = [rec for rec in caplog.records if rec.name == "nexus.api"]
+    assert records and records[-1].fields["error_class"] == "OperationalError"
+    assert records[-1].fields["cause_class"] == "LockNotAvailable"
+    from server.config import _JsonFormatter
+
+    text = "\n".join(_JsonFormatter().format(rec) for rec in records)
+    assert sentinel not in text and sentinel not in caplog.text

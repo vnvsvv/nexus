@@ -140,7 +140,19 @@ def create_app(
     def _internal_error(_: Request, exc: Exception) -> JSONResponse:
         # Never echo database errors (they can quote the document). Transient DB failures
         # stay 5xx so agents retry them.
-        log.error("unhandled error", exc_info=exc)
+        # Log only the exception class and SQLSTATE: SQLAlchemy parameters and psycopg
+        # DETAIL/CONTEXT can quote the document (review N2).
+        orig = getattr(exc, "orig", None)
+        log.error(
+            "unhandled error",
+            extra={
+                "fields": {
+                    "error_class": type(exc).__name__,
+                    "cause_class": type(orig).__name__ if orig is not None else None,
+                    "sqlstate": getattr(orig, "sqlstate", None),
+                }
+            },
+        )
         return JSONResponse(status_code=500, content={"error": "internal error"})
 
     @app.exception_handler(RequestValidationError)

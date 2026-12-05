@@ -8,7 +8,8 @@ still refuse, because storing them would either fail in PostgreSQL (500) or keep
 - ids longer than MAX_ID_LEN;
 - incident_version outside PostgreSQL `integer`;
 - connection IPs that are not plain IPv4/IPv6 addresses, and duplicate connection_ids;
-- an `endpoint_id` anywhere in the document that is not the incident's endpoint.
+- an `endpoint_id` anywhere in the document that is not the incident's endpoint, and a
+  process_instance_id outside its namespace (`<endpoint_id>:...`, docs/02-CORRELATION.md section 1).
 
 Every problem is reported as a path plus a reason. Values are never echoed back.
 """
@@ -122,4 +123,38 @@ def check_incident(doc: dict[str, Any]) -> list[str]:
                 f"connections/{i}/connection_id: duplicate within the incident"
             )
         seen.add(cid)
+    errors.extend(_process_id_namespace(doc))
     return errors
+
+
+def _process_id_namespace(doc: dict[str, Any]) -> list[str]:
+    """Every process id the endpoint reports must be in its own namespace (review N4).
+
+    Checked: root_process_instance_id, process_nodes[].process_instance_id and
+    parent_process_instance_id, evidence[].event.process_instance_id and
+    parent_process_instance_id, connections[].process_instance_id. Free-form fields
+    (relationships[].to, related_incident_ids, event attributes) are left alone.
+    """
+    endpoint_id = doc.get("endpoint_id")
+    if not isinstance(endpoint_id, str):
+        return []
+    prefix = f"{endpoint_id}:"
+    found: list[tuple[str, Any]] = [
+        ("root_process_instance_id", doc.get("root_process_instance_id"))
+    ]
+    for i, node in enumerate(doc.get("process_nodes") or []):
+        for f in ("process_instance_id", "parent_process_instance_id"):
+            found.append((f"process_nodes/{i}/{f}", node.get(f)))
+    for i, item in enumerate(doc.get("evidence") or []):
+        event = item.get("event") or {}
+        for f in ("process_instance_id", "parent_process_instance_id"):
+            found.append((f"evidence/{i}/event/{f}", event.get(f)))
+    for i, conn in enumerate(doc.get("connections") or []):
+        found.append(
+            (f"connections/{i}/process_instance_id", conn.get("process_instance_id"))
+        )
+    return [
+        f"{path}: must start with '<endpoint_id>:'"
+        for path, value in found
+        if isinstance(value, str) and not value.startswith(prefix)
+    ]
