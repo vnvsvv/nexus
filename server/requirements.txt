@@ -11,3 +11,6 @@ rfc3339-validator==0.1.4
 # R6: Bashar's nexus_ml with its pinned inference extra (scikit-learn==1.6.1, joblib==1.6.0).
 # The path is relative to the repository root, where both README and CI run pip.
 ./ml[inference]
+# R6 V2: flow capture (gateway) and pcap writing (tests only).
+nfstream==6.6.0
+scapy==2.8.0
