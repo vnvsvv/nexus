@@ -28,9 +28,12 @@ from .records import RecordFile, SuppressionRecord
 SCENARIO_RULES = {"L1": "NX-LIN-001", **SINGLE_PROCESS_SCENARIOS}
 
 # How far a record got towards tying a run. Higher is further.
-NO_RECORD, NOT_IN_INCIDENT, VERSION_LACKS_EVIDENCE, NOT_TIED, TIED = range(5)
+NO_RECORD, NOT_IN_INCIDENT, NAMED_VERSION_NOT_SUPPLIED, VERSION_LACKS_EVIDENCE, NOT_TIED, TIED = (
+    range(6)
+)
 REASONS = {
     NOT_IN_INCIDENT: "RECORD_NOT_IN_INCIDENT",
+    NAMED_VERSION_NOT_SUPPLIED: "RECORD_NAMED_VERSION_NOT_SUPPLIED",
     VERSION_LACKS_EVIDENCE: "RECORD_VERSION_LACKS_EVIDENCE",
     NOT_TIED: "RECORD_NOT_TIED",
 }
@@ -43,7 +46,7 @@ STRICT_LABEL = "recommended official (pending team confirmation)"
 class Placement:
     """C2's result for one record: the version checked and the roles of its bound events."""
 
-    level: int  # NOT_IN_INCIDENT or VERSION_LACKS_EVIDENCE on failure, TIED when it holds
+    level: int  # a failure level below TIED, or TIED when it holds
     version: Version | None = None
     context_steps: list[str] = field(default_factory=list)
     reused_steps: list[str] = field(default_factory=list)
@@ -51,7 +54,12 @@ class Placement:
 
 
 def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placement:
-    """C1 disposition and C2 (design §6, rev 5 'The named version')."""
+    """C1 disposition and C2 (design §6, rev 5 'The named version').
+
+    Under A4b-B a later version can drop context an earlier one held (`_merge` re-ranks
+    the context pool), so when the named version is not supplied a later version may
+    still tie the record, but its failure is NAMED_VERSION_NOT_SUPPLIED, not the
+    record's absence. That placement keeps the checked version."""
     if record.disposition != "added_as_context":
         return Placement(NOT_IN_INCIDENT)
     versions = groups.get(record.incident_id or "", [])
@@ -62,7 +70,9 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
     if named:
         version, failure = named[0], VERSION_LACKS_EVIDENCE
     elif later:
-        version, failure = later[-1], NOT_IN_INCIDENT
+        version, failure = later[-1], NAMED_VERSION_NOT_SUPPLIED
+    elif versions:
+        return Placement(NAMED_VERSION_NOT_SUPPLIED)  # only older versions supplied
     else:
         return Placement(NOT_IN_INCIDENT)
     incident = version.incident
@@ -78,16 +88,16 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
     for step, ref in sorted(record.bindings.items()):
         # Copies are exact (§2.1, decision D): same event_id and identical content.
         if published.get(ref) != {canonical(record.bound_events[step])} or len(roles[ref]) != 1:
-            return Placement(failure)
+            return Placement(failure, version)
         (role,) = roles[ref]
         if role == "context" and ref not in bound:
             placement.context_steps.append(step)
         elif role == "matched" and ref in bound:
             placement.reused_steps.append(step)
         else:
-            return Placement(failure)
+            return Placement(failure, version)
     if not placement.context_steps:
-        return Placement(NOT_IN_INCIDENT)
+        return Placement(NOT_IN_INCIDENT if named else failure, version)
     placement.view = record_view(record, version, placement.context_steps)
     return placement
 
@@ -186,6 +196,14 @@ def context_present(run: Run, evidence: list[Evidence]) -> bool:
         ):
             return True
     return False
+
+
+def holds_run_process(run: Run, version: Version | None) -> bool:
+    """The version holds a process verified for the run (node or event)."""
+    if version is None:
+        return False
+    rows = match_processes(run, Evidence(version.incident))
+    return any(row["classification"] == "VERIFIED" for row in rows)
 
 
 def possible_repeat_reason(records: RecordFile | None, levels: list[int]) -> str:
@@ -350,7 +368,16 @@ def apply_context_records(
     for index, count in resolution.own_repeats.items():
         results[index]["own_repeat_records"] = count
     for index, (run, row) in enumerate(zip(runs, results, strict=True)):
-        if row["status"] in UNRESOLVED and context_present(run, latest):
+        if row["status"] not in UNRESOLVED:
+            continue
+        # A record naming an unsupplied version flags the run even when the later version
+        # dropped its context events, if that version still holds the run's process.
+        unsupplied = any(
+            row_levels[index] == NAMED_VERSION_NOT_SUPPLIED
+            and holds_run_process(run, placements[p].version)
+            for p, row_levels in enumerate(levels)
+        )
+        if unsupplied or context_present(run, latest):
             row["diagnostics"].append("POSSIBLE_CONTEXT_REPEAT")
             row["possible_context_repeat_reason"] = possible_repeat_reason(
                 records, [row_levels[index] for row_levels in levels]

@@ -361,7 +361,9 @@ failures).
 1. names its endpoint, OS and scenario rule, with disposition `added_as_context` (C1);
 2. names a supplied incident version holding every bound event, as an exact copy, with
    at least one in the `context` role (C2). That version is the named one if supplied,
-   otherwise the latest later one.
+   otherwise the latest later one. Under A4b-B a later version can drop context an
+   earlier one held, so a failure on a later version is reported as
+   `RECORD_NAMED_VERSION_NOT_SUPPLIED`, not as the record's absence.
 3. passes today's binding checks (type, predicates, lineage, witness set) as one more
    rule match, and the run's association test on its **context** events alone (C3);
 
@@ -396,12 +398,16 @@ run stays `UNVERIFIABLE` in the detected run's precision.
 
 **`POSSIBLE_CONTEXT_REPEAT`.** An unassociated or missing run whose verified process
 has `context` evidence in a supplied incident keeps its status and gets this
-diagnostic, with `possible_context_repeat_reason`:
+diagnostic, with `possible_context_repeat_reason`. So does such a run when a record
+naming an unsupplied version was checked on a later version that still holds the run's
+process (its context events may have been dropped). The reasons:
 - `RECORDS_NOT_SUPPLIED`;
 - `NO_SUPPRESSION_RECORD` (a complete file with no record for that rule and endpoint);
 - `RECORDS_INCOMPLETE`;
 - otherwise the furthest condition any such record reached: `RECORD_NOT_IN_INCIDENT`,
-  then `RECORD_VERSION_LACKS_EVIDENCE`, then `RECORD_NOT_TIED`.
+  then `RECORD_NAMED_VERSION_NOT_SUPPLIED` (the record's incident is supplied, its
+  named version is not, and no later version ties it), then
+  `RECORD_VERSION_LACKS_EVIDENCE`, then `RECORD_NOT_TIED`.
 
 The ordering rule is **provisional** and names the reason only, never a status or
 metric.

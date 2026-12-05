@@ -5,8 +5,10 @@ events, then edited in memory, and hand-written suppression records. Core's reco
 does not exist yet, so no record here came from Core.
 """
 
+import gzip
 import json
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 from nexus_eval.__main__ import main
@@ -272,6 +274,116 @@ def test_record_naming_an_unsupplied_version_is_checked_on_a_later_one(tmp_path,
     _, r2 = runs(compare(tmp_path, [later], [m1, m2], lines))
     assert r2["status"] == "CONTEXT_ONLY"
     assert r2["context_tie"][0]["checked_version"] == 2
+
+
+def without_events(incident, *event_types, of="m7-2"):
+    """SYNTHETIC: `incident` with run `of`'s events of these types dropped, as an A4b-B
+    later version can drop context an earlier version held (PR #25 review N2)."""
+    result = deepcopy(incident)
+    result["evidence"] = [
+        item
+        for item in result["evidence"]
+        if not (
+            item["event"]["process_instance_id"] == f"{ENDPOINT}:{of}"
+            and item["event"]["event_type"] in event_types
+        )
+    ]
+    return result
+
+
+def test_unsupplied_named_version_is_not_blamed_on_a_later_version(tmp_path, case):
+    """Review item 4: v1 (named) is not supplied; v2 kept R2's start but dropped its
+    connect. The record is not shown absent from the incident: its version is missing."""
+    host, second, m1, m2 = case
+    later = without_events(host, "network_connect") | {"incident_version": 2}
+    lines = [record(second, host, version=1), summary(1)]
+    _, r2 = runs(compare(tmp_path, [later], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["diagnostics"] == ["INSUFFICIENT_RUN_ASSOCIATION", "POSSIBLE_CONTEXT_REPEAT"]
+    assert r2["possible_context_repeat_reason"] == "RECORD_NAMED_VERSION_NOT_SUPPLIED"
+
+
+def test_unsupplied_named_version_is_reported_when_the_later_one_kept_only_the_node(tmp_path, case):
+    """Review item 4: v2 dropped all R2's events (its process node stays). The record still
+    names R2's incident, so the row says so instead of carrying no diagnostic at all."""
+    host, second, m1, m2 = case
+    later = without_events(host, "network_connect", "process_start") | {"incident_version": 2}
+    assert not [i for i in later["evidence"] if i["event"]["process_instance_id"].endswith("m7-2")]
+    lines = [record(second, host, version=1), summary(1)]
+    _, r2 = runs(compare(tmp_path, [later], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["diagnostics"] == ["INSUFFICIENT_RUN_ASSOCIATION", "POSSIBLE_CONTEXT_REPEAT"]
+    assert r2["possible_context_repeat_reason"] == "RECORD_NAMED_VERSION_NOT_SUPPLIED"
+
+
+def test_unsupplied_named_version_with_only_older_versions_supplied(tmp_path, case):
+    """The record names v2; only v1, which predates the context, is supplied."""
+    from nexus_eval.context import NAMED_VERSION_NOT_SUPPLIED, place
+    from nexus_eval.inputs import load_incidents
+    from nexus_eval.records import SuppressionRecord
+
+    host, second, m1, m2 = case
+    path = tmp_path / "one.json"
+    path.write_text(json.dumps([host]))
+    _, groups = load_incidents(path)
+    raw = json.loads(json.dumps(record(second, host, version=2)))
+    value = SuppressionRecord.model_validate(raw)
+    assert place(value, groups).level == NAMED_VERSION_NOT_SUPPLIED
+
+
+def test_unsupplied_named_version_needs_a_verified_process_of_the_run(tmp_path, case):
+    """Control: a record that names an unsupplied version flags only a run whose process
+    the checked version holds. R3 is not in the incident at all: no diagnostic."""
+    host, second, m1, m2 = case
+    _, m3 = l2_run(3)
+    later = without_events(host, "network_connect", "process_start") | {"incident_version": 2}
+    lines = [record(second, host, version=1), summary(1)]
+    rows = by_manifest(compare(tmp_path, [later], [m1, m2, m3], lines))
+    assert rows["2.json"]["status"] == "MISSING_INCIDENT"
+    assert "POSSIBLE_CONTEXT_REPEAT" not in rows["2.json"]["diagnostics"]
+    assert rows["1.json"]["possible_context_repeat_reason"] == "RECORD_NAMED_VERSION_NOT_SUPPLIED"
+
+
+EVICTION = Path(__file__).parent / "data/eval/a4b-context-eviction"
+
+
+def eviction_fixture():
+    """SYNTHETIC events through PR #25's A4b-B builder (31adeb0); see the fixture README."""
+    incidents = json.loads(gzip.decompress((EVICTION / "incidents.json.gz").read_bytes()))
+    manifests = [json.loads((EVICTION / f"manifests/{n}.json").read_text()) for n in (0, 1)]
+    lines = (EVICTION / "records.jsonl").read_text().splitlines()
+    return incidents, manifests, lines
+
+
+def test_real_builder_context_eviction_fixture_shape():
+    incidents, _, lines = eviction_fixture()
+    p2 = f"{ENDPOINT}:p2"
+    held = [
+        sum(item["event"]["process_instance_id"] == p2 for item in v["evidence"]) for v in incidents
+    ]
+    assert [v["incident_version"] for v in incidents] == [1, 2]
+    assert held == [2, 0]  # v1 holds R2's start and connect as context; v2 evicted both
+    assert any(node["process_instance_id"] == p2 for node in incidents[1]["process_nodes"])
+    assert json.loads(lines[0])["incident_version"] == 1
+
+
+@pytest.mark.parametrize(
+    "supplied,status,reason",
+    [
+        ("all", "CONTEXT_ONLY", None),
+        ("latest", "UNASSOCIATED", "RECORD_NAMED_VERSION_NOT_SUPPLIED"),
+    ],
+)
+def test_real_builder_context_eviction(tmp_path, supplied, status, reason):
+    """Review item 4 on real A4b-B output: with v1 supplied the record ties R2; with only
+    v2, which evicted R2's context, the row names the unsupplied version."""
+    incidents, manifests, lines = eviction_fixture()
+    if supplied == "latest":
+        incidents = incidents[-1:]
+    rows = by_manifest(compare(tmp_path, incidents, manifests, lines))
+    assert rows["1.json"]["status"] == status
+    assert rows["1.json"].get("possible_context_repeat_reason") == reason
+    assert rows["0.json"]["status"] == "EVALUATED"
 
 
 def test_record_with_only_pid_and_executable_is_not_tied(tmp_path, case):
