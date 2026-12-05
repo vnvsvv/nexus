@@ -1,9 +1,8 @@
-"""Rule engine (task A3a, and A3b phase 1: sequence rules).
+"""Rule engine (task A3a, and A3b: sequence and threshold rules).
 
 Implemented: construction, startup policy, deterministic indexes, validated limits, the safeguards every event passes
-through, evaluation of ``kind: single`` and ``kind: sequence`` rules, root selection and bounded suppression. NOT
-implemented yet (A3b phase 2): threshold rules. An event that only threshold steps listen to is accepted and counted
-but produces no detection.
+through, evaluation of ``kind: single``, ``kind: sequence`` and ``kind: threshold`` rules (``scope: process`` only),
+root selection and bounded suppression.
 
 Calling contract (one engine per endpoint, single-threaded)
     for event in adapter:
@@ -26,7 +25,11 @@ Startup policy (``strict``)
     ``engine.disabled_rules``, logged at ERROR and counted. Strict (the live agent, A8): any disabled rule, any rule
     the loader rejected (``RuleSet.errors``) or an empty rule set raises ``RuleEngineError``. Coverage is never
     reduced silently. A rule set whose sequence steps need more candidate slots than
-    ``limits.max_total_candidate_events`` is a configuration error and raises in both modes.
+    ``limits.max_total_candidate_events`` is a configuration error and raises in both modes. A threshold rule is also
+    disabled when its ``scope`` is ``lineage(N)`` (no agreed meaning yet), when ``group_by`` equals ``distinct_field``
+    with ``min_distinct > 1`` (it could never fire), when ``min_distinct + 1`` exceeds ``max_threshold_bindings`` (a
+    match could not prove itself), or when ``max_witnesses_per_value`` is below what its window and
+    ``threshold_lateness_seconds`` need (see "Threshold rules").
 
 Endpoint isolation
     An engine serves one endpoint and one OS. A8 MUST pass ``endpoint_id=`` in a live deployment; only tests and
@@ -115,6 +118,61 @@ Sequence rules (bounded candidates, bounded search)
     one evaluation is registered once, independently, so one event may yield a new match for one root and a repeat for
     another, and a repeat of root A never suppresses root B.
 
+Threshold rules (bounded, thinned witness sets)
+    Counting. An accepted event of the rule's OS and event type that satisfies ``threshold.where`` (and is not a seeded
+    placeholder start) is counted under the key ``(rule, process_instance_id, group)``: ``scope: process`` counts per
+    process INSTANCE, so two processes that reuse a PID are never mixed. ``distinct_field`` and ``group_by`` values are
+    compared like ``equals``: IP fields as addresses, Windows strings case-folded with ``\\`` as ``/``, Linux strings
+    exactly, numbers by value (1 and 1.0 are one value), booleans apart from numbers. A missing value is not counted
+    (not a loss); a present value that cannot be compared (a container, a non-finite number, an unparsable address) is
+    not counted and ``threshold_values_unusable`` counts it. Values are kept exactly, never hashed into buckets.
+    Witnesses. Each value keeps a short time-sorted list of real events (``(timestamp, arrival)`` order). After an
+    insert, a MIDDLE witness whose two neighbours are at most ``window_seconds`` apart is removed ("thinning"). That is
+    exact for window membership in any arrival order: an inclusive window that holds the removed witness holds one of its
+    neighbours. The first and the latest witness of a value always survive thinning. A redelivered event id that is
+    still a witness adds nothing.
+    Detection. After the insert, the engine takes every inclusive window ``[x - W, x]`` that contains the event
+    (``t <= x <= t + W``), finds the largest number of values with a witness inside, and reports a detection when it
+    reaches ``min_distinct``. So a late event that completes a past window is found, and so is a new event whose window
+    runs ahead of it. Among windows with the same count the LATEST is used. Evidence: for every value present in that
+    window its latest retained witness inside it, plus the triggering event (always bound, even when it is an older repeat
+    of a value), in ``(timestamp, arrival)`` order and named ``hit_001``, ``hit_002``, ... Every bound event is real, of
+    one counting key, within one window. ``distinct_count`` is the window's count, ``counted_process_id`` the
+    counting process, and the root is selected from it as below (reported, never used as the counting key).
+    ``matched_at`` is the latest bound event's time. Above ``max_threshold_bindings`` the trigger and the most recent
+    witnesses are kept (``threshold_bindings_truncated``); startup guarantees ``min_distinct + 1 <= max_threshold_bindings``
+    so the kept events still prove the threshold. Threshold suppression is per ``(rule, counting process)`` (RULE-FORMAT:
+    one detection per process; another destination group of the same process is a repeat, a sibling process is not).
+    Time and capacity. The watermark M is the newest accepted event time (live mode: the earlier of that and the clock,
+    so a future-dated event cannot move it). Completeness is guaranteed for events within ``threshold_lateness_seconds``
+    (L) of M; ``threshold_events_late`` (more than L before M) and ``threshold_events_ahead`` (more than L after it, live
+    only) count the others, which are still evaluated on a best-effort basis. Every witness such an event can need lies
+    in ``[M - L - W, M + L]``, a span of ``2L + W`` that a thinned list fills with at most ``2 * ceil((2L + W) / W)``
+    witnesses, plus one for the insert; a rule needing more than ``max_witnesses_per_value`` is disabled at startup
+    (``threshold_witness_capacity``; 5 for the shipped 10 s windows and L = 2 s). Above ``max_witnesses_per_value`` the
+    oldest witness of the value goes; a new value above ``max_values_per_key`` removes the value whose latest witness is
+    oldest; a new key above ``max_threshold_keys`` removes the least recently updated key that is dead, else the least
+    recently updated key. Each removal is ``*_expired`` when what goes is older than ``M - L - W`` (no supported event
+    can need it) and ``*_evicted`` otherwise (a possible loss, with a rate-limited warning). Within the assumption (every
+    event within L of M) and with no ``*_evicted`` count, no detection is lost.
+    Value evictions, exactly. Let k = ceil((W + 2L) / W) (2 for the shipped rules). Assume (1) every event so far was
+    within L of the watermark at its arrival (``threshold_events_late`` and ``_ahead`` are 0), (2) the live clock never
+    goes back, and (3) ``max_values_per_key >= k * (min_distinct - 1) + 1`` (29 for min_distinct 15; the default is 32).
+    Then a ``threshold_values_evicted`` removal happens only while the key already has a window at the threshold whose
+    detection was reported (as a match or a repeat), and any detection it costs ends within 2 * (W + L) of that report.
+    Proof: the victim has the oldest latest witness and is not dead, so every value's latest witness lies in
+    [M - L - W, M + L], a span covered by k windows; one of them holds at least min_distinct values. The last of those
+    witnesses to arrive was evaluated with all of them present (an event retained now was retained since its arrival),
+    so that window was detected then, no earlier than M - L - W. A detection that needs the victim ends by M + L + W.
+    So (4) when also ``incident_window_seconds >= 2 * (W + L)`` (24 s; the shipped rules use 120 s) and the
+    ``(rule, process)`` suppression entry is retained (no ``suppression_evicted``), the cost is repeat evidence only,
+    never a first detection. Without these conditions it is a possible loss of detection coverage: counted and logged,
+    not recovered. ``test_engine_threshold.py`` checks the claim against an all-events oracle and shows a loss below
+    the value bound.
+    ``distinct_count`` is the count of the reported window. It can differ from the number of bindings even in a new
+    match: the trigger is bound in addition when thinning represents its value by another witness, and truncation
+    keeps fewer bindings than values.
+
 Root selection (never decides whether a rule matches)
     From the process of the matching event (for a sequence, of its earliest bound event), follow the OBSERVED
     parent links up to ``context.max_ancestors`` generations, by ``process_instance_id`` only. The climb stops before
@@ -145,15 +203,20 @@ Suppression (sliding window, bounded)
 Memory (counts, not bytes)
     Every runtime structure is bounded by an ``EngineLimits`` field, per key and globally, and starts empty:
     nothing is preallocated. ``EngineLimits`` and ``RuleEngine.state_bounds()`` state *item counts* that the
-    implementation must enforce. They are not byte guarantees; byte costs will be measured before being quoted.
+    implementation must enforce. They are not byte guarantees. Every threshold witness and sequence candidate holds a
+    whole ``HostEvent``; a synthetic measurement put a threshold witness at about 2.6 KiB, so the default threshold bound
+    (256 x 32 x 5 = 40,960 witnesses) is about 100 MiB (README, "Threshold rules"). That is threshold state alone: the
+    graph, sequence and other agent memory must be measured together during A8 integration.
 
 Time
     No wall clock is read unless a ``clock`` is supplied (live mode), so replay is deterministic. With a clock, an
     event more than ``max_future_skew_seconds`` ahead of it is ignored and counted.
 
 Rules the later steps must keep (approved A3 decisions)
-    * Threshold evidence is always a valid witness inside the active sliding window: each live value is represented
-      by its LATEST in-window event, never by an earlier occurrence that has expired because the value reappeared.
+    * Threshold evidence is always a valid witness inside the reported window: each counted value is represented by its
+      latest RETAINED event inside that window, never by an occurrence outside it, and the triggering event is always
+      bound. (With in-order delivery that is the value's latest event; thinning only removes events between two kept
+      ones that cover the same windows.)
     * A new detection (``EngineMatch``), a repeat of an active ``(rule, root)`` (``SuppressedMatch``) and any other
       event of an open incident are three different things: A4 extends incident evidence from the second without
       creating a second rule match.
@@ -164,7 +227,9 @@ Rules the later steps must keep (approved A3 decisions)
 """
 from __future__ import annotations
 
+import bisect
 import logging
+import math
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, fields
@@ -176,7 +241,7 @@ from nexus_contracts import HostEvent
 from nexus_contracts import RuleMatch as ContractRuleMatch
 
 from .graph import ProcessGraph, format_utc, parse_utc
-from .predicates import RegexBackend, evaluate_where, has_regex
+from .predicates import _IP_FIELDS, RegexBackend, _fold, _ip, evaluate_where, get_field, has_regex
 from .rules import Lineage, Rule, RuleError, RuleSet, Step
 
 log = logging.getLogger(__name__)
@@ -227,14 +292,17 @@ _LIMITS: Final = {
     "max_search_candidates": (64, 1, 10_000),             # sequence search: candidates tried per step and anchor
     "max_search_nodes": (2_000, 1, 1_000_000),            # sequence search: nodes explored per anchor
     "max_total_candidate_events": (50_000, 1, 5_000_000),  # sequence state: all steps of all rules together
-    "max_threshold_keys": (1_024, 1, 1_000_000),          # threshold state: (rule, counting root, group) keys
-    "max_values_per_key": (128, 1, 100_000),              # threshold state: distinct values kept per key
+    "max_threshold_keys": (256, 1, 1_000_000),            # threshold state: (rule, counting process, group) keys
+    "max_values_per_key": (32, 1, 100_000),               # threshold state: distinct values kept per key
     "max_threshold_bindings": (200, 1, 200),              # evidence references per match (Incident.evidence is capped at 200)
     "max_suppression_entries": (4_096, 1, 1_000_000),     # suppression state: (rule, root) entries
     "max_seen_events": (50_000, 1, 10_000_000),           # duplicate tracking horizon (best effort, not lifetime)
     "max_future_skew_seconds": (300, 0, 86_400),          # live mode: how far ahead of the clock an event may be
+    "threshold_lateness_seconds": (2, 0, 60),             # threshold completeness: how far from the watermark an event may be
+    "max_witnesses_per_value": (5, 1, 1_000),             # threshold state: witness events kept per distinct value
 }
 _MAX_THRESHOLD_RECORDS: Final = 5_000_000                 # max_threshold_keys * max_values_per_key
+_MAX_THRESHOLD_WITNESSES: Final = 25_000_000              # max_threshold_keys * max_values_per_key * max_witnesses_per_value
 
 
 @dataclass(frozen=True)
@@ -245,12 +313,16 @@ class EngineLimits:
     max_search_candidates: int = 64
     max_search_nodes: int = 2_000
     max_total_candidate_events: int = 50_000
-    max_threshold_keys: int = 1_024
-    max_values_per_key: int = 128
+    # 256 x 32 x 5 = 40,960 threshold witnesses at most, about 100 MiB of retained events (README, "Threshold rules").
+    max_threshold_keys: int = 256
+    max_values_per_key: int = 32
     max_threshold_bindings: int = 200
     max_suppression_entries: int = 4_096
     max_seen_events: int = 50_000
     max_future_skew_seconds: int = 300
+    # Provisional engineering defaults, not values validated in production (module docstring, "Threshold rules"):
+    threshold_lateness_seconds: int = 2
+    max_witnesses_per_value: int = 5
 
     def __post_init__(self) -> None:
         problems: list[str] = []
@@ -267,6 +339,9 @@ class EngineLimits:
                 problems.append("max_candidates_per_step: cannot exceed max_total_candidate_events")
             if self.max_threshold_keys * self.max_values_per_key > _MAX_THRESHOLD_RECORDS:
                 problems.append(f"max_threshold_keys * max_values_per_key: cannot exceed {_MAX_THRESHOLD_RECORDS}")
+            elif self.max_threshold_keys * self.max_values_per_key * self.max_witnesses_per_value > _MAX_THRESHOLD_WITNESSES:
+                problems.append("max_threshold_keys * max_values_per_key * max_witnesses_per_value: cannot exceed "
+                                f"{_MAX_THRESHOLD_WITNESSES}")
         if problems:
             raise ValueError("invalid EngineLimits: " + "; ".join(problems))
 
@@ -277,7 +352,8 @@ class DisabledRule:
     """A rule the engine refused to enable. ``code`` is the first reason, ``reason`` lists all of them."""
 
     rule_id: str
-    code: Literal["regex_backend_unavailable", "min_distinct_exceeds_limit"]
+    code: Literal["regex_backend_unavailable", "min_distinct_exceeds_limit", "threshold_scope_unsupported",
+                  "threshold_never_fires", "threshold_bindings_too_small", "threshold_witness_capacity"]
     reason: str
 
 
@@ -331,6 +407,19 @@ class EngineStats:
     sequence_searches_truncated: int = 0      # candidates past max_search_candidates were not tried
     sequence_searches_exhausted: int = 0      # the shared max_search_nodes budget ran out before the search ended
     sequence_candidates_unavailable: int = 0  # in-window candidates were skipped because their process left the graph
+    # Threshold coverage (module docstring, "Threshold rules"); counted once per (rule, event) or per removal.
+    threshold_events_late: int = 0            # stamped more than threshold_lateness_seconds before the watermark
+    threshold_events_ahead: int = 0           # live mode: stamped more than threshold_lateness_seconds after it
+    # Removed at a cap. "expired": outside every window a supported event can share, so harmless ONLY while
+    # threshold_events_late and threshold_events_ahead stay at 0. "evicted": still needed: a possible loss.
+    threshold_witnesses_expired: int = 0
+    threshold_witnesses_evicted: int = 0
+    threshold_values_expired: int = 0
+    threshold_values_evicted: int = 0
+    threshold_keys_expired: int = 0
+    threshold_keys_evicted: int = 0
+    threshold_values_unusable: int = 0        # the distinct or group value is present but cannot be counted
+    threshold_bindings_truncated: int = 0     # evidence cut at max_threshold_bindings (still proves the threshold)
     rules_enabled: int = 0
     rules_disabled: int = 0
     rules_rejected_at_load: int = 0
@@ -388,7 +477,15 @@ class EngineMatch:
 class SuppressedMatch:
     """The same rule detected again for a ``(rule, root)`` whose suppression entry has not expired at this event's
     time. It is not a new rule match; the planned incident builder (A4) is to add its evidence to that detection's
-    incident."""
+    incident.
+
+    ``match`` is the ``EngineMatch`` the engine would have emitted for this detection had it been new: the complete
+    facts (``counted_process_id``, ``distinct_count``, ``process_by_step``, placeholders, identity doubts, response
+    target). The engine always sets it; it is optional only so that a ``SuppressedMatch`` can still be built without
+    it. When present it must describe the same detection as the outer fields (same rule, root, ``matched_at``,
+    trigger, bindings and bound events), otherwise construction raises ``ValueError``. It is a reference to an
+    object the engine builds for every candidate anyway, so a repeat adds no event copies. The suppression key is
+    unchanged: ``(rule, root)``, or ``(rule, counted_process_id)`` for a threshold rule."""
 
     rule: Rule
     root_process_instance_id: str
@@ -396,11 +493,38 @@ class SuppressedMatch:
     trigger_event_id: str
     bindings: Mapping[str, str]
     events: Mapping[str, HostEvent]
+    match: EngineMatch | None = None
 
     def __post_init__(self) -> None:
         _check_detection(self.bindings, self.events, self.trigger_event_id, self.matched_at, self.root_process_instance_id)
         object.__setattr__(self, "bindings", _freeze(self.bindings))
         object.__setattr__(self, "events", _freeze(self.events))
+        if self.match is not None:
+            _check_same_detection(self, self.match)
+
+
+# The class itself, captured at import: tests replace the module attribute ``EngineMatch`` with a wrapper function to
+# inject failures, and ``isinstance`` needs a type.
+_ENGINE_MATCH_TYPE = EngineMatch
+
+
+def _check_same_detection(repeat: SuppressedMatch, match: Any) -> None:
+    """``match`` must be the ``EngineMatch`` of the very detection ``repeat`` describes."""
+    if not isinstance(match, _ENGINE_MATCH_TYPE):
+        raise ValueError("SuppressedMatch.match must be an EngineMatch or None")
+    same = (
+        (repeat.rule is match.rule or repeat.rule == match.rule)
+        and repeat.root_process_instance_id == match.root_process_instance_id
+        and repeat.matched_at == match.matched_at
+        and repeat.trigger_event_id == match.trigger_event_id
+        and dict(repeat.bindings) == dict(match.bindings)
+        and set(repeat.events) == set(match.events)
+        and all(repeat.events[step] is match.events[step] or repeat.events[step] == match.events[step]
+                for step in repeat.events)
+    )
+    if not same:
+        raise ValueError("SuppressedMatch.match does not describe the same detection (rule, root, matched_at, trigger, "
+                         "bindings and bound events must be equal)")
 
 
 def _check_detection(bindings: Mapping[str, str], events: Mapping[str, HostEvent], trigger: str, matched_at: datetime,
@@ -542,6 +666,110 @@ def _lineage_path(graph: ProcessGraph, child: str, of: str, lineage: Lineage) ->
     return None
 
 
+# ---------------------------------------------------------------------------------------------- threshold helpers
+_UNUSABLE: Final = object()           # a value that is present but cannot be counted
+
+
+def _canonical_value(event: HostEvent, path: str) -> Any:
+    """The countable key of ``path`` on ``event``: None when absent (never counted, like a predicate on a missing
+    value), ``_UNUSABLE`` when present but not countable, else a hashable, type-tagged key compared like ``equals``:
+    IP fields as addresses, Windows strings case-folded with ``\\`` as ``/``, Linux strings exactly, numbers by value
+    (so 1 and 1.0 are one value), booleans apart from numbers (``True`` is not 1). Non-finite numbers, unparsable
+    addresses and containers (lists, mappings from ``attributes``) are unusable. Values are kept exactly, not hashed."""
+    value = get_field(event, path)
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return ("b", value)
+    if isinstance(value, (int, float)):
+        return ("n", value) if not isinstance(value, float) or math.isfinite(value) else _UNUSABLE
+    if isinstance(value, str):
+        if path in _IP_FIELDS:
+            address = _ip(value)                                    # as (version, integer): equal exactly when the
+            return _UNUSABLE if address is None else ("ip", address.version, int(address))   # addresses are; cheap to hash
+        return ("s", _fold(value) if event.os == "windows" else value)
+    return _UNUSABLE
+
+
+def _thin(witnesses: list[_Candidate], window_ms: int) -> None:
+    """Remove, in place, every MIDDLE witness whose two neighbours are at most ``window_ms`` apart.
+
+    Safe for window membership in any arrival order: an inclusive window of length W that contains a removed witness
+    must contain one of its neighbours, or the neighbours would be more than W apart. The first and last witnesses are
+    never removed, so the latest occurrence of a value always survives. Afterwards any three consecutive witnesses span
+    more than W, which bounds how many a time span can hold (module docstring, "Threshold rules").
+    """
+    i = 1
+    while i < len(witnesses) - 1:
+        if witnesses[i + 1].t_ms - witnesses[i - 1].t_ms <= window_ms:
+            del witnesses[i]
+            i = max(1, i - 1)
+        else:
+            i += 1
+
+
+def _best_window(values: Mapping[Any, tuple[_Candidate, ...]], t_ms: int, window_ms: int) -> tuple[int, int]:
+    """``(count, x)`` for the inclusive windows ``[x - W, x]`` that contain ``t_ms`` (so ``t_ms <= x <= t_ms + W``):
+    the largest number of values with a retained witness inside, and the LATEST ``x`` reaching it (the most recent
+    evidence). A value is present at ``x`` when one of its witnesses lies in ``[x - W, x]``, that is when ``x`` falls in
+    some ``[p, p + W]``; the union of those intervals per value is swept once. ``(0, t_ms)`` when nothing is present."""
+    low, high = t_ms, t_ms + window_ms
+    deltas: dict[int, int] = {}
+    for witnesses in values.values():
+        start = end = None
+        for witness in witnesses:                                   # sorted by time, so intervals come in start order
+            a, b = max(witness.t_ms, low), min(witness.t_ms + window_ms, high)
+            if a > b:
+                continue
+            if start is not None and a <= end + 1:
+                end = max(end, b)
+                continue
+            if start is not None:
+                deltas[start] = deltas.get(start, 0) + 1
+                deltas[end + 1] = deltas.get(end + 1, 0) - 1
+            start, end = a, b
+        if start is not None:
+            deltas[start] = deltas.get(start, 0) + 1
+            deltas[end + 1] = deltas.get(end + 1, 0) - 1
+    best, best_x, count = 0, t_ms, 0
+    positions = sorted(deltas)
+    for n, position in enumerate(positions):
+        count += deltas[position]
+        if position > high:
+            break
+        segment_end = min(positions[n + 1] - 1 if n + 1 < len(positions) else high, high)
+        if count > 0 and count >= best:                             # ">=" keeps the latest segment among ties
+            best, best_x = count, segment_end
+    return best, best_x
+
+
+def _witnesses_at(values: Mapping[Any, tuple[_Candidate, ...]], x: int, window_ms: int) -> list[_Candidate]:
+    """For every value present in ``[x - W, x]``, its latest retained witness there (one per value)."""
+    found = []
+    for witnesses in values.values():
+        witness = next((w for w in reversed(witnesses) if x - window_ms <= w.t_ms <= x), None)
+        if witness is not None:
+            found.append(witness)
+    return found
+
+
+def _witnesses_needed(window_ms: int, lateness_ms: int) -> int | None:
+    """Witnesses per value that guarantee no needed witness is removed while every event lies within ``lateness_ms``
+    of the watermark M: needed ones lie in ``[M - L - W, M + L]``, a span ``D = 2L + W`` that a thinned list fills with
+    at most ``2 * ceil(D / W)`` witnesses, plus one slot for the witness being inserted. None for a window under 1 ms."""
+    if window_ms < 1:
+        return None
+    return 2 * -(-(2 * lateness_ms + window_ms) // window_ms) + 1
+
+
+@dataclass(frozen=True)
+class _ThresholdState:
+    """One counting key's state, replaced as a whole at commit (copy-on-write, so a failed prepare leaves no trace)."""
+
+    values: Mapping[Any, tuple[_Candidate, ...]]   # value key -> witnesses sorted by (t_ms, rank)
+    newest_ms: int                                  # the newest witness time of the key
+
+
 class RuleEngine:
     """Deterministic rule engine. See the module docstring for the calling contract and policies."""
 
@@ -601,6 +829,10 @@ class RuleEngine:
                                     for rule in self.enabled_rules if rule.kind == "sequence"}
         self._step_index = {rule.id: {step.name: i for i, step in enumerate(rule.steps)}
                             for rule in self.enabled_rules if rule.kind == "sequence"}
+        self._thresholds = self._build_thresholds()
+        self._threshold_window_ms = {rule.id: round(rule.threshold.window_seconds * 1000)
+                                     for rule in self.enabled_rules if rule.kind == "threshold"}
+        self._lateness_ms: Final = self.limits.threshold_lateness_seconds * 1000
         # Runtime state starts empty and only ever grows to its limit:
         self._seen: OrderedDict[str, None] = OrderedDict()                    # duplicate horizon (max_seen_events)
         # (rule, root) -> (last_ms, expires_ms), least recently updated first; expired entries stay until replaced/removed
@@ -608,6 +840,10 @@ class RuleEngine:
         # (rule id, step index) -> event id -> candidate, in insertion order; at most max_candidates_per_step each. The
         # store deduplicates event ids itself (first arrival wins), so it stays correct after an id leaves _seen.
         self._candidates: dict[tuple[str, int], OrderedDict[str, _Candidate]] = {}
+        # (rule id, counting process_instance_id, group key) -> its state, least recently updated first.
+        self._threshold: OrderedDict[tuple[str, str, Any], _ThresholdState] = OrderedDict()
+        self._newest_ms: int | None = None
+        self._threshold_floor: int | None = None    # a lower bound on newest_ms + window over the stored keys, or None                                    # newest accepted event time (watermark)
         self._counters = dict.fromkeys(_COUNTERS, 0)
         self._report_startup()
 
@@ -619,10 +855,32 @@ class RuleEngine:
             if where:
                 reasons.append(("regex_backend_unavailable",
                                 f"uses regex at {', '.join(where)} and no safe RegexBackend is available (fail closed)"))
-        if rule.threshold is not None and rule.threshold.min_distinct > self.limits.max_values_per_key:
+        spec = rule.threshold
+        if spec is None:
+            return reasons
+        limits = self.limits
+        if spec.min_distinct > limits.max_values_per_key:
             reasons.append(("min_distinct_exceeds_limit",
-                            f"min_distinct {rule.threshold.min_distinct} exceeds max_values_per_key "
-                            f"{self.limits.max_values_per_key}, so it could never fire"))
+                            f"min_distinct {spec.min_distinct} exceeds max_values_per_key "
+                            f"{limits.max_values_per_key}, so it could never fire"))
+        if spec.scope.kind != "process":
+            reasons.append(("threshold_scope_unsupported",
+                            f"scope lineage({spec.scope.depth}) has no agreed meaning yet (fail closed)"))
+        if spec.group_by == spec.distinct_field and spec.min_distinct > 1:
+            reasons.append(("threshold_never_fires",
+                            f"distinct_field equals group_by, so a group never has more than 1 value "
+                            f"(min_distinct {spec.min_distinct})"))
+        if spec.min_distinct + 1 > limits.max_threshold_bindings:
+            reasons.append(("threshold_bindings_too_small",
+                            f"min_distinct {spec.min_distinct} plus the trigger exceeds max_threshold_bindings "
+                            f"{limits.max_threshold_bindings}, so a match could not prove its threshold"))
+        window_ms = round(spec.window_seconds * 1000)
+        needed = _witnesses_needed(window_ms, limits.threshold_lateness_seconds * 1000)
+        if needed is None or needed > limits.max_witnesses_per_value:
+            reasons.append(("threshold_witness_capacity",
+                            f"window {window_ms} ms with threshold_lateness_seconds {limits.threshold_lateness_seconds} "
+                            f"needs {'unbounded' if needed is None else needed} witnesses per value, but "
+                            f"max_witnesses_per_value is {limits.max_witnesses_per_value}"))
         return reasons
 
     def _check_candidate_capacity(self) -> None:
@@ -665,6 +923,15 @@ class RuleEngine:
                     sequences.setdefault((os_name, event_type), []).append((rule, indexes))
         return MappingProxyType({key: tuple(sequences[key]) for key in sorted(sequences)})
 
+    def _build_thresholds(self) -> Mapping[tuple[str, str], tuple[Rule, ...]]:
+        """(os, event type) -> the threshold rules counting that event type, in rule-id order."""
+        thresholds: dict[tuple[str, str], list[Rule]] = {}
+        for rule in self.enabled_rules:                              # rule ids ascending
+            if rule.kind == "threshold":
+                for os_name in sorted(rule.os):
+                    thresholds.setdefault((os_name, rule.threshold.event_type), []).append(rule)
+        return MappingProxyType({key: tuple(thresholds[key]) for key in sorted(thresholds)})
+
     def _report_startup(self) -> None:
         for item in self.disabled_rules:
             log.error("rule disabled at startup: %s: %s", item.rule_id, item.reason)
@@ -701,6 +968,8 @@ class RuleEngine:
             "candidate_events": sequence_steps * limits.max_candidates_per_step,
             "threshold_keys": limits.max_threshold_keys if has_threshold else 0,
             "threshold_value_records": limits.max_threshold_keys * limits.max_values_per_key if has_threshold else 0,
+            "threshold_witnesses": (limits.max_threshold_keys * limits.max_values_per_key * limits.max_witnesses_per_value
+                                    if has_threshold else 0),
             "suppression_entries": limits.max_suppression_entries if self.enabled_rules else 0,
             "seen_event_ids": limits.max_seen_events if self.enabled_rules else 0,
         })
@@ -710,10 +979,15 @@ class RuleEngine:
 
         These are retained items, not live ones: ``suppression_entries`` includes entries that have expired relative to a
         later event and have not been replaced or removed, and ``candidate_events`` counts sequence candidates in all
-        step stores (one event counts once per step it satisfies), whatever their age.
+        step stores (one event counts once per step it satisfies), whatever their age. The three threshold sizes use the
+        names of their ``state_bounds()`` entries.
         """
+        states = self._threshold.values()
         return MappingProxyType({"seen_events": len(self._seen), "suppression_entries": len(self._suppression),
-                                 "candidate_events": sum(len(store) for store in self._candidates.values())})
+                                 "candidate_events": sum(len(store) for store in self._candidates.values()),
+                                 "threshold_keys": len(self._threshold),
+                                 "threshold_value_records": sum(len(s.values) for s in states),
+                                 "threshold_witnesses": sum(len(w) for s in states for w in s.values.values())})
 
     def stats(self) -> EngineStats:
         return EngineStats(**self._counters, rules_enabled=len(self.enabled_rules),
@@ -737,13 +1011,12 @@ class RuleEngine:
         ``disposition`` reports what happened to the event. Checks, in order: identity and endpoint isolation, future
         timestamp (live mode), presence of its process in the graph, whether any enabled rule listens to it,
         duplicate id (best effort, see the module docstring). An accepted event is evaluated against every enabled
-        ``single`` and ``sequence`` rule of its OS and event type; results are in rule-id order. Each qualifying
-        detection is either a new ``EngineMatch`` or, while its suppression entry has not expired at the detection's
-        time, a ``SuppressedMatch``. Threshold rules are not evaluated yet. An exception from a regex backend propagates
-        (a defect is not hidden).
+        ``single``, ``sequence`` and ``threshold`` rule of its OS and event type; results are in rule-id order. Each
+        qualifying detection is either a new ``EngineMatch`` or, while its suppression entry has not expired at the
+        detection's time, a ``SuppressedMatch``. An exception from a regex backend propagates (a defect is not hidden).
 
         Exception safety: evaluation is prepared first and committed afterwards. An exception raised before the commit
-        leaves suppression state, sequence candidates, detection counters, the seen record and the engine's identity untouched (only
+        leaves suppression state, sequence candidates, threshold state, detection counters, the seen record and the engine's identity untouched (only
         ``events_received`` counts the call), so the same event can be retried. A skipped event differs: its skip counter
         advances before its diagnostic is logged. Diagnostics are logged only after the state is recorded, and a logging
         handler or filter that raises ``Exception`` is ignored (see ``_log_safely``).
@@ -756,6 +1029,7 @@ class RuleEngine:
         onwards, nor against process termination.
         """
         self._counters["events_received"] += 1
+        now_ms: int | None = None
         if not event.process_instance_id.startswith(f"{event.endpoint_id}:"):
             return self._skip("bad_identity", "events_rejected_bad_identity",
                               f"process_instance_id {event.process_instance_id!r} is not prefixed with {event.endpoint_id!r}")
@@ -768,7 +1042,8 @@ class RuleEngine:
             now = self._clock()
             if now.tzinfo is None:
                 raise ValueError("clock must return a timezone-aware datetime")
-            if _to_ms(parse_utc(event.timestamp_utc)) > _to_ms(now) + self.limits.max_future_skew_seconds * 1000:
+            now_ms = _to_ms(now)
+            if _to_ms(parse_utc(event.timestamp_utc)) > now_ms + self.limits.max_future_skew_seconds * 1000:
                 return self._skip("future", "events_ignored_future",
                                   f"{event.event_id} is stamped {event.timestamp_utc}, beyond the allowed clock skew")
         if graph.get(event.process_instance_id) is None:
@@ -780,12 +1055,14 @@ class RuleEngine:
         if event.event_id in self._seen:
             return self._skip("duplicate", "events_ignored_duplicate", "", warn=False)
 
-        matches, suppressed, warnings = self._evaluate_rules(graph, event)
+        matches, suppressed, warnings = self._evaluate_rules(graph, event, now_ms)
 
         # TODO(A8): recover from a fatal error after the commit: the results are lost and a retry may not restore them.
         if self._endpoint_id is None:                                   # only an accepted event may fix the identity
             self._endpoint_id = event.endpoint_id
         self._os = event.os
+        t_ms = _to_ms(parse_utc(event.timestamp_utc))
+        self._newest_ms = t_ms if self._newest_ms is None else max(self._newest_ms, t_ms)
         self._seen[event.event_id] = None
         if len(self._seen) > self.limits.max_seen_events:
             self._seen.popitem(last=False)
@@ -796,7 +1073,7 @@ class RuleEngine:
         return EngineResult(tuple(matches), tuple(suppressed))
 
     # -- single and sequence rules -----------------------------------------------------------------
-    def _evaluate_rules(self, graph: ProcessGraph, event: HostEvent
+    def _evaluate_rules(self, graph: ProcessGraph, event: HostEvent, now_ms: int | None = None
                         ) -> tuple[list[EngineMatch], list[SuppressedMatch], list[tuple[str, tuple[object, ...]]]]:
         """Returns the matches, the suppressed repeats, and the warnings (message, args) the caller logs afterwards."""
         matches: list[EngineMatch] = []
@@ -804,7 +1081,8 @@ class RuleEngine:
         warnings: list[tuple[str, tuple[object, ...]]] = []
         singles = self._singles.get((event.os, event.event_type), ())
         sequences = self._sequences.get((event.os, event.event_type), ())
-        if not singles and not sequences:
+        thresholds = self._thresholds.get((event.os, event.event_type), ())
+        if not singles and not sequences and not thresholds:
             return matches, suppressed, warnings
         seeded = event.event_type == "process_start" and _is_seeded_placeholder_start(event)
         node = graph.get(event.process_instance_id)                     # present: evaluate() checked
@@ -837,7 +1115,7 @@ class RuleEngine:
                 root_parent_is_placeholder=root.parent_is_placeholder, root_parent_missing=root.parent_missing,
                 response_target_process_id=node.process_instance_id if rule.response is not None else None)
             repeat = SuppressedMatch(rule=rule, root_process_instance_id=root.process_id, matched_at=moment,
-                                     trigger_event_id=event.event_id, bindings=bindings, events=bound)
+                                     trigger_event_id=event.event_id, bindings=bindings, events=bound, match=fresh)
             prepared.append((rule.id, (rule.id, root.process_id), t_ms, self._window_ms[rule.id], fresh, repeat))
 
         rank = self._counters["events_evaluated"]                       # this event's arrival rank once accepted
@@ -857,18 +1135,61 @@ class RuleEngine:
             for binding, root in roots:                                 # one per distinct root, in discovery order
                 fresh, repeat, latest_ms = self._sequence_results(graph, rule, binding, root, event.event_id)
                 prepared.append((rule.id, (rule.id, root.process_id), latest_ms, self._window_ms[rule.id], fresh, repeat))
+
+        newest = t_ms if self._newest_ms is None else max(self._newest_ms, t_ms)
+        watermark = newest if now_ms is None else min(newest, now_ms)  # live: a future-dated event cannot advance it
+        plans: list[tuple[tuple[str, str, Any], _ThresholdState, int]] = []
+        for rule in thresholds:                                         # rule ids ascending
+            spec = rule.threshold
+            if not evaluate_where(spec.where, event, regex_backend=self._regex_backend):
+                continue
+            if seeded:                                                  # a synthetic start is never counted
+                skipped_placeholders += 1
+                continue
+            value = _canonical_value(event, spec.distinct_field)
+            group = _canonical_value(event, spec.group_by) if spec.group_by is not None else ("all",)
+            if value is None or group is None:                          # missing never counts (not a loss)
+                continue
+            if value is _UNUSABLE or group is _UNUSABLE:
+                losses.append("threshold_values_unusable")
+                continue
+            window_ms = self._threshold_window_ms[rule.id]
+            if t_ms < watermark - self._lateness_ms:
+                losses.append("threshold_events_late")
+            elif t_ms > watermark + self._lateness_ms:
+                losses.append("threshold_events_ahead")
+            key = (rule.id, event.process_instance_id, group)
+            dead_before = watermark - self._lateness_ms - window_ms
+            state, removals = self._threshold_insert(key, value, anchor, window_ms, dead_before)
+            losses += removals
+            plans.append((key, state, dead_before))
+            count, x = _best_window(state.values, t_ms, window_ms)
+            if count < spec.min_distinct:
+                continue
+            fresh, repeat, latest_ms, truncated = self._threshold_results(graph, rule, node, state.values, x, count, anchor)
+            if truncated:
+                losses.append("threshold_bindings_truncated")
+            # Threshold suppression is per (rule, counting process) as RULE-FORMAT.md states; the root is reported apart.
+            prepared.append((rule.id, (rule.id, event.process_instance_id), latest_ms, self._window_ms[rule.id], fresh,
+                             repeat))
         prepared.sort(key=lambda item: item[0])                         # rule-id order; stable within a rule
 
         # Phase 2 - commit. Only dictionary and counter bookkeeping on values prepared above; no predicate, graph,
         # object construction or logging runs here (warnings are returned and logged after the event is recorded). It is
         # not atomic: a fatal exception such as MemoryError can still interrupt it part way (see evaluate).
         self._counters["placeholder_starts_skipped"] += skipped_placeholders
+        for key, state, dead_before in plans:
+            losses += self._threshold_commit(key, state, dead_before)
         for name in losses:
             self._counters[name] += 1
             if name == "sequence_searches_exhausted" and (self._counters[name] == 1 or self._counters[name] % _WARN_EVERY == 0):
                 warnings.append(("sequence search stopped at max_search_nodes (%d) before it ended (%d so far); a "
                                  "detection, or another root, may have been missed",
                                  (self.limits.max_search_nodes, self._counters[name])))
+            elif name.startswith("threshold_") and name.endswith("_evicted") and (
+                    self._counters[name] == 1 or self._counters[name] % _WARN_EVERY == 0):
+                warnings.append(("threshold state is full: %s (%d so far); a detection may be missed",
+                                 (name, self._counters[name])))
         for store_key, candidate, window_ms in inserts:
             evicted_so_far = self._store_candidate(store_key, candidate, window_ms)
             if evicted_so_far is not None:
@@ -1047,7 +1368,7 @@ class RuleEngine:
             root_parent_is_placeholder=root.parent_is_placeholder, root_parent_missing=root.parent_missing,
             response_target_process_id=target)
         repeat = SuppressedMatch(rule=rule, root_process_instance_id=root.process_id, matched_at=matched_at,
-                                 trigger_event_id=trigger_id, bindings=bindings, events=bound)
+                                 trigger_event_id=trigger_id, bindings=bindings, events=bound, match=fresh)
         return fresh, repeat, latest.t_ms
 
     def _store_candidate(self, key: tuple[str, int], candidate: _Candidate, window_ms: int) -> int | None:
@@ -1071,6 +1392,100 @@ class RuleEngine:
         self._counters["sequence_candidates_evicted"] += 1
         count = self._counters["sequence_candidates_evicted"]
         return count if count == 1 or count % _WARN_EVERY == 0 else None
+
+    # -- threshold rules ---------------------------------------------------------------------------
+    def _threshold_insert(self, key: tuple[str, str, Any], value: Any, witness: _Candidate, window_ms: int,
+                          dead_before: int) -> tuple[_ThresholdState, list[str]]:
+        """The key's state with ``witness`` added, as a NEW object (the engine is not touched), and the removal counter
+        names. A value's witnesses are thinned, then capped at ``max_witnesses_per_value`` by removing the oldest; a new
+        value at ``max_values_per_key`` removes the value whose newest witness is oldest. A removal is "expired" when the
+        removed witnesses are older than ``dead_before`` (watermark - lateness - window), else "evicted"."""
+        state = self._threshold.get(key)
+        values = dict(state.values) if state is not None else {}
+        removals: list[str] = []
+        old = values.get(value, ())
+        if any(w.event.event_id == witness.event.event_id for w in old):     # a redelivery: nothing new to keep
+            return state, removals
+        if not old and len(values) >= self.limits.max_values_per_key:
+            victim = min(values, key=lambda v: values[v][-1].key)
+            removals.append("threshold_values_expired" if values[victim][-1].t_ms < dead_before
+                            else "threshold_values_evicted")
+            del values[victim]
+        witnesses = list(old)
+        bisect.insort(witnesses, witness, key=lambda c: c.key)
+        _thin(witnesses, window_ms)
+        while len(witnesses) > self.limits.max_witnesses_per_value:     # the oldest goes; dead ones are the oldest
+            removals.append("threshold_witnesses_expired" if witnesses[0].t_ms < dead_before
+                            else "threshold_witnesses_evicted")
+            del witnesses[0]
+        values[value] = tuple(witnesses)
+        return _ThresholdState(MappingProxyType(values), max(w[-1].t_ms for w in values.values())), removals
+
+    def _threshold_results(self, graph: ProcessGraph, rule: Rule, node: Any, values: Mapping[Any, tuple[_Candidate, ...]],
+                           x: int, count: int, trigger: _Candidate) -> tuple[EngineMatch, SuppressedMatch, int, bool]:
+        """Both possible results for the window ending at ``x``, its latest bound time in ms, and whether the evidence
+        was truncated. Bindings: one witness per counted value (its latest retained one in the window) plus the trigger,
+        in (time, arrival) order. Truncation keeps the trigger and the most recent witnesses; startup guarantees
+        ``min_distinct + 1 <= max_threshold_bindings``, so the kept witnesses still prove the threshold."""
+        window_ms = self._threshold_window_ms[rule.id]
+        chosen = {w.event.event_id: w for w in _witnesses_at(values, x, window_ms)}
+        chosen.setdefault(trigger.event.event_id, trigger)
+        ordered = sorted(chosen.values(), key=lambda c: c.key)
+        cap = self.limits.max_threshold_bindings
+        truncated = len(ordered) > cap
+        if truncated:
+            others = sorted((c for c in ordered if c.event.event_id != trigger.event.event_id),
+                            key=lambda c: c.key, reverse=True)[:cap - 1]
+            ordered = sorted([*others, chosen[trigger.event.event_id]], key=lambda c: c.key)
+        names = [f"hit_{n:03d}" for n in range(1, len(ordered) + 1)]
+        bindings = {name: c.event.event_id for name, c in zip(names, ordered)}
+        bound = {name: c.event for name, c in zip(names, ordered)}
+        pid = node.process_instance_id
+        latest = ordered[-1]
+        matched_at = parse_utc(latest.event.timestamp_utc)
+        root = _select_root(graph, node, rule.context.max_ancestors, self.root_stop_binaries)
+        fresh = EngineMatch(
+            rule=rule, bindings=bindings, events=bound, root_process_instance_id=root.process_id, matched_at=matched_at,
+            trigger_event_id=trigger.event.event_id, process_by_step=dict.fromkeys(names, pid),
+            placeholder_process_ids=(pid,) if node.placeholder else (),
+            identity_inferred_event_ids=tuple(c.event.event_id for c in ordered if _is_inferred(c.event)),
+            root_parent_is_placeholder=root.parent_is_placeholder, root_parent_missing=root.parent_missing,
+            counted_process_id=pid, distinct_count=count)
+        repeat = SuppressedMatch(rule=rule, root_process_instance_id=root.process_id, matched_at=matched_at,
+                                 trigger_event_id=trigger.event.event_id, bindings=bindings, events=bound, match=fresh)
+        return fresh, repeat, latest.t_ms, truncated
+
+    def _threshold_commit(self, key: tuple[str, str, Any], state: _ThresholdState, dead_before: int) -> list[str]:
+        """Store one prepared state; never logs. A new key at ``max_threshold_keys`` removes the least recently updated
+        key whose newest witness is older than its own rule's dead line, else the least recently updated key."""
+        removals: list[str] = []
+        windows = self._threshold_window_ms
+        if key not in self._threshold and len(self._threshold) >= self.limits.max_threshold_keys:
+            # A key k is dead once its newest witness + its window falls before cut (watermark - lateness). The scan is
+            # skipped while a known lower bound on that sum is not before cut: a key's newest witness never moves back.
+            cut = dead_before + windows[key[0]]                         # dead_before was computed for key's rule
+            victim = None
+            if self._threshold_floor is None or self._threshold_floor < cut:
+                floor = None
+                for k, s in self._threshold.items():
+                    expiry = s.newest_ms + windows[k[0]]
+                    if expiry < cut:
+                        victim = k
+                        break
+                    floor = expiry if floor is None else min(floor, expiry)
+                if victim is None:
+                    self._threshold_floor = floor
+            if victim is not None:
+                removals.append("threshold_keys_expired")
+            else:
+                victim = next(iter(self._threshold))
+                removals.append("threshold_keys_evicted")
+            del self._threshold[victim]
+        self._threshold[key] = state
+        self._threshold.move_to_end(key)
+        if self._threshold_floor is not None:
+            self._threshold_floor = min(self._threshold_floor, state.newest_ms + windows[key[0]])
+        return removals
 
     def _register_hit(self, key: tuple[str, str], t_ms: int, window_ms: int) -> tuple[bool, int | None]:
         """Record a detection for ``key`` at event time ``t_ms``; never logs.

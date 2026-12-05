@@ -416,7 +416,7 @@ def test_other_endpoints_never_produce_detections_or_state(shipped):
     engine, graph = windows(shipped)
     foreign = feed(engine, graph, mk(endpoint="other-vm", proc="lab"))
     assert foreign.disposition == "foreign" and foreign.matches == () and dict(engine.state_sizes()) == {
-        "seen_events": 0, "suppression_entries": 0, "candidate_events": 0}
+        "seen_events": 0, "suppression_entries": 0, "candidate_events": 0, "threshold_keys": 0, "threshold_value_records": 0, "threshold_witnesses": 0}
     assert feed(engine, graph, mk(proc="lab")).matches[0].root_process_instance_id == f"{WIN}:lab"
 
 
