@@ -477,7 +477,15 @@ class EngineMatch:
 class SuppressedMatch:
     """The same rule detected again for a ``(rule, root)`` whose suppression entry has not expired at this event's
     time. It is not a new rule match; the planned incident builder (A4) is to add its evidence to that detection's
-    incident."""
+    incident.
+
+    ``match`` is the ``EngineMatch`` the engine would have emitted for this detection had it been new: the complete
+    facts (``counted_process_id``, ``distinct_count``, ``process_by_step``, placeholders, identity doubts, response
+    target). The engine always sets it; it is optional only so that a ``SuppressedMatch`` can still be built without
+    it. When present it must describe the same detection as the outer fields (same rule, root, ``matched_at``,
+    trigger, bindings and bound events), otherwise construction raises ``ValueError``. It is a reference to an
+    object the engine builds for every candidate anyway, so a repeat adds no event copies. The suppression key is
+    unchanged: ``(rule, root)``, or ``(rule, counted_process_id)`` for a threshold rule."""
 
     rule: Rule
     root_process_instance_id: str
@@ -485,11 +493,38 @@ class SuppressedMatch:
     trigger_event_id: str
     bindings: Mapping[str, str]
     events: Mapping[str, HostEvent]
+    match: EngineMatch | None = None
 
     def __post_init__(self) -> None:
         _check_detection(self.bindings, self.events, self.trigger_event_id, self.matched_at, self.root_process_instance_id)
         object.__setattr__(self, "bindings", _freeze(self.bindings))
         object.__setattr__(self, "events", _freeze(self.events))
+        if self.match is not None:
+            _check_same_detection(self, self.match)
+
+
+# The class itself, captured at import: tests replace the module attribute ``EngineMatch`` with a wrapper function to
+# inject failures, and ``isinstance`` needs a type.
+_ENGINE_MATCH_TYPE = EngineMatch
+
+
+def _check_same_detection(repeat: SuppressedMatch, match: Any) -> None:
+    """``match`` must be the ``EngineMatch`` of the very detection ``repeat`` describes."""
+    if not isinstance(match, _ENGINE_MATCH_TYPE):
+        raise ValueError("SuppressedMatch.match must be an EngineMatch or None")
+    same = (
+        (repeat.rule is match.rule or repeat.rule == match.rule)
+        and repeat.root_process_instance_id == match.root_process_instance_id
+        and repeat.matched_at == match.matched_at
+        and repeat.trigger_event_id == match.trigger_event_id
+        and dict(repeat.bindings) == dict(match.bindings)
+        and set(repeat.events) == set(match.events)
+        and all(repeat.events[step] is match.events[step] or repeat.events[step] == match.events[step]
+                for step in repeat.events)
+    )
+    if not same:
+        raise ValueError("SuppressedMatch.match does not describe the same detection (rule, root, matched_at, trigger, "
+                         "bindings and bound events must be equal)")
 
 
 def _check_detection(bindings: Mapping[str, str], events: Mapping[str, HostEvent], trigger: str, matched_at: datetime,
@@ -1080,7 +1115,7 @@ class RuleEngine:
                 root_parent_is_placeholder=root.parent_is_placeholder, root_parent_missing=root.parent_missing,
                 response_target_process_id=node.process_instance_id if rule.response is not None else None)
             repeat = SuppressedMatch(rule=rule, root_process_instance_id=root.process_id, matched_at=moment,
-                                     trigger_event_id=event.event_id, bindings=bindings, events=bound)
+                                     trigger_event_id=event.event_id, bindings=bindings, events=bound, match=fresh)
             prepared.append((rule.id, (rule.id, root.process_id), t_ms, self._window_ms[rule.id], fresh, repeat))
 
         rank = self._counters["events_evaluated"]                       # this event's arrival rank once accepted
@@ -1333,7 +1368,7 @@ class RuleEngine:
             root_parent_is_placeholder=root.parent_is_placeholder, root_parent_missing=root.parent_missing,
             response_target_process_id=target)
         repeat = SuppressedMatch(rule=rule, root_process_instance_id=root.process_id, matched_at=matched_at,
-                                 trigger_event_id=trigger_id, bindings=bindings, events=bound)
+                                 trigger_event_id=trigger_id, bindings=bindings, events=bound, match=fresh)
         return fresh, repeat, latest.t_ms
 
     def _store_candidate(self, key: tuple[str, int], candidate: _Candidate, window_ms: int) -> int | None:
@@ -1417,7 +1452,7 @@ class RuleEngine:
             root_parent_is_placeholder=root.parent_is_placeholder, root_parent_missing=root.parent_missing,
             counted_process_id=pid, distinct_count=count)
         repeat = SuppressedMatch(rule=rule, root_process_instance_id=root.process_id, matched_at=matched_at,
-                                 trigger_event_id=trigger.event.event_id, bindings=bindings, events=bound)
+                                 trigger_event_id=trigger.event.event_id, bindings=bindings, events=bound, match=fresh)
         return fresh, repeat, latest.t_ms, truncated
 
     def _threshold_commit(self, key: tuple[str, str, Any], state: _ThresholdState, dead_before: int) -> list[str]:
