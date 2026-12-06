@@ -80,6 +80,13 @@ The DB tests run only if the database name in `NEXUS_TEST_DB_URL` contains `test
 
 `test_api.py` posts `incident_linux_l1.json` and `heartbeat_example.json`, and rebuilds `server_incident_view_linux_l1.json` from table rows, then checks the result equals the fixture (except `enrichment`, TODO R7) and validates against `server_incident_view.schema.json` and the Pydantic model.
 
+`test_registry.py` feeds synthetic `conntrack -E -o timestamp,extended` lines (TCP NEW/DESTROY of scenario L1, UDP, ICMP, IPv6, garbage) through the parser, checks each row validates as `GatewayConnection`, that NEW + DESTROY of L1 rebuild `gateway_connection_example.json` (except the id and `flow_ids`), and, with a test DB, the insert, NOTIFY, close, replay idempotency and port reuse.
+
+Replay your own conntrack lines into the database without a lab:
+```bash
+NEXUS_DB_URL=... python -m server.registry --conntrack-file lines.txt
+```
+
 ## Run against mock server
 TODO (R3+).
 
@@ -128,4 +135,4 @@ Then open `https://nexus-server:8443/ui/`. `/ui` serves `NEXUS_DASHBOARD_DIST` w
 Bashar's dashboard dev server (`dashboard/`, Vite) proxies `/api/v1/incidents*` to `127.0.0.1:8000` and adds `Authorization: Bearer $NEXUS_MOCK_TOKEN`. To point it at this gateway instead of the mock, run the API on port 8000 as above and give both sides the same value: `NEXUS_DASHBOARD_TOKEN` here, `NEXUS_MOCK_TOKEN` in the dashboard shell. Then post an incident with an endpoint token (for example `tools/post_manual_incident.py`). For the lab the browser uses the session cookie above instead; the dashboard changes this needs are listed in `STATUS.md`.
 
 ## Run in the lab
-TODO (R9).
+TODO (R9). Registry only, on the gateway: `NEXUS_DB_URL=... python -m server.registry` (needs `CAP_NET_ADMIN` for `conntrack -E`; runs `conntrack` with a fixed argument list and restarts it when it exits).
