@@ -2,22 +2,33 @@
 
     python -m server.manage init-db
     python -m server.manage gen-token <endpoint_id> --os linux|windows
+    python -m server.manage create-analyst <username> --role viewer|responder
+    python -m server.manage set-password <username>
+    python -m server.manage disable-analyst <username>
+    python -m server.manage revoke-sessions <username>
 
 gen-token prints the new token once on stdout (put it in the agent's .env as NEXUS_TOKEN)
 and stores only its sha256 in endpoints.token_hash. Running it again replaces the token.
+
+Analyst commands (R3c, dashboard login) read the password with getpass (asked twice), or
+one line from stdin with --password-stdin. set-password and disable-analyst revoke every
+live session of that analyst; revoke-sessions only logs them out everywhere.
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import logging
 import re
 import secrets
 import sys
+from datetime import datetime, timezone
 
+from sqlalchemy import Connection, Engine, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from server import db
+from server import auth, db
 from server.api import hash_token
 from server.config import setup_logging
 
@@ -47,6 +58,105 @@ def gen_token(endpoint_id: str, os_name: str) -> str:
     return token
 
 
+def _read_password(from_stdin: bool) -> str:
+    if from_stdin:
+        password = sys.stdin.readline().rstrip("\n")
+    else:
+        password = getpass.getpass("New password: ")
+        if getpass.getpass("Repeat password: ") != password:
+            raise SystemExit("passwords do not match")
+    try:
+        auth.check_new_password(password)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    return password
+
+
+def _analyst_id(conn: Connection, username: str) -> int:
+    analyst_id = conn.execute(
+        select(db.analysts.c.analyst_id).where(db.analysts.c.username == username)
+    ).scalar_one_or_none()
+    if analyst_id is None:
+        raise SystemExit(f"no analyst named {username!r}")
+    return analyst_id
+
+
+def create_analyst(
+    username: str, role: str, password: str, engine: Engine | None = None
+) -> None:
+    if not auth.USERNAME.fullmatch(username) or username in auth.RESERVED_USERNAMES:
+        raise SystemExit(
+            f"username must match {auth.USERNAME.pattern} and not be reserved "
+            f"({', '.join(sorted(auth.RESERVED_USERNAMES))}), got {username!r}"
+        )
+    now = datetime.now(timezone.utc)
+    with (engine or db.get_engine()).begin() as conn:
+        exists = conn.execute(
+            select(db.analysts.c.analyst_id).where(db.analysts.c.username == username)
+        ).first()
+        if exists:
+            raise SystemExit(f"analyst {username!r} already exists (use set-password)")
+        conn.execute(
+            db.analysts.insert().values(
+                username=username,
+                password_hash=auth.hash_password(password),
+                role=role,
+                created_utc=now,
+                password_changed_utc=now,
+            )
+        )
+    log.info("analyst created", extra={"fields": {"analyst": username, "role": role}})
+
+
+def set_password(username: str, password: str, engine: Engine | None = None) -> None:
+    now = datetime.now(timezone.utc)
+    hashed = auth.hash_password(password)
+    with (engine or db.get_engine()).begin() as conn:
+        analyst_id = _analyst_id(conn, username)
+        conn.execute(
+            db.analysts.update()
+            .where(db.analysts.c.analyst_id == analyst_id)
+            .values(
+                password_hash=hashed,
+                password_changed_utc=now,
+                failed_logins=0,
+                locked_until_utc=None,
+            )
+        )
+        revoked = auth.revoke_all(conn, analyst_id, now)
+    log.info(
+        "password changed",
+        extra={"fields": {"analyst": username, "sessions_revoked": revoked}},
+    )
+
+
+def disable_analyst(username: str, engine: Engine | None = None) -> None:
+    now = datetime.now(timezone.utc)
+    with (engine or db.get_engine()).begin() as conn:
+        analyst_id = _analyst_id(conn, username)
+        conn.execute(
+            db.analysts.update()
+            .where(db.analysts.c.analyst_id == analyst_id)
+            .values(disabled=True)
+        )
+        revoked = auth.revoke_all(conn, analyst_id, now)
+    log.info(
+        "analyst disabled",
+        extra={"fields": {"analyst": username, "sessions_revoked": revoked}},
+    )
+
+
+def revoke_sessions(username: str, engine: Engine | None = None) -> None:
+    with (engine or db.get_engine()).begin() as conn:
+        revoked = auth.revoke_all(
+            conn, _analyst_id(conn, username), datetime.now(timezone.utc)
+        )
+    log.info(
+        "sessions revoked",
+        extra={"fields": {"analyst": username, "sessions_revoked": revoked}},
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     setup_logging()
     p = argparse.ArgumentParser(prog="python -m server.manage")
@@ -55,11 +165,30 @@ def main(argv: list[str] | None = None) -> None:
     g = sub.add_parser("gen-token", help="create or replace an endpoint token")
     g.add_argument("endpoint_id")
     g.add_argument("--os", dest="os_name", choices=["linux", "windows"], required=True)
+    c = sub.add_parser("create-analyst", help="create a dashboard login")
+    c.add_argument("username")
+    c.add_argument("--role", choices=list(auth.ROLES), required=True)
+    c.add_argument("--password-stdin", action="store_true")
+    sp = sub.add_parser("set-password", help="change a password, revoke its sessions")
+    sp.add_argument("username")
+    sp.add_argument("--password-stdin", action="store_true")
+    d = sub.add_parser("disable-analyst", help="block a login, revoke its sessions")
+    d.add_argument("username")
+    r = sub.add_parser("revoke-sessions", help="log an analyst out everywhere")
+    r.add_argument("username")
     args = p.parse_args(argv)
     if args.cmd == "init-db":
         init_db()
-    else:
+    elif args.cmd == "gen-token":
         sys.stdout.write(gen_token(args.endpoint_id, args.os_name) + "\n")
+    elif args.cmd == "create-analyst":
+        create_analyst(args.username, args.role, _read_password(args.password_stdin))
+    elif args.cmd == "set-password":
+        set_password(args.username, _read_password(args.password_stdin))
+    elif args.cmd == "disable-analyst":
+        disable_analyst(args.username)
+    else:
+        revoke_sessions(args.username)
 
 
 if __name__ == "__main__":

@@ -35,11 +35,16 @@ _FLAG_PREFIXES = {
     "server_tcp_flags": "dst2src",
 }
 _TCP_FLAGS = ("fin", "syn", "rst", "psh", "ack", "urg", "ece", "cwr")
-_RATE_FIELDS = (
+RATE_FIELDS = (
     "src_to_dst_second_bytes",
     "dst_to_src_second_bytes",
     "src_to_dst_avg_throughput",
     "dst_to_src_avg_throughput",
+)
+
+
+DATASET_COUNTER_COLUMNS = tuple(column for column, _ in _COUNTER_FIELDS.values()) + tuple(
+    name.upper() for name in (*_FLAG_PREFIXES, *_BINS)
 )
 
 
@@ -103,7 +108,7 @@ def from_dataset_row(
     rates = (
         _rates(features)
         if recompute_rates
-        else {name: float(row[name.upper()]) for name in _RATE_FIELDS}
+        else {name: float(row[name.upper()]) for name in RATE_FIELDS}
     )
     return validated_vector({**features, **rates, "mean_pkt_size": mean_size})
 
