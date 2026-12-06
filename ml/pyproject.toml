@@ -11,3 +11,7 @@ dependencies = ["nexus-contracts==1.0.0"]
 
 [tool.setuptools]
 packages = ["nexus_ml"]
+
+[project.optional-dependencies]
+inference = ["scikit-learn==1.6.1", "joblib==1.6.0"]
+training = ["nexus-ml[inference]", "numpy", "pandas", "pyarrow"]
