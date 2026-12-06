@@ -1,7 +1,13 @@
 """FastAPI app implementing contracts/openapi.yaml (process: nexus-api).
 
-Roadmap: R3. Bearer auth, request validation (JSON schema + nexus_contracts models),
-incident upsert, heartbeat, command polling, ServerIncidentView assembly, SSE /stream.
+Roadmap: R3. Implemented so far (R3a): bearer auth, POST /incidents (upsert),
+POST /endpoints/{endpoint_id}/heartbeat, GET /incidents/{incident_id}
+(ServerIncidentView assembled from the tables), GET /incidents (IncidentSummary list).
+R3c: browser sessions for the dashboard (server/auth.py): /auth/login, /auth/logout,
+/auth/session, cookie authentication on /api/v1 as an alternative to the dashboard
+bearer token, CSRF + Origin checks, roles, security headers, optional /ui static files.
+TODO (R3b): commands, response, /endpoints, /network/*, /ti/hashes,
+/stream (SSE), /stats, /export/correlations, /health.
 
 Boundaries (see server/README.md, "Processes"):
 - Runs with NO Linux capabilities. It never calls nft, conntrack or packet capture.
@@ -9,5 +15,839 @@ Boundaries (see server/README.md, "Processes"):
   response workers do the work. A lost NOTIFY is harmless: every worker also sweeps.
 - Response requests: validates and authorizes them, stores them in response_commands,
   and returns. It never executes a gateway command itself.
-Not implemented yet.
+
+Run: uvicorn --factory server.api:create_app (needs NEXUS_DB_URL; see server/README.md
+for HTTPS and the session settings).
+Route handlers are plain `def`: FastAPI runs them in its I/O thread pool, which is only
+used for the blocking database calls.
 """
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from fastapi import Body, Depends, FastAPI, Header, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import Engine, func, select, tuple_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from nexus_contracts import Heartbeat, Incident, validate_against_schema
+from server import auth, db
+from server.config import Settings, load_settings
+from server.payload import check_document, check_incident
+
+log = logging.getLogger("nexus.api")
+
+PREFIX = "/api/v1"
+NOTIFY_INCIDENT = "nexus_incident"
+TI_HASHES_VERSION_NONE = "none"  # TODO (R7): real version of the /ti/hashes list
+
+
+JsonBody = Annotated[Any, Body()]
+
+
+class ApiError(Exception):
+    def __init__(
+        self, status: int, error: str, details: list[str] | None = None
+    ) -> None:
+        self.status = status
+        self.error = error
+        self.details = details or []
+
+
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+@dataclass(frozen=True)
+class Principal:
+    kind: str  # "endpoint", "dashboard" (shared bearer token) or "analyst" (session)
+    endpoint_id: str | None = None
+    session: auth.SessionInfo | None = None
+
+
+class LoginRequest(BaseModel):
+    """Body of POST /auth/login. Server-only, not a contract object."""
+
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=auth.MAX_PASSWORD_LEN)
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _validate(schema: str, model: type, body: Any) -> Any:
+    """JSON Schema first, then the Pydantic model. 400 with details on failure."""
+    if not isinstance(body, dict):
+        raise ApiError(
+            400, "schema validation failed", ["<root>: body must be a JSON object"]
+        )
+    errors = validate_against_schema(schema, body)
+    if errors:
+        raise ApiError(400, "schema validation failed", errors[:20])
+    try:
+        return model.model_validate(body)
+    except ValidationError as exc:
+        details = [
+            f"{'/'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+        ]
+        raise ApiError(400, "model validation failed", details[:20]) from exc
+
+
+def authenticate(
+    request: Request, authorization: Annotated[str, Header()] = ""
+) -> Principal:
+    """Bearer header first (the contract, unchanged), else the session cookie.
+
+    A request that carries an Authorization header never falls back to the cookie.
+    Cookie requests that change state must pass the CSRF + Origin check.
+    """
+    if authorization:
+        return _bearer(request, authorization)
+    cookie = request.cookies.get(auth.COOKIE_NAME)
+    if not cookie:
+        raise ApiError(401, "missing or invalid token")
+    settings: Settings = request.app.state.settings
+    engine: Engine = request.app.state.engine
+    with engine.begin() as conn:
+        session = auth.lookup_session(
+            conn, cookie, _now(), timedelta(minutes=settings.session_idle_minutes)
+        )
+    if session is None:
+        raise ApiError(401, "missing or invalid token")
+    if request.method not in SAFE_METHODS:
+        _require_csrf(request, settings, session)
+    return Principal("analyst", session=session)
+
+
+def _require_csrf(
+    request: Request, settings: Settings, session: auth.SessionInfo
+) -> None:
+    if not auth.csrf_ok(
+        session.csrf_token, request.headers.get(auth.CSRF_HEADER)
+    ) or not auth.origin_allowed(
+        request.headers.get("origin"),
+        request.headers.get("referer"),
+        settings.allowed_origins,
+    ):
+        raise ApiError(403, "csrf check failed")
+
+
+def _bearer(request: Request, authorization: str) -> Principal:
+    settings: Settings = request.app.state.settings
+    engine: Engine = request.app.state.engine
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise ApiError(401, "missing or invalid token")
+    if settings.dashboard_token and hmac.compare_digest(
+        token.encode("utf-8"), settings.dashboard_token.encode("utf-8")
+    ):
+        return Principal("dashboard")
+    with engine.connect() as conn:
+        endpoint_id = conn.execute(
+            select(db.endpoints.c.endpoint_id).where(
+                db.endpoints.c.token_hash == hash_token(token)
+            )
+        ).scalar_one_or_none()
+    if endpoint_id is None:
+        raise ApiError(401, "missing or invalid token")
+    return Principal("endpoint", endpoint_id)
+
+
+Auth = Annotated[Principal, Depends(authenticate)]
+
+
+def require_reader(principal: Principal) -> None:
+    """Dashboard reads: the shared dashboard token or any logged-in analyst."""
+    if principal.kind not in ("dashboard", "analyst"):
+        raise ApiError(401, "dashboard token required")
+
+
+def require_responder(principal: Principal) -> None:
+    """Pin and response actions (R5/R8): dashboard token or a 'responder' analyst."""
+    require_reader(principal)
+    if principal.kind == "analyst" and (
+        principal.session is None or principal.session.role != "responder"
+    ):
+        raise ApiError(403, "forbidden")
+
+
+def requested_by(principal: Principal) -> str:
+    """ResponseCommand.requested_by for a manual action ('user:<name>' per schema)."""
+    if principal.kind == "analyst" and principal.session is not None:
+        return f"user:{principal.session.username}"
+    return "user:dashboard-token"
+
+
+def _session_body(session: auth.SessionInfo) -> dict[str, Any]:
+    return {
+        "username": session.username,
+        "role": session.role,
+        "csrf_token": session.csrf_token,
+        "expires_utc": db.iso_utc(session.expires_utc),
+    }
+
+
+class SecurityHeaders:
+    """Plain ASGI middleware (keeps streaming responses such as SSE intact)."""
+
+    BASE = (
+        (b"x-content-type-options", b"nosniff"),
+        (b"referrer-policy", b"no-referrer"),
+        (b"x-frame-options", b"DENY"),
+        (
+            b"content-security-policy",
+            (
+                b"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                b"form-action 'self'"
+            ),
+        ),
+    )
+
+    def __init__(self, app: Any, hsts: bool) -> None:
+        self.app = app
+        self.hsts = hsts
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path: str = scope["path"]
+        no_store = path.startswith((PREFIX, "/auth"))
+
+        async def _send(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.extend(self.BASE)
+                if self.hsts:
+                    headers.append((b"strict-transport-security", b"max-age=31536000"))
+                if no_store:
+                    headers.append((b"cache-control", b"no-store"))
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, _send)
+
+
+def create_app(
+    engine: Engine | None = None, settings: Settings | None = None
+) -> FastAPI:
+    settings = settings or load_settings()
+    engine = engine or db.get_engine(settings.db_url)
+    app = FastAPI(title="NEXUS Server API", version="1.0")
+    app.state.settings = settings
+    app.state.engine = engine
+
+    @app.exception_handler(ApiError)
+    def _api_error(_: Request, exc: ApiError) -> JSONResponse:
+        body: dict[str, Any] = {"error": exc.error}
+        if exc.details:
+            # A schema message can quote a lone surrogate from the body; keep the reply encodable.
+            body["details"] = [
+                d.encode("utf-8", "replace").decode("utf-8") for d in exc.details
+            ]
+        return JSONResponse(status_code=exc.status, content=body)
+
+    @app.exception_handler(Exception)
+    def _internal_error(_: Request, exc: Exception) -> JSONResponse:
+        # Never echo database errors (they can quote the document). Transient DB failures
+        # stay 5xx so agents retry them.
+        # Log only the exception class and SQLSTATE: SQLAlchemy parameters and psycopg
+        # DETAIL/CONTEXT can quote the document (review N2).
+        orig = getattr(exc, "orig", None)
+        log.error(
+            "unhandled error",
+            extra={
+                "fields": {
+                    "error_class": type(exc).__name__,
+                    "cause_class": type(orig).__name__ if orig is not None else None,
+                    "sqlstate": getattr(orig, "sqlstate", None),
+                }
+            },
+        )
+        return JSONResponse(status_code=500, content={"error": "internal error"})
+
+    @app.exception_handler(RequestValidationError)
+    def _bad_request(_: Request, exc: RequestValidationError) -> JSONResponse:
+        details = [
+            f"{'/'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+        ]
+        return JSONResponse(
+            status_code=400, content={"error": "bad request", "details": details[:20]}
+        )
+
+    def require_endpoint(principal: Principal, endpoint_id: str) -> None:
+        if principal.kind != "endpoint" or principal.endpoint_id != endpoint_id:
+            raise ApiError(401, "token is not valid for this endpoint")
+
+    app.add_middleware(SecurityHeaders, hsts=settings.tls_enabled)
+    lifetime = timedelta(hours=settings.session_max_hours)
+
+    # ---------- browser session layer (R3c, outside the /api/v1 contract) ----------
+    @app.post("/auth/login")
+    def login(request: Request, body: JsonBody) -> JSONResponse:
+        if not auth.origin_allowed(
+            request.headers.get("origin"),
+            request.headers.get("referer"),
+            settings.allowed_origins,
+        ):
+            raise ApiError(403, "csrf check failed")
+        try:
+            creds = LoginRequest.model_validate(body)
+        except ValidationError as exc:
+            raise ApiError(
+                400, "bad request", ["username and password required"]
+            ) from exc
+        # auth.login manages its own short connections; none is held during scrypt.
+        result = auth.login(engine, creds.username, creds.password, _now(), lifetime)
+        if result is None:
+            ref = auth.log_ref(creds.username.strip().lower())
+            log.warning("login failed", extra={"fields": {"analyst_ref": ref}})
+            raise ApiError(401, "invalid credentials")
+        token, session = result
+        log.info("login", extra={"fields": {"analyst": session.username}})
+        response = JSONResponse(content=_session_body(session))
+        response.set_cookie(
+            auth.COOKIE_NAME,
+            token,
+            max_age=int(lifetime.total_seconds()),
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="strict",
+        )
+        return response
+
+    @app.post("/auth/logout")
+    def logout(request: Request, principal: Auth) -> Response:
+        if principal.kind != "analyst" or principal.session is None:
+            raise ApiError(401, "missing or invalid token")
+        with engine.begin() as conn:
+            auth.revoke_session(conn, request.cookies[auth.COOKIE_NAME], _now())
+        log.info("logout", extra={"fields": {"analyst": principal.session.username}})
+        response = Response(status_code=204)
+        response.delete_cookie(
+            auth.COOKIE_NAME, path="/", secure=True, httponly=True, samesite="strict"
+        )
+        return response
+
+    @app.get("/auth/session")
+    def current_session(principal: Auth) -> dict[str, Any]:
+        if principal.kind != "analyst" or principal.session is None:
+            raise ApiError(401, "missing or invalid token")
+        return _session_body(principal.session)
+
+    _mount_dashboard(app, settings.dashboard_dist)
+
+    @app.post(f"{PREFIX}/incidents")
+    def upsert_incident(body: JsonBody, principal: Auth) -> dict[str, Any]:
+        inc: Incident = _validate("incident", Incident, body)
+        errors = check_incident(body)
+        if errors:
+            raise ApiError(400, "payload rejected", errors[:20])
+        require_endpoint(principal, inc.endpoint_id)
+        if not inc.incident_id.startswith(f"{inc.endpoint_id}:"):
+            raise ApiError(
+                400,
+                "schema validation failed",
+                ["incident_id: must start with '<endpoint_id>:'"],
+            )
+        status = _store_incident(engine, body, inc)
+        log.info(
+            "incident upsert",
+            extra={
+                "fields": {
+                    "incident_id": inc.incident_id,
+                    "incident_version": inc.incident_version,
+                    "status": status,
+                }
+            },
+        )
+        return {
+            "status": status,
+            "incident_id": inc.incident_id,
+            "incident_version": inc.incident_version,
+        }
+
+    @app.post(f"{PREFIX}/endpoints/{{endpoint_id}}/heartbeat")
+    def heartbeat(
+        endpoint_id: str,
+        body: JsonBody,
+        principal: Auth,
+    ) -> dict[str, Any]:
+        hb: Heartbeat = _validate("heartbeat", Heartbeat, body)
+        errors = check_document(body, endpoint_id)
+        if errors:
+            raise ApiError(400, "payload rejected", errors[:20])
+        require_endpoint(principal, endpoint_id)
+        if hb.endpoint_id != endpoint_id:
+            raise ApiError(
+                400, "schema validation failed", ["endpoint_id: does not match the URL"]
+            )
+        now = _now()
+        with engine.begin() as conn:
+            conn.execute(
+                db.endpoints.update()
+                .where(db.endpoints.c.endpoint_id == endpoint_id)
+                .values(
+                    os=hb.os,
+                    ip_addresses=hb.ip_addresses,
+                    last_heartbeat_utc=now,
+                    clock_offset_ms=hb.clock_offset_ms,
+                    agent_version=hb.agent_version,
+                    sensor_status=hb.sensor_status,
+                    dry_run=hb.dry_run,
+                )
+            )
+        # TODO (R3b): emit SSE endpoint.heartbeat
+        return {
+            "server_time_utc": db.iso_utc(now),
+            "ti_hashes_version": TI_HASHES_VERSION_NONE,
+            "config_hints": {},
+        }
+
+    @app.get(f"{PREFIX}/incidents")
+    def list_incidents(
+        principal: Auth,
+        status: Literal["open", "closed"] | None = None,
+        endpoint_id: str | None = None,
+        severity: Literal["low", "medium", "high", "critical"] | None = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> dict[str, Any]:
+        require_reader(principal)
+        t = db.incidents
+        where = []
+        if status is not None:
+            where.append(t.c.status == status)
+        if endpoint_id is not None:
+            where.append(t.c.endpoint_id == endpoint_id)
+        if severity is not None:
+            where.append(t.c.severity == severity)
+        # One read-only REPEATABLE READ snapshot: total and items cannot disagree
+        # when an incident is stored between the statements.
+        with (
+            engine.connect().execution_options(
+                isolation_level="REPEATABLE READ", postgresql_readonly=True
+            ) as conn,
+            conn.begin(),
+        ):
+            total = conn.execute(
+                select(func.count()).select_from(t).where(*where)
+            ).scalar_one()
+            rows = conn.execute(
+                select(t)
+                .where(*where)
+                .order_by(
+                    t.c.detected_at_utc.desc().nulls_last(),
+                    t.c.endpoint_id,
+                    t.c.incident_id,
+                )
+                .limit(limit)
+                .offset(offset)
+            ).all()
+            items = incident_summaries(conn, rows)
+        return {"items": items, "total": total}
+
+    @app.get(f"{PREFIX}/incidents/{{incident_id}}")
+    def get_incident(incident_id: str, principal: Auth) -> JSONResponse:
+        require_reader(principal)
+        with engine.connect() as conn:
+            view = assemble_view(conn, incident_id)
+        if view is None:
+            raise ApiError(404, "incident not found")
+        return JSONResponse(content=view)
+
+    return app
+
+
+def _mount_dashboard(app: FastAPI, dist: str | None) -> None:
+    """Serve the built SPA at /ui (same origin as /api/v1), with history fallback:
+    an unknown path without a file extension gets index.html."""
+    if not dist or not Path(dist).is_dir():
+        return
+    root = Path(dist).resolve()
+    index = root / "index.html"
+
+    @app.get("/ui", include_in_schema=False)
+    def ui_root() -> RedirectResponse:
+        return RedirectResponse("/ui/", status_code=308)
+
+    @app.get("/ui/{path:path}", include_in_schema=False)
+    def ui_file(path: str) -> Response:
+        target = (root / path).resolve()
+        if target.is_relative_to(root) and target.is_file():
+            return FileResponse(target)
+        if "." not in Path(path).name and index.is_file():
+            return FileResponse(index)
+        raise ApiError(404, "not found")
+
+
+def _store_incident(engine: Engine, document: dict[str, Any], inc: Incident) -> str:
+    """Upsert one incident. Returns 'stored', 'duplicate' or 'stale'.
+
+    One INSERT ... ON CONFLICT DO UPDATE WHERE stored_version < new_version, so two
+    concurrent posts of the same incident cannot both win.
+    """
+    t = db.incidents
+    stmt = pg_insert(t).values(
+        endpoint_id=inc.endpoint_id,
+        incident_id=inc.incident_id,
+        incident_version=inc.incident_version,
+        document=document,
+        status=inc.status,
+        severity=inc.severity,
+        detected_at_utc=db.parse_utc(inc.detected_at_utc),
+        received_at_utc=_now(),
+    )
+    ex = stmt.excluded
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[t.c.endpoint_id, t.c.incident_id],
+        set_={
+            "incident_version": ex.incident_version,
+            "document": ex.document,
+            "status": ex.status,
+            "severity": ex.severity,
+            "detected_at_utc": ex.detected_at_utc,
+            "received_at_utc": ex.received_at_utc,
+        },
+        where=t.c.incident_version < ex.incident_version,
+    ).returning(t.c.incident_version)
+
+    key = (t.c.endpoint_id == inc.endpoint_id) & (t.c.incident_id == inc.incident_id)
+    with engine.begin() as conn:
+        if conn.execute(stmt).first() is None:
+            current = conn.execute(select(t.c.incident_version).where(key)).scalar_one()
+            return "duplicate" if current == inc.incident_version else "stale"
+        ic = db.incident_connections
+        conn.execute(
+            ic.delete().where(
+                (ic.c.endpoint_id == inc.endpoint_id)
+                & (ic.c.incident_id == inc.incident_id)
+            )
+        )
+        if inc.connections:
+            conn.execute(
+                ic.insert(),
+                [
+                    {
+                        "endpoint_id": inc.endpoint_id,
+                        "incident_id": inc.incident_id,
+                        "connection_id": c.connection_id,
+                        "protocol": c.protocol,
+                        "src_ip": c.src_ip,
+                        "src_port": c.src_port,
+                        "dst_ip": c.dst_ip,
+                        "dst_port": c.dst_port,
+                        "direction": c.direction,
+                        "first_seen_utc": db.parse_utc(c.first_seen_utc),
+                    }
+                    for c in inc.connections
+                ],
+            )
+        payload = json.dumps(
+            {
+                "endpoint_id": inc.endpoint_id,
+                "incident_id": inc.incident_id,
+                "incident_version": inc.incident_version,
+            }
+        )
+        conn.execute(select(func.pg_notify(NOTIFY_INCIDENT, payload)))
+    # TODO (R3b): emit SSE incident.created / incident.updated
+    return "stored"
+
+
+def _clean(d: dict[str, Any]) -> dict[str, Any]:
+    """exclude_none for rows read back from the database."""
+    return {k: v for k, v in d.items() if v is not None}
+
+
+def _ip(v: Any) -> str | None:
+    return str(v) if v is not None else None
+
+
+def _ts(v: datetime | None) -> str | None:
+    return db.iso_utc(v) if v is not None else None
+
+
+def _gateway_connection(row: Any, flow_ids: list[str]) -> dict[str, Any]:
+    return _clean(
+        {
+            "gateway_connection_id": row.gateway_connection_id,
+            "protocol": row.protocol,
+            "orig_src_ip": _ip(row.orig_src_ip),
+            "orig_src_port": row.orig_src_port,
+            "orig_dst_ip": _ip(row.orig_dst_ip),
+            "orig_dst_port": row.orig_dst_port,
+            "first_seen_utc": _ts(row.first_seen_utc),
+            "last_seen_utc": _ts(row.last_seen_utc),
+            "ingress_interface": row.ingress_interface,
+            "src_endpoint_id": row.src_endpoint_id,
+            "dst_endpoint_id": row.dst_endpoint_id,
+            "packets_orig": row.packets_orig,
+            "bytes_orig": row.bytes_orig,
+            "packets_reply": row.packets_reply,
+            "bytes_reply": row.bytes_reply,
+            "state": row.state,
+            "scope": row.scope,
+            "flow_ids": flow_ids,
+        }
+    )
+
+
+def _flow(row: Any) -> dict[str, Any]:
+    out = _clean(
+        {
+            "flow_id": row.flow_id,
+            "gateway_connection_id": row.gateway_connection_id,
+            "duplicate_of": row.duplicate_of,
+            "capture_interface": row.capture_interface,
+            "protocol": row.protocol,
+            "src_ip": _ip(row.src_ip),
+            "src_port": row.src_port,
+            "dst_ip": _ip(row.dst_ip),
+            "dst_port": row.dst_port,
+            "first_seen_utc": _ts(row.first_seen_utc),
+            "last_seen_utc": _ts(row.last_seen_utc),
+            "application_name": row.application_name,
+            "feature_version": row.feature_version,
+            "features": row.features,
+            "scope": row.scope,
+        }
+    )
+    if row.ml_label is not None:
+        out["ml"] = _clean(
+            {
+                "label": row.ml_label,
+                "score": row.ml_score,
+                "threshold": row.ml_threshold,
+                "model_version": row.model_version,
+                "feature_version": row.feature_version,
+                "predicted_at_utc": _ts(row.ml_predicted_utc),
+            }
+        )
+    return out
+
+
+CORRELATION_STATES = ("matched", "ambiguous", "pending", "unmatched")
+
+
+def incident_summaries(conn: Any, rows: list[Any]) -> list[dict[str, Any]]:
+    """IncidentSummary (contracts/openapi.yaml) for a page of incidents rows.
+
+    Fields come from the stored endpoint document. Two grouped statements cover the
+    whole page, whatever its size: correlation_summary counts the current version's
+    correlation rows by state, and ml_suspicious counts distinct flows labelled
+    "suspicious" on the matched gateway connections (duplicates of a flow seen on
+    another interface are not counted twice).
+    """
+    if not rows:
+        return []
+    keys = [(r.endpoint_id, r.incident_id, r.incident_version) for r in rows]
+    ic, gf = db.incident_correlations, db.gateway_flows
+    key_cols = (ic.c.endpoint_id, ic.c.incident_id, ic.c.incident_version)
+    on_page = tuple_(*key_cols).in_(keys)
+
+    states: dict[tuple[str, str, int], dict[str, int]] = {}
+    for ep, iid, ver, state, n in conn.execute(
+        select(*key_cols, ic.c.state, func.count())
+        .where(on_page)
+        .group_by(*key_cols, ic.c.state)
+    ):
+        states.setdefault((ep, iid, ver), {})[state] = n
+
+    suspicious = {
+        (ep, iid, ver): n
+        for ep, iid, ver, n in conn.execute(
+            select(*key_cols, func.count(gf.c.flow_id.distinct()))
+            .select_from(
+                ic.join(gf, gf.c.gateway_connection_id == ic.c.gateway_connection_id)
+            )
+            .where(
+                on_page
+                & (ic.c.state == "matched")
+                & (gf.c.ml_label == "suspicious")
+                & gf.c.duplicate_of.is_(None)
+            )
+            .group_by(*key_cols)
+        )
+    }
+
+    out = []
+    for r, key in zip(rows, keys, strict=True):
+        counts = states.get(key, {})
+        summary = {s: counts.get(s, 0) for s in CORRELATION_STATES}
+        summary["ml_suspicious"] = suspicious.get(key, 0)
+        out.append(_summary_fields(r.document, summary))
+    return out
+
+
+def _summary_fields(doc: dict[str, Any], summary: dict[str, int]) -> dict[str, Any]:
+    out = {
+        k: doc[k]
+        for k in (
+            "incident_id",
+            "incident_version",
+            "endpoint_id",
+            "os",
+            "status",
+            "severity",
+            "confidence",
+            "title",
+            "detected_at_utc",
+            "technique_ids",
+        )
+        if doc.get(k) is not None
+    }
+    # Incident.title is optional but IncidentSummary.title is required: fall back to
+    # the incident id, a label the dashboard can show, never an invented description.
+    out.setdefault("title", doc["incident_id"])
+    out["correlation_summary"] = summary
+    local = (doc.get("local_response") or {}).get("status")
+    if local is not None:
+        out["local_response_status"] = local
+    return out
+
+
+def assemble_view(conn: Any, incident_id: str) -> dict[str, Any] | None:
+    """Build the ServerIncidentView: the stored document verbatim plus the server block."""
+    inc = conn.execute(
+        select(db.incidents).where(db.incidents.c.incident_id == incident_id)
+    ).first()
+    if inc is None:
+        return None
+
+    ic = db.incident_correlations
+    corr_rows = conn.execute(
+        select(ic)
+        .where(
+            (ic.c.endpoint_id == inc.endpoint_id)
+            & (ic.c.incident_id == inc.incident_id)
+            & (ic.c.incident_version == inc.incident_version)
+        )
+        .order_by(ic.c.id)
+    ).all()
+    correlations = [
+        _clean(
+            {
+                "connection_id": r.connection_id,
+                "state": r.state,
+                "gateway_connection_id": r.gateway_connection_id,
+                "score": r.score,
+                "candidates": r.candidates if r.candidates is not None else [],
+                "basis": r.basis,
+                "note": r.note,
+                "updated_utc": _ts(r.updated_utc),
+            }
+        )
+        for r in corr_rows
+    ]
+    offsets = [
+        r.clock_offset_applied_ms
+        for r in corr_rows
+        if r.clock_offset_applied_ms is not None
+    ]
+
+    network_evidence = []
+    matched_ids = list(
+        dict.fromkeys(
+            r.gateway_connection_id
+            for r in corr_rows
+            if r.state == "matched" and r.gateway_connection_id
+        )
+    )
+    for gw_id in matched_ids:
+        gw = conn.execute(
+            select(db.gateway_connections).where(
+                db.gateway_connections.c.gateway_connection_id == gw_id
+            )
+        ).first()
+        if gw is None:
+            continue
+        flows = conn.execute(
+            select(db.gateway_flows)
+            .where(db.gateway_flows.c.gateway_connection_id == gw_id)
+            .order_by(db.gateway_flows.c.first_seen_utc, db.gateway_flows.c.flow_id)
+        ).all()
+        network_evidence.append(
+            {
+                "gateway_connection": _gateway_connection(
+                    gw, [f.flow_id for f in flows]
+                ),
+                "flows": [_flow(f) for f in flows],
+            }
+        )
+
+    rc, rr = db.response_commands, db.response_results
+    history = []
+    for r in conn.execute(
+        select(
+            rc,
+            rr.c.executed_utc,
+            rr.c.status.label("result_status"),
+            rr.c.detail,
+            rr.c.executor,
+        )
+        .outerjoin(rr, rr.c.command_id == rc.c.command_id)
+        .where(rc.c.incident_id == incident_id)
+        .order_by(rc.c.created_utc, rc.c.command_id)
+    ).all():
+        command = _clean(
+            {
+                "command_id": r.command_id,
+                "target_kind": r.target_kind,
+                "endpoint_id": r.endpoint_id,
+                "incident_id": r.incident_id,
+                "action": r.action,
+                "params": r.params,
+                "requested_by": r.requested_by,
+                "created_utc": _ts(r.created_utc),
+                "dry_run": r.dry_run,
+                "status": r.status,
+            }
+        )
+        result = None
+        if r.executor is not None:
+            result = {
+                "command_id": r.command_id,
+                "executed_utc": _ts(r.executed_utc),
+                "status": r.result_status,
+                "executor": r.executor,
+                "detail": r.detail or {},
+            }
+        history.append({"command": command, "result": result})
+
+    alert_ids = list(
+        conn.execute(
+            select(db.network_alerts.c.alert_id)
+            .where(db.network_alerts.c.incident_id == incident_id)
+            .order_by(db.network_alerts.c.alert_id)
+        ).scalars()
+    )
+
+    server: dict[str, Any] = {"received_at_utc": _ts(inc.received_at_utc)}
+    if offsets:
+        server["clock_offset_applied_ms"] = offsets[0]
+    server.update(
+        {
+            "correlations": correlations,
+            "network_evidence": network_evidence,
+            "enrichment": [],  # TODO (R7): no section 6 table links enrichment to an incident yet
+            "response_history": history,
+            "network_alert_ids": alert_ids,
+        }
+    )
+    return {"incident": inc.document, "server": server}

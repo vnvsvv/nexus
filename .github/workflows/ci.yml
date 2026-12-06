@@ -29,5 +29,68 @@ jobs:
       - run: python tools/lint_sysmon_config.py
       - run: python tools/check_samples.py
       # Each owner adds a job for their package when it exists:
-      # - run: pip install -e ./server && pytest -q server
       # - run: cd dashboard && npm ci && npm run typecheck && npm run build
+
+  server:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        # Throwaway credentials for a database that exists only for this job; not secrets.
+        env:
+          POSTGRES_USER: nexus
+          POSTGRES_PASSWORD: nexus
+          POSTGRES_DB: nexus_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nexus -d nexus_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      # The database name must contain "test", or server/tests/conftest.py skips every database test.
+      NEXUS_TEST_DB_URL: postgresql+psycopg://nexus:nexus@localhost:5432/nexus_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -e .
+      - run: pip install -r server/requirements.txt
+      - name: Verify the test database answers
+        run: |
+          python - <<'PY'
+          import os, sys
+          from sqlalchemy import create_engine, text
+
+          with create_engine(os.environ["NEXUS_TEST_DB_URL"]).connect() as conn:
+              name, version = conn.execute(
+                  text("select current_database(), current_setting('server_version')")
+              ).one()
+          print(f"connected to database {name!r}, PostgreSQL {version}")
+          if "test" not in name or version.split(".")[0] != "16":
+              sys.exit("expected PostgreSQL 16 and a database whose name contains 'test'")
+          PY
+      - name: Server tests
+        run: pytest -q server/tests -rs --junitxml="$RUNNER_TEMP/server-tests.xml"
+      # A skipped database test would leave this job green without testing anything, so any skip fails it.
+      # No test count is fixed here. If a future test must be allowed to skip in CI, change this step on purpose.
+      - name: Fail if any server test was skipped
+        run: |
+          python - <<'PY'
+          import os, sys
+          import xml.etree.ElementTree as ET
+
+          cases = list(ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "server-tests.xml")).iter("testcase"))
+          skipped = [
+              f"{case.get('classname')}::{case.get('name')}: {mark.get('message')}"
+              for case in cases
+              for mark in case.findall("skipped")
+              if mark.get("type") != "pytest.xfail"  # an xfail test did run
+          ]
+          print(f"server tests: {len(cases)} reported, {len(skipped)} skipped")
+          for line in skipped:
+              print(" ", line)
+          if not cases or skipped:
+              sys.exit("server tests did not all run")
+          PY

@@ -14,3 +14,6 @@
 - 🟡 dataset study
 ## Requests to other members
 - (name) → (name): ...
+- Rakan → Bashar: dashboard login (decided 2026-12-02: session cookie for the browser, bearer contract unchanged; gateway side in `server/README.md` "Dashboard login"). The SPA needs to: (a) call `GET /auth/session` on load and show a login form on 401; (b) `POST /auth/login` `{username,password}` same-origin, keep `csrf_token` from the response in memory; (c) send `X-CSRF-Token` on every non-GET request (pin, response) and `POST /auth/logout`; (d) go back to the login form on any 401 from `/api/v1`; (e) in dev, proxy `/auth` and `/api/v1` to the real gateway over HTTPS without injecting a token, and add the dev origin to `NEXUS_ALLOWED_ORIGINS` on dev machines only. Show `role` so `viewer` accounts do not see response buttons (the gateway enforces it anyway).
+- Rakan → Anas: document the browser session layer next to `openapi.yaml`; details in `server/CONTRACT-CHANGE-REQUEST.md`.
+- Rakan → Anas: `IncidentSummary.title` is required in `openapi.yaml` but `Incident.title` is optional. The gateway falls back to `incident_id` as the title; make one of them match?
