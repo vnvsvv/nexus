@@ -10,8 +10,8 @@ not in section 7's list but our reading of sections 2-3: `bound_events` that do 
 `bindings`, an `occurrence_id` that the record's own fields do not give, and a carried
 `event` that does not match its entry. A
 value that is well-formed but unknown (`record_format_version`, `disposition`, `evidence`)
-is not malformed: the record earns no credit (context.py) and the file no longer vouches
-for absence. Whether a record ties a run, including its event digests, matched time and
+is not malformed: the record earns no credit, and the file is not trusted, so it gives no
+credit at all and does not vouch for absence (context.py). Whether a record ties a run, including its event digests, matched time and
 trigger, is decided against the incident versions in context.py.
 """
 

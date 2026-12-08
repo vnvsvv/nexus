@@ -228,7 +228,8 @@ would misread: root classification `MIXED` and other-audit status
 `LINKED_NO_RUN_ANCHOR`, run status `CONTEXT_ONLY` (association `CONTEXT_ONLY`) and
 report status `COMPLETED_WITH_CONTEXT_ONLY_RUNS`. Every report carries `"3.0"` and a
 `detection_rates` block. Single-incident results are otherwise unchanged; new fields
-appear only when non-empty. One exception: an unassociated run whose verified process
+appear only when non-empty. With a record file the report also has
+`suppression_record_input` and `suppression_record_breakdown`. One exception: an unassociated run whose verified process
 has context evidence in a supplied incident now also gets `POSSIBLE_CONTEXT_REPEAT`
 (reason `RECORDS_NOT_SUPPLIED` when no record file is given). Its status and metrics do
 not change.
@@ -340,52 +341,76 @@ correct against one, otherwise unverifiable.
 
 A repeated run that Core added to an existing incident only as context is
 `CONTEXT_ONLY`, never detected and never missed. It needs a **Core suppression
-record**: M7 does not judge whether the engine would have suppressed the run. Core's
-recorder is part of PR #25 (A4b-B, not merged when this was written), but it writes
-another format (other field and disposition names, no bound events), which this reader
-does not accept. The Core/M7 record interface is **pending agreement**. Until then every
-record in the tests is **synthetic** (one fixture record is converted from PR #25's
-builder output by a review adapter), and with no record file no run can be
-`CONTEXT_ONLY`.
+record**: M7 does not judge whether the engine would have suppressed the run. With no
+record file no run can be `CONTEXT_ONLY`. Records follow revision 3 of the
+suppression-record interface, agreed with Core's owner. It is a lab artifact, not a
+contract object. Core produces records in PR #25 (A4b-B, not merged when this was
+written). The test fixtures hold synthetic events and real output of that builder; the
+other test records are synthetic. No record from a live lab run has been evaluated.
 
-**Record file.** JSON lines, one record per suppressed match, then one summary line.
-The fields follow design §6:
-- `record_format_version` (`"1.0"` only, for now), `occurrence_id`, `producer` (copied
-  unread), `endpoint_id`, `os`, `rule_id`, `rule_version`;
-- `root_process_instance_id`, `counting_process_instance_id` (required for NX-LIN-002);
-- `trigger_event_id` (one of the bindings), `matched_at_utc` (UTC, milliseconds, `Z`; the
-  latest bound event time);
-- `bindings` and `bound_events` (the full `HostEvent` per step, its `event_id` equal to
-  the binding);
-- `disposition` (`added_as_context`, `truncated`, `refused`, `promoted`), and
-  `incident_id` and `incident_version` (required for `added_as_context`).
+**Record file.** JSON lines, UTF-8: one record per suppressed detection, then one summary
+line. Every key is present in a record (absent values are `null`):
+`record_format_version` (`"1.0"`), `occurrence_id`, `producer` (`package`, `version`,
+`git_sha`), `endpoint_id`, `os`, `rule_id`, `rule_version`, `root_process_instance_id`,
+`counting_process_instance_id` (threshold rules only), `trigger_event_id`,
+`matched_at_utc`, `bindings`, `bound_events` (per step: `event_id`, `event_sha256`, and
+optionally the full `event`), `disposition` (`merged`, `duplicate`, `promoted`,
+`rejected`, `dropped_capacity`, `unsupported`), `reason`, `incident_id`,
+`incident_version`, `evidence` (`complete`, `partial`, `none`) and
+`already_represented`.
 
-A record that breaks any of these, or an `occurrence_id` repeated with different
-content (`CONFLICTING_SUPPRESSION_RECORD`), exits with code 2. Identical repeats count
-once.
+- `event_sha256` is the SHA-256 of the published event as canonical JSON (sorted keys,
+  no spaces, UTF-8, no NaN or infinity).
+- `occurrence_id` is the same digest of `endpoint_id`, `rule_id`, `rule_version`,
+  `root_process_instance_id`, `counting_process_instance_id`, `trigger_event_id`,
+  `matched_at_utc` and `bindings`. M7 recomputes it.
+- The summary is `{"kind": "summary", "records": n, "recording_failures": k}`, optionally
+  with all three of `lost`, `pending` and `write_failed`, which then sum to `k`.
 
-**Completeness (provisional until the Core owner confirms the format).** The file is
-complete only if its last line, and no other, is
-`{"kind": "summary", "records": n, "recording_failures": 0}`, with `n` equal to the
-number of record lines (retries included). Records in an incomplete file are still
-used; only the absence of a record is not trusted. A row that records resolve
-(`CONTEXT_ONLY`, or `AMBIGUOUS_INCIDENT` from records) from an incomplete file also gets
-the diagnostic `RECORD_FILE_INCOMPLETE`: a lost competing record cannot be ruled out, so
-C5 uniqueness is not certified. Its status is unchanged. The report lists the file under
-`suppression_record_input` (name, SHA-256, record lines, occurrences, completeness,
-failures).
+**Exit 2.** Invalid JSON or encoding, a line that is neither record nor summary, a
+missing or extra key, a summary that is not last or not unique, a partial or wrong
+breakdown, a malformed digest or id, one `occurrence_id` with different content (exact
+duplicate lines collapse), `bound_events` that do not match `bindings`, an
+`occurrence_id` the record's fields do not give, or a carried `event` that is not a
+`HostEvent` with its entry's id and digest.
 
-**C1-C5.** A run is `CONTEXT_ONLY` only if a record:
-1. names its endpoint, OS and scenario rule, with disposition `added_as_context` (C1);
-2. names a supplied incident version holding every bound event, as an exact copy, with
-   at least one in the `context` role (C2). That version is the named one if supplied,
-   otherwise the latest later one. Under A4b-B a later version can drop context an
-   earlier one held, so a failure on a later version is reported as
-   `RECORD_NAMED_VERSION_NOT_SUPPLIED`, not as the record's absence. The record's
-   `root_process_instance_id` must equal that version's root
-   (`RECORD_ROOT_CONTRADICTS_INCIDENT` otherwise).
-3. passes today's binding checks (type, predicates, lineage, witness set) as one more
-   rule match, and the run's association test on its **context** events alone (C3);
+**Complete and trusted** are separate, and both are listed under
+`suppression_record_input` (with name, SHA-256, record lines, occurrences, failures).
+
+- `records_file_complete`: exactly one summary line, last, whose `records` equals the
+  record lines and whose `recording_failures` is 0. Records of an incomplete file are
+  still used, the absence of a record is not trusted, and a row resolved from records
+  gets `RECORD_FILE_INCOMPLETE`: a lost competing record cannot be ruled out, so C5
+  uniqueness is not certified (`uniqueness_certified: false`).
+- `records_file_trusted`: false when any record has an unknown
+  `record_format_version`, `disposition` or `evidence`, an unknown rule, a digest that
+  does not match, a root that differs, or a missing version (digests, roots and
+  versions are checked for `merged`/`duplicate` records with `complete` evidence).
+  `untrusted_because` counts them. **An untrusted file earns no `CONTEXT_ONLY` at
+  all**; the runs it would have credited get `RECORD_FILE_UNTRUSTED`.
+
+Both rules await the Core owner's confirmation. Each is one constant in `context.py`:
+`UNTRUSTING_FAILURES` and `CREDIT_FROM_INCOMPLETE_FILE`.
+
+**Per record.** `suppression_record_breakdown` (and a table in the Markdown) shows each
+record's disposition, evidence as Core recorded it, whether it gave credit, and
+`reason_code`: `CONTEXT_ONLY_CREDIT`, one of the `RECORD_*` reasons below,
+`NO_MATCHING_RUN`, `CONTEXT_RECORD_TIES_MULTIPLE_RUNS`,
+`MULTIPLE_CONTEXT_REPRESENTATIONS`, `RECORD_FILE_UNTRUSTED`, `RECORD_FILE_INCOMPLETE`,
+`REPEATS_DETECTED_RUN` or `RUN_ALREADY_ANCHORED`. Unknown values are listed in
+`unknown_values`.
+
+**C1-C5.** A run is `CONTEXT_ONLY` only if a record of a trusted file:
+1. names its endpoint, OS and scenario rule, with a canonical rule version,
+   disposition `merged` or `duplicate` and `evidence: complete` (C1);
+2. names a supplied incident version in which every bound event is published with the
+   record's digest, at least one in the `context` role (C2). Only that exact version is
+   checked: a later one may have dropped context, so it is never used instead. The
+   record's root must equal that version's root;
+3. has its trigger among the bindings, `matched_at_utc` equal to the latest bound event
+   and a counting process exactly when the rule is a threshold rule, passes the binding
+   checks (type, predicates, lineage, witness set) as one more rule match, and passes
+   the run's association test on its **context** events alone (C3);
 
 and the run has no anchor anywhere (C4). Several records may tie one run if they all
 name the same incident (C5). Records placing the run in different incidents
@@ -420,19 +445,45 @@ run stays `UNVERIFIABLE` in the detected run's precision.
 has `context` evidence in any supplied incident version (not only the latest: under
 A4b-B a later version can drop context an earlier one held) keeps its status and gets
 this diagnostic, with `possible_context_repeat_reason`. So does such a run when a record
-naming an unsupplied version was checked on a later version that still holds the run's
-process (its context events may have been dropped). The reasons:
+names an unsupplied version and a later supplied version still holds the run's process
+(used for the flag only). The reasons:
 - `RECORDS_NOT_SUPPLIED`;
-- `NO_SUPPRESSION_RECORD` (a complete file with no record for that rule and endpoint);
-- `RECORDS_INCOMPLETE`;
-- otherwise the furthest condition any such record reached: `RECORD_NOT_IN_INCIDENT`,
-  then `RECORD_NAMED_VERSION_NOT_SUPPLIED` (the record's incident is supplied, its
-  named version is not, and no later version ties it), then
-  `RECORD_VERSION_LACKS_EVIDENCE`, then `RECORD_ROOT_CONTRADICTS_INCIDENT`, then
+- `NO_SUPPRESSION_RECORD` (a complete, trusted file with no record for that rule and
+  endpoint);
+- `RECORDS_INCOMPLETE` or `RECORDS_UNTRUSTED` (the file cannot vouch for absence, or its
+  credit is withheld);
+- otherwise the furthest condition any such record reached, in this order:
+  `RECORD_VALUE_UNKNOWN`, `RECORD_RULE_UNKNOWN`, `RECORD_DISPOSITION_NO_CREDIT`,
+  `RECORD_EVIDENCE_INCOMPLETE`, `RECORD_NOT_IN_INCIDENT`,
+  `RECORD_NAMED_VERSION_NOT_SUPPLIED`, `RECORD_VERSION_LACKS_EVIDENCE`,
+  `RECORD_EVENT_DIGEST_MISMATCH`, `RECORD_ROOT_CONTRADICTS_INCIDENT`,
   `RECORD_NOT_TIED`.
 
-The ordering rule is **provisional** and names the reason only, never a status or
-metric.
+A run whose record says `complete` where M7 finds a bound event missing or different
+also gets `RECORD_EVIDENCE_DISAGREES`. The ordering rule is **provisional** and names
+the reason only, never a status or metric.
+
+**Lab writer.** `endpoint-linux/tools/suppression_record_writer.py` writes the file in an
+isolated lab run. It imports nothing from Core; the lab script passes it a builder with
+recording enabled (`max_suppression_records` above 0) and the producer metadata.
+
+```python
+with SuppressionRecordWriter(path, builder, producer) as records:
+    ...  # feed events to the builder
+    records.drain()  # often enough that Core's buffer never evicts
+```
+
+- `path` must not exist.
+- Exact duplicate records are written once. The same `occurrence_id` with other content
+  keeps the first line and counts the second in `write_failed`.
+- `records` counts the lines actually written. `lost` is the builder's loss count since
+  the last summary (pass the previous writer's `lost_total` as `lost_before`), `pending`
+  the count at close, so freeze and publish the last versions before leaving the block.
+- The summary is written last, on an error exit too. It describes the recorder, not
+  whether the lab run finished.
+- If a Core call fails, the summary has no breakdown and a non-zero
+  `recording_failures`.
+- A killed process leaves no summary, so M7 reads the file as incomplete.
 
 **Detection rates (M13).** `detection_rates` gives, for the session and per scenario,
 two rates side by side with their counts:
