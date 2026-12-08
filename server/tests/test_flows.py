@@ -29,6 +29,16 @@ CLIENT, SERVER = "10.0.0.1", "10.0.0.2"
 T0 = 1_700_000_000
 
 MID_FLOW = [("s", "PA", 1514), ("c", "A", 52), ("s", "PA", 600), ("c", "FA", 52)]
+# Server first, and unequal per direction (server 4 packets over 50 ms, client 2 over
+# 20 ms), so a missed swap of any directional feature changes the result.
+MID_FLOW_UNEVEN = [
+    ("s", "PA", 1514),
+    ("c", "A", 52),
+    ("s", "PA", 600),
+    ("c", "A", 52),
+    ("s", "PA", 700),
+    ("s", "PA", 800),
+]
 
 # (sender, TCP flags, IP size). Packet i is sent at T0 + 10 ms * i.
 EXCHANGE = [
@@ -171,9 +181,11 @@ class StubClassifier:
         )
 
 
-def add_connection(engine, client_port: int, *, first=T0_UTC, last=None) -> str:
+def add_connection(
+    engine, client_port: int, *, first=T0_UTC, last=None, gid: str | None = None
+) -> str:
     """A conntrack row with the client as initiator (orig direction)."""
-    gid = f"gw:conn-test{client_port}"
+    gid = gid or f"gw:conn-test{client_port}"
     with engine.begin() as c:
         c.execute(
             db.gateway_connections.insert().values(
@@ -230,8 +242,10 @@ def test_linked_flow_is_stored_scored_and_schema_valid(engine, tmp_path):
 @requires_db
 def test_reversed_flow_is_oriented_by_conntrack(engine, tmp_path):
     """Server spoke first (capture started mid-connection, or a timeout split the flow)."""
-    pcap = write_pcap(tmp_path / "mid.pcap", MID_FLOW, client_port=40001)
+    pcap = write_pcap(tmp_path / "mid.pcap", MID_FLOW_UNEVEN, client_port=40001)
     as_seen = flow_features(only_flow(pcap))
+    assert as_seen.in_pkts != as_seen.out_pkts
+    assert as_seen.duration_in_ms != as_seen.duration_out_ms
     add_connection(engine, 40001)
     clf = StubClassifier()
     stats = run(engine, pcap, clf)
@@ -275,6 +289,59 @@ def test_connection_outside_the_time_window_is_not_linked(engine, tmp_path):
     stats = run(engine, write_pcap(tmp_path / "known.pcap", EXCHANGE))
     assert stats["unlinked"] == 1
     assert stored(engine)[0].gateway_connection_id is None
+
+
+# MID_FLOW spans T0 .. T0 + 30 ms; the link window is that span +/- 2 s, edges included.
+FLOW_FIRST = T0_UTC
+FLOW_LAST = T0_UTC + timedelta(milliseconds=30)
+MS = timedelta(milliseconds=1)
+
+
+@requires_db
+@pytest.mark.parametrize(
+    ("first", "last", "linked"),
+    [
+        # connection closed exactly 2 s before the flow started: linked
+        (FLOW_FIRST - timedelta(seconds=3), FLOW_FIRST - timedelta(seconds=2), True),
+        # ... 1 ms earlier: not linked
+        (
+            FLOW_FIRST - timedelta(seconds=3),
+            FLOW_FIRST - timedelta(seconds=2) - MS,
+            False,
+        ),
+        # connection started exactly 2 s after the flow ended: linked
+        (FLOW_LAST + timedelta(seconds=2), None, True),
+        # ... 1 ms later: not linked
+        (FLOW_LAST + timedelta(seconds=2) + MS, None, False),
+    ],
+)
+def test_link_window_edges(engine, tmp_path, first, last, linked):
+    add_connection(engine, 40001, first=first, last=last)
+    run(engine, write_pcap(tmp_path / "mid.pcap", MID_FLOW, client_port=40001))
+    [row] = stored(engine)
+    assert (row.gateway_connection_id is not None) is linked
+
+
+@requires_db
+def test_nearest_candidate_wins_and_ties_are_deterministic(engine, tmp_path):
+    pcap = write_pcap(tmp_path / "mid.pcap", MID_FLOW, client_port=40001)
+    near = add_connection(
+        engine, 40001, first=FLOW_FIRST - timedelta(seconds=1), gid="gw:conn-near"
+    )
+    add_connection(
+        engine, 40001, first=FLOW_FIRST - timedelta(seconds=2), gid="gw:conn-far"
+    )
+    run(engine, pcap)
+    assert stored(engine)[0].gateway_connection_id == near
+
+
+@requires_db
+def test_exact_tie_picks_the_lowest_connection_id(engine, tmp_path):
+    pcap = write_pcap(tmp_path / "mid.pcap", MID_FLOW, client_port=40001)
+    for gid in ("gw:conn-b", "gw:conn-a", "gw:conn-c"):
+        add_connection(engine, 40001, first=FLOW_FIRST, gid=gid)
+    run(engine, pcap)
+    assert stored(engine)[0].gateway_connection_id == "gw:conn-a"
 
 
 @requires_db

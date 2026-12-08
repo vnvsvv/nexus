@@ -174,7 +174,10 @@ def find_connection(engine: Engine, flow: Any) -> Any | None:
             g.c.first_seen_utc <= last + LINK_SLACK,
             func.coalesce(g.c.last_seen_utc, func.now()) >= first - LINK_SLACK,
         )
-        .order_by(func.abs(func.extract("epoch", g.c.first_seen_utc - first)))
+        .order_by(
+            func.abs(func.extract("epoch", g.c.first_seen_utc - first)),
+            g.c.gateway_connection_id,  # exact tie: deterministic, not arbitrary
+        )
         .limit(1)
     )
     with engine.connect() as c:
