@@ -361,6 +361,7 @@ class Resolution:
     context: dict[int, list[int]]  # run -> records tying it alone
     competing: dict[int, list[int]]
     own_repeats: Counter[int]
+    evaluated: set[int]
 
     def context_only(self) -> dict[int, str]:
         """Run -> its single context incident (C5 compatible records only); empty when the
@@ -415,7 +416,14 @@ def resolve_context(
         elif len(tied) == 1 and next(iter(tied)) in evaluated:
             own_repeats[next(iter(tied))] += 1
     return Resolution(
-        records, placements, levels, unanchored, dict(context), dict(competing), own_repeats
+        records,
+        placements,
+        levels,
+        unanchored,
+        dict(context),
+        dict(competing),
+        own_repeats,
+        evaluated,
     )
 
 
@@ -533,6 +541,70 @@ def apply_context_records(
             row["diagnostics"].append("RECORD_EVIDENCE_DISAGREES")
     for index in uncredited:
         results[index]["diagnostics"] += withheld
+
+
+def record_reason(position: int, resolution: Resolution) -> str:
+    """Why record `position` gave no CONTEXT_ONLY credit. Its own failure comes first; a
+    record that ties a run then names what stopped the credit."""
+    placement, levels = resolution.placements[position], resolution.levels[position]
+    if placement.level != TIED:
+        return REASONS[placement.level]
+    tied = {i for i, level in enumerate(levels) if level == TIED}
+    if not tied:
+        return "RECORD_NOT_TIED" if max(levels, default=NO_RECORD) else "NO_MATCHING_RUN"
+    if any(position in positions for positions in resolution.competing.values()):
+        return "CONTEXT_RECORD_TIES_MULTIPLE_RUNS"
+    for index, positions in resolution.context.items():
+        if position in positions:
+            entries = resolution.records.entries  # type: ignore[union-attr]
+            if len({entries[p].record.incident_id for p in positions}) > 1:
+                return "MULTIPLE_CONTEXT_REPRESENTATIONS"
+            if index in resolution.competing:
+                return "CONTEXT_RECORD_TIES_MULTIPLE_RUNS"
+            return credit_withheld(resolution.records)[0]
+    return "REPEATS_DETECTED_RUN" if tied & resolution.evaluated else "RUN_ALREADY_ANCHORED"
+
+
+def record_breakdown(runs: list[Run], resolution: Resolution) -> list[dict[str, Any]]:
+    """One row per record (exact duplicate lines collapsed): what Core wrote, whether M7
+    gave CONTEXT_ONLY credit, and why not. `evidence` is Core's claim; None means the
+    record carries none. Values M7 does not know are listed in `unknown_values`."""
+    records = resolution.records
+    if records is None:
+        return []
+    credited = {
+        position: runs[index].source["name"]
+        for index in resolution.context_only()
+        for position in resolution.context[index]
+    }
+    rows = []
+    for position, entry in enumerate(records.entries):
+        record = entry.record
+        row: dict[str, Any] = {
+            "line": entry.line,
+            "occurrence_id": record.occurrence_id,
+            "rule_id": record.rule_id,
+            "rule_version": record.rule_version,
+            "disposition": record.disposition,
+            "evidence": record.evidence,
+            "credit": position in credited,
+            "reason_code": "CONTEXT_ONLY_CREDIT"
+            if position in credited
+            else record_reason(position, resolution),
+        }
+        unknown = record.unknown_values()
+        if not record.rule_known():
+            unknown.append("rule_id/rule_version")
+        if unknown:
+            row["unknown_values"] = unknown
+        if resolution.placements[position].evidence_disagrees:
+            row["evidence_disagrees"] = True
+        if position in credited:
+            row["run"] = credited[position]
+            # C5 uniqueness needs a complete, trusted file (rev 3 section 7).
+            row["uniqueness_certified"] = records.complete and records.trusted
+        rows.append(row)
+    return rows
 
 
 def detection_rates(results: list[dict[str, Any]]) -> dict[str, Any]:

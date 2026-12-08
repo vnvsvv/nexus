@@ -835,9 +835,11 @@ def test_record_repeating_the_detected_runs_own_activity_is_informational(tmp_pa
         "bound_events": digests({"bin": start, "net": event}),
     }
     identify(value)
-    (r1,) = compare(tmp_path, [host], [m1], [value, summary(1)])["runs"]
+    report = compare(tmp_path, [host], [m1], [value, summary(1)])
+    (r1,) = report["runs"]
     assert r1["status"] == "EVALUATED"
     assert r1["own_repeat_records"] == 1
+    assert breakdown(report) == [("merged", "complete", False, "REPEATS_DETECTED_RUN")]
 
 
 REQUIRED_KEYS = [
@@ -1019,6 +1021,99 @@ def test_real_record_with_a_rewritten_root_and_the_old_id_is_malformed(tmp_path)
     incidents, manifests, lines = eviction_fixture()
     first = json.loads(lines[0]) | {"root_process_instance_id": f"{ENDPOINT}:p2"}
     compare(tmp_path, incidents, manifests, [json.dumps(first), *lines[1:]], expected_exit=2)
+
+
+def breakdown(report):
+    """Per record: (disposition, evidence, credit, reason_code), in file order."""
+    return [
+        (r["disposition"], r["evidence"], r["credit"], r["reason_code"])
+        for r in report["suppression_record_breakdown"]
+    ]
+
+
+def test_every_record_has_a_breakdown_row(tmp_path, case):
+    host, second, m1, m2 = case
+    first, _ = l2_run(1)
+    lines = [
+        record(second, host),
+        record(second, host, trigger="bin", disposition="rejected", evidence=None, incident_id=None,
+               incident_version=None, root_process_instance_id=f"{ENDPOINT}:other"),
+        record(second, host, trigger="bin", evidence="partial"),
+        record(second, host, rule_id="NX-LIN-001"),
+        record(second, host, matched_at_utc=stamp(59)),
+        record(first, host),
+    ]
+    report = compare(tmp_path, [host], [m1, m2], [*lines, summary(6)])
+    assert breakdown(report) == [
+        ("merged", "complete", True, "CONTEXT_ONLY_CREDIT"),
+        ("rejected", None, False, "RECORD_DISPOSITION_NO_CREDIT"),
+        ("merged", "partial", False, "RECORD_EVIDENCE_INCOMPLETE"),
+        ("merged", "complete", False, "NO_MATCHING_RUN"),
+        ("merged", "complete", False, "RECORD_NOT_TIED"),
+        ("merged", "complete", False, "RECORD_NOT_IN_INCIDENT"),
+    ]
+    rows = report["suppression_record_breakdown"]
+    assert [r["line"] for r in rows] == [1, 2, 3, 4, 5, 6]
+    assert [r["occurrence_id"] for r in rows] == [line["occurrence_id"] for line in lines]
+    assert (rows[0]["run"], rows[0]["uniqueness_certified"]) == ("1.json", True)
+    assert "run" not in rows[1] and "uniqueness_certified" not in rows[1]
+    assert "| 2 |" in report["markdown"] and "RECORD_DISPOSITION_NO_CREDIT" in report["markdown"].replace("\\_", "_")
+    assert "| not recorded |" in report["markdown"]
+
+
+def test_breakdown_of_an_untrusted_file(tmp_path, case):
+    host, second, m1, m2 = case
+    lines = [record(second, host), record(second, host, trigger="bin", disposition="archived"), summary(2)]
+    report = compare(tmp_path, [host], [m1, m2], lines)
+    assert breakdown(report) == [
+        ("merged", "complete", False, "RECORD_FILE_UNTRUSTED"),
+        ("archived", "complete", False, "RECORD_VALUE_UNKNOWN"),
+    ]
+    assert report["suppression_record_breakdown"][1]["unknown_values"] == ["disposition"]
+    assert "archived (unknown value)" in report["markdown"]
+
+
+def test_breakdown_never_certifies_or_confirms_an_incomplete_file(tmp_path, case):
+    host, second, m1, m2 = case
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host)])
+    (row,) = report["suppression_record_breakdown"]
+    assert (row["credit"], row["uniqueness_certified"]) == (True, False)
+    assert "uniqueness not certified" in report["markdown"]
+    assert "confirmed" not in json.dumps(report).lower()
+
+
+def test_breakdown_collapses_exact_duplicate_lines(tmp_path, case):
+    host, second, m1, m2 = case
+    value = record(second, host)
+    report = compare(tmp_path, [host], [m1, m2], [value, value, summary(2)])
+    assert breakdown(report) == [("merged", "complete", True, "CONTEXT_ONLY_CREDIT")]
+
+
+def test_breakdown_reasons_for_ambiguous_records(tmp_path, case):
+    host, second, m1, m2 = case
+    third, _ = l2_run(3)
+    elsewhere = with_context(third, second)
+    lines = [record(second, host), record(second, elsewhere, trigger="bin"), summary(2)]
+    report = compare(tmp_path / "a", [host, elsewhere], [m1, m2], lines)
+    assert [r["reason_code"] for r in report["suppression_record_breakdown"]] == [
+        "MULTIPLE_CONTEXT_REPRESENTATIONS"
+    ] * 2
+    twin = deepcopy(m2) | {"start_utc": stamp(39.999)}
+    report = compare(tmp_path / "b", [host], [m1, m2, twin], [record(second, host), summary(1)])
+    assert breakdown(report) == [("merged", "complete", False, "CONTEXT_RECORD_TIES_MULTIPLE_RUNS")]
+
+
+def test_breakdown_escapes_untrusted_text(tmp_path, case):
+    host, second, m1, m2 = case
+    value = record(second, host, disposition="x|y\nz")
+    report = compare(tmp_path, [host], [m1, m2], [value, summary(1)])
+    row = next(line for line in report["markdown"].splitlines() if "unknown value" in line and line.startswith("| 1 |"))
+    assert "x\\|y z" in row
+
+
+def test_report_without_records_has_no_breakdown(tmp_path, case):
+    host, _, m1, m2 = case
+    assert "suppression_record_breakdown" not in compare(tmp_path, [host], [m1, m2])
 
 
 def test_summary_breakdown_that_sums_is_loaded_and_reported(tmp_path, case):

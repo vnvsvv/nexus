@@ -41,6 +41,7 @@ def render_summary(report: dict[str, Any]) -> str:
         f"Incident input **{inline(inputs['name'])}** (SHA-256 `{inputs['sha256']}`).",
         "",
         *record_input_lines(report),
+        *record_breakdown_lines(report),
         *rate_lines(report["detection_rates"]),
         "",
         "Precision measures agreement among unique reported claims. Coverage measures how many independently expected relationships were verified. The passing-audit count requires a verified relationship with valid supporting evidence at the relationship level.",
@@ -311,6 +312,42 @@ def render_summary(report: dict[str, Any]) -> str:
         *(f"- {item}" for item in report["limitations"]),
     ]
     return "\n".join(lines) + "\n"
+
+
+def recorded_value(row: dict[str, Any], name: str) -> str:
+    if row[name] is None:
+        return "not recorded"
+    unknown = " (unknown value)" if name in row.get("unknown_values", []) else ""
+    return inline(row[name]) + unknown
+
+
+def record_breakdown_lines(report: dict[str, Any]) -> list[str]:
+    rows = report.get("suppression_record_breakdown")
+    if not rows:
+        return []
+    lines = [
+        "| Line | Occurrence | Rule | Disposition | Evidence (as recorded) | Credit | Reason |",
+        "|---:|---|---|---|---|---|---|",
+    ]
+    for row in rows:
+        unknown = row.get("unknown_values", [])
+        rule = f"{inline(row['rule_id'])} {inline(row['rule_version'])}"
+        if "rule_id/rule_version" in unknown:
+            rule += " (unknown value)"
+        credit = "no"
+        if row["credit"]:
+            credit = f"yes, {inline(row['run'])}"
+            if not row["uniqueness_certified"]:
+                credit += " (file incomplete: uniqueness not certified)"
+        reason = row["reason_code"]
+        if row.get("evidence_disagrees"):
+            reason += ", RECORD_EVIDENCE_DISAGREES"
+        lines.append(
+            f"| {row['line']} | {inline(row['occurrence_id'][:12])} | {rule} | "
+            f"{recorded_value(row, 'disposition')} | {recorded_value(row, 'evidence')} | "
+            f"{credit} | {inline(reason)} |"
+        )
+    return [*lines, ""]
 
 
 def record_input_lines(report: dict[str, Any]) -> list[str]:

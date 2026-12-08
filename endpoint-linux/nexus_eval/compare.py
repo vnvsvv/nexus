@@ -1034,7 +1034,12 @@ def evaluate(
     records: "RecordFile | None" = None,
 ) -> dict[str, Any]:
     # context.py builds on this module, so it is imported here, not at the top.
-    from .context import apply_context_records, detection_rates, resolve_context
+    from .context import (
+        apply_context_records,
+        detection_rates,
+        record_breakdown,
+        resolve_context,
+    )
 
     rule_steps()
     evidence_by_identity = {
@@ -1588,6 +1593,7 @@ def evaluate(
     }
     if records is not None:
         report["suppression_record_input"] = records.summary()
+        report["suppression_record_breakdown"] = record_breakdown(runs, resolution)
     if incident_links is not None:
         report["incident_links"] = incident_links
     return report
