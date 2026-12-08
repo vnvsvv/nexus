@@ -3,8 +3,10 @@
 # to abuse.ch and VirusTotal only (enforce at the gateway firewall if you can).
 # Install: copy to /etc/systemd/system/, then
 #   systemctl daemon-reload && systemctl enable --now nexus-ti
-# The environment file holds NEXUS_DB_URL, NEXUS_ABUSECH_AUTH_KEY and NEXUS_VT_API_KEY:
-# chmod 600, owned by root (systemd reads it before dropping to the nexus user).
+# /etc/nexus/nexus.env is shared by the NEXUS units (NEXUS_DB_URL, ...). The TI keys
+# (NEXUS_ABUSECH_AUTH_KEY, NEXUS_VT_API_KEY) live ONLY in /etc/nexus/nexus-ti.env, which
+# no other unit loads, so nexus-api never holds them. Both files: root-owned, chmod 600
+# (systemd reads them before dropping to the nexus user).
 [Unit]
 Description=NEXUS threat intel enrichment (nexus-ti)
 After=network-online.target postgresql.service
@@ -16,6 +18,7 @@ User=nexus
 Group=nexus
 WorkingDirectory=/opt/nexus/app
 EnvironmentFile=/etc/nexus/nexus.env
+EnvironmentFile=/etc/nexus/nexus-ti.env
 ExecStart=/opt/nexus/venv/bin/python -m server.ti
 Restart=on-failure
 RestartSec=5

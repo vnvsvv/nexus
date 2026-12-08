@@ -56,6 +56,11 @@ from server import db
 from server.correlator import _psycopg_dsn, wait_for_notify
 
 log = logging.getLogger("nexus.ti")
+# httpx logs every request URL at INFO, and the MalwareBazaar export URL carries the
+# abuse.ch key in its path. Keep both client loggers quiet for every entry point that
+# imports this module (nexus-ti, manage ti-refresh).
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -97,7 +102,9 @@ DOMAIN_RE = re.compile(
 
 VT_URL = "https://www.virustotal.com/api/v3/files/{sha256}"
 VT_GUI = "https://www.virustotal.com/gui/file/{sha256}"
-VT_MALICIOUS_MIN = 3  # engines saying malicious before the verdict is "malicious"
+VT_MALICIOUS_MIN = 3
+VT_LOCK = 0x4E585449  # advisory lock id ("NXTI") for the VirusTotal counters
+FEED_LOCK = 0x4E584644  # advisory lock id ("NXFD"): one feed load at a time  # engines saying malicious before the verdict is "malicious"
 USER_AGENT = "nexus-ti/1.0"
 BATCH = 5000
 FEED_RETRY_S = 900  # a failed feed is retried after 15 min, not at the next 60 s tick
@@ -500,6 +507,11 @@ class TokenBucket:
         self._refill()
         return 0.0 if self.tokens >= 1 else (1 - self.tokens) * 60 / self.rate
 
+    def spend(self, n: int) -> None:
+        """Start below full, e.g. after a restart that followed recent requests."""
+        self._refill()
+        self.tokens = max(0.0, self.tokens - n)
+
 
 class VtRateLimited(Exception):
     """HTTP 429 from VirusTotal: back off for a minute."""
@@ -514,6 +526,8 @@ def vt_summary(sha256: str, status: int, body: dict[str, Any] | None) -> dict[st
     if status == 404 or not body:
         return {"found": False}
     attrs = body.get("data", {}).get("attributes", {})
+    if not isinstance(attrs, dict):
+        raise ValueError("data.attributes missing")
     stats = attrs.get("last_analysis_stats", {}) or {}
     out: dict[str, Any] = {
         "found": True,
@@ -568,9 +582,18 @@ def vt_enrichment(
     )
 
 
+class VtError(Exception):
+    """Timeout, 5xx or an answer that is not the expected JSON: not cached, retried."""
+
+
+VT_RETRY_S = (
+    600  # a hash whose lookup failed waits 10 min, the rest of the queue goes on
+)
+
+
 class VirusTotal:
-    """GET /api/v3/files/{sha256} with a token bucket. The daily cap is enforced by the
-    caller from ti_lookups, so it survives restarts."""
+    """GET /api/v3/files/{sha256} with a token bucket. The caller counts every attempt
+    (on_attempt) in ti_state, which enforces the daily cap across restarts."""
 
     def __init__(
         self,
@@ -583,16 +606,28 @@ class VirusTotal:
         self.headers = {"x-apikey": api_key, "User-Agent": USER_AGENT}
         self.bucket = TokenBucket(per_minute, clock)
         self.blocked_until = 0.0
+        self.retry_after: dict[str, float] = {}
         self.clock = clock
 
     def ready_in(self) -> float:
         return max(self.blocked_until - self.clock(), self.bucket.wait_s())
 
-    def lookup(self, sha256: str) -> dict[str, Any] | None:
+    def waiting(self, sha256: str) -> bool:
+        return self.retry_after.get(sha256, 0.0) > self.clock()
+
+    def lookup(
+        self, sha256: str, on_attempt: Callable[[], None] | None = None
+    ) -> dict[str, Any] | None:
         """Summary dict, or None when no token is free right now."""
         if self.clock() < self.blocked_until or not self.bucket.take():
             return None
-        r = self.client.get(VT_URL.format(sha256=sha256), headers=self.headers)
+        if on_attempt is not None:
+            on_attempt()
+        try:
+            r = self.client.get(VT_URL.format(sha256=sha256), headers=self.headers)
+        except httpx.HTTPError as exc:
+            self.retry_after[sha256] = self.clock() + VT_RETRY_S
+            raise VtError(f"{type(exc).__name__}: {exc}") from exc
         if r.status_code == 429:
             self.blocked_until = self.clock() + 60
             raise VtRateLimited()
@@ -600,8 +635,16 @@ class VirusTotal:
             raise VtAuthError(f"VirusTotal answered {r.status_code}")
         if r.status_code == 404:
             return vt_summary(sha256, 404, None)
-        r.raise_for_status()
-        return vt_summary(sha256, 200, r.json())
+        try:
+            if r.status_code != 200:
+                raise ValueError(f"HTTP {r.status_code}")
+            body = r.json()
+            if not isinstance(body, dict):
+                raise ValueError("answer is not a JSON object")
+            return vt_summary(sha256, 200, body)
+        except (ValueError, TypeError, AttributeError) as exc:
+            self.retry_after[sha256] = self.clock() + VT_RETRY_S
+            raise VtError(str(exc)[:200]) from exc
 
 
 # ---------------------------------------------------------------- building enrichment
@@ -683,11 +726,21 @@ class _CountingLines:
 
     def __init__(self, text: IO[str], limit: int) -> None:
         self.text, self.limit, self.lines, self.bytes = text, limit, 0, 0
+        self.comments = self.data = 0
+
+    def legit_empty(self) -> bool:
+        """A real feed with no entries: abuse.ch header comments and nothing else."""
+        return self.comments > 0 and self.data == 0
 
     def __iter__(self) -> Iterator[str]:
         for line in self.text:
             self.lines += 1
             self.bytes += len(line)
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                self.comments += 1
+            elif stripped:
+                self.data += 1
             if self.bytes > self.limit:
                 raise ValueError("feed file larger than NEXUS_TI_MAX_DOWNLOAD_MB")
             yield line
@@ -714,6 +767,7 @@ def load_indicators(
     now: datetime,
     accumulate: bool,
     retention_days: int,
+    legit_empty: Callable[[], bool] = lambda: False,
 ) -> LoadResult:
     """Upsert one feed in one transaction, then expire its old rows.
 
@@ -721,11 +775,15 @@ def load_indicators(
     feeds (the 48 h 'recent' exports) keep rows for retention_days after their last
     sighting. Rows owned by the lab file are never taken over by a downloaded feed.
     A load that yields nothing while the source already has rows is refused (an HTML
-    error page or an auth failure looks exactly like that).
+    error page or an auth failure looks exactly like that), unless legit_empty() says
+    the file was a real, empty feed: comment lines and no data lines.
     """
     t = db.ti_indicators
     res = LoadResult(source)
     with engine.begin() as conn:
+        # One load at a time (nexus-ti and a manual ti-refresh/ti-import), so the
+        # hash-list version written at the end always matches the committed list.
+        conn.execute(select(func.pg_advisory_xact_lock(FEED_LOCK)))
         batch: dict[tuple[str, str], dict[str, Any]] = {}
         for ind in indicators:
             batch[(ind.type, ind.value)] = {
@@ -742,7 +800,7 @@ def load_indicators(
                 batch.clear()
         if batch:
             res.rows += _upsert(conn, list(batch.values()))
-        if res.rows == 0:
+        if res.rows == 0 and not legit_empty():
             existing = conn.execute(
                 select(func.count()).select_from(t).where(t.c.source == source)
             ).scalar_one()
@@ -848,6 +906,7 @@ def import_file(
                 now=now,
                 accumulate=accumulate,
                 retention_days=cfg.retention_days,
+                legit_empty=counted.legit_empty,
             )
             res.lines = counted.lines
     except Exception as exc:
@@ -916,35 +975,52 @@ def redact(url: str, secret: str | None) -> str:
     return url.replace(secret, "***") if secret else url
 
 
+MAX_REDIRECTS = 5
+
+
 def download(
     url: str, dest: Path, cfg: TiConfig, client: httpx.Client | None = None
 ) -> int:
     """Stream url to dest with a size limit. The abuse.ch Auth-Key goes in a header and,
-    where the URL template asks for it, in the path. Returns bytes written."""
-    headers = {"User-Agent": USER_AGENT}
-    if cfg.abusech_auth_key:
-        headers["Auth-Key"] = cfg.abusech_auth_key
-    real = url.replace("{auth_key}", cfg.abusech_auth_key or "")
+    where the URL template asks for it, in the path. Returns bytes written.
+
+    Redirects are followed by hand: the Auth-Key header is sent only to the host of the
+    configured URL (httpx would forward it to any host; it strips only Authorization).
+    """
+    key = cfg.abusech_auth_key
+    real = url.replace("{auth_key}", key or "")
+    origin = httpx.URL(real).host
     limit = cfg.max_download_mb * 1024 * 1024
     own = client is None
-    client = client or httpx.Client(timeout=120.0, follow_redirects=True)
+    client = client or httpx.Client(timeout=120.0)
     written = 0
     try:
-        with client.stream("GET", real, headers=headers) as r:
-            if r.status_code != 200:
-                raise RuntimeError(f"HTTP {r.status_code}")
-            with open(dest, "wb") as out:
-                for chunk in r.iter_bytes():
-                    written += len(chunk)
-                    if written > limit:
-                        raise RuntimeError(
-                            "download larger than NEXUS_TI_MAX_DOWNLOAD_MB"
-                        )
-                    out.write(chunk)
+        current = httpx.URL(real)
+        for _ in range(MAX_REDIRECTS + 1):
+            headers = {"User-Agent": USER_AGENT}
+            if key and current.host == origin:
+                headers["Auth-Key"] = key
+            with client.stream(
+                "GET", current, headers=headers, follow_redirects=False
+            ) as r:
+                if r.is_redirect:
+                    current = current.join(r.headers["location"])
+                    continue
+                if r.status_code != 200:
+                    raise RuntimeError(f"HTTP {r.status_code}")
+                with open(dest, "wb") as out:
+                    for chunk in r.iter_bytes():
+                        written += len(chunk)
+                        if written > limit:
+                            raise RuntimeError(
+                                "download larger than NEXUS_TI_MAX_DOWNLOAD_MB"
+                            )
+                        out.write(chunk)
+                return written
+        raise RuntimeError(f"more than {MAX_REDIRECTS} redirects")
     finally:
         if own:
             client.close()
-    return written
 
 
 def refresh_feed(
@@ -1189,20 +1265,30 @@ def sweep(
     return counts
 
 
-def vt_queue(conn: Connection, limit: int) -> list[str]:
-    """Hashes shown as `unknown` from local-ti with no VirusTotal answer yet, oldest
-    first. The queue is the table itself, so it survives restarts."""
-    e, lk = db.incident_enrichment, db.ti_lookups
-    cached = select(lk.c.value).where(
+VT_SOURCES = (SOURCE_LOCAL, SOURCE_LAB)  # hashes VirusTotal is asked about
+
+
+def _vt_cached() -> Any:
+    lk = db.ti_lookups
+    return select(lk.c.value).where(
         lk.c.provider == SOURCE_VT, lk.c.indicator_type == "sha256"
     )
+
+
+def vt_queue(conn: Connection, limit: int) -> list[str]:
+    """Hashes with no VirusTotal answer yet, oldest first: those nothing knows
+    (`local-ti unknown`) and those only the lab file knows (EICAR in the demo; the
+    VirusTotal row is added beside the lab-test row). MalwareBazaar hits are already
+    malicious and do not spend the daily budget. The queue is the table itself, so it
+    survives restarts."""
+    e = db.incident_enrichment
     return list(
         conn.execute(
             select(e.c.value)
             .where(
-                e.c.source == SOURCE_LOCAL,
+                e.c.source.in_(VT_SOURCES),
                 e.c.indicator_type == "sha256",
-                e.c.value.not_in(cached),
+                e.c.value.not_in(_vt_cached()),
             )
             .group_by(e.c.value)
             .order_by(func.min(e.c.fetched_utc), e.c.value)
@@ -1211,21 +1297,42 @@ def vt_queue(conn: Connection, limit: int) -> list[str]:
     )
 
 
+def _vt_day_key(now: datetime) -> str:
+    return f"vt-calls:{now.astimezone(UTC):%Y-%m-%d}"
+
+
 def vt_calls_today(conn: Connection, now: datetime) -> int:
-    lk = db.ti_lookups
-    midnight = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-    return conn.execute(
-        select(func.count())
-        .select_from(lk)
-        .where(lk.c.provider == SOURCE_VT, lk.c.fetched_utc >= midnight)
-    ).scalar_one()
+    """Requests sent to VirusTotal this UTC day, answered or not."""
+    state = get_state(conn, _vt_day_key(now))
+    return int(state["count"]) if state else 0
+
+
+def vt_recent_calls(conn: Connection, now: datetime) -> int:
+    """Requests in the last 60 s, so a restart does not refill the bucket."""
+    state = get_state(conn, "vt-recent") or {}
+    cutoff = now - timedelta(seconds=60)
+    return sum(1 for t in state.get("times", []) if db.parse_utc(t) > cutoff)
+
+
+def record_vt_attempt(engine: Engine, now: datetime, keep: int) -> None:
+    """Count one request before it is sent (a timeout or 429 still costs quota)."""
+    t = db.ti_state
+    key = _vt_day_key(now)
+    with engine.begin() as conn:
+        conn.execute(select(func.pg_advisory_xact_lock(VT_LOCK)))
+        count = vt_calls_today(conn, now) + 1
+        set_state(conn, key, {"count": count}, now)
+        recent = (get_state(conn, "vt-recent") or {}).get("times", [])
+        set_state(conn, "vt-recent", {"times": [*recent, db.iso_utc(now)][-keep:]}, now)
+        conn.execute(delete(t).where(t.c.key.like("vt-calls:%"), t.c.key < key))
 
 
 def apply_vt_result(
     engine: Engine, sha256: str, summary: dict[str, Any], now: datetime
 ) -> int:
-    """Cache the answer and swap the `unknown` row of every incident that shows this
-    hash for the VirusTotal row. Returns the number of incidents updated."""
+    """Cache the answer and show it in every incident that has this hash: it replaces
+    a `local-ti unknown` row and sits beside a lab-test row. Returns incidents updated.
+    """
     with engine.begin() as conn:
         conn.execute(
             db.ti_lookups.insert().values(
@@ -1236,7 +1343,7 @@ def apply_vt_result(
                 fetched_utc=now,
             )
         )
-        n = _swap_unknown(conn, vt_enrichment(sha256, summary, now))
+        n = _attach_vt(conn, vt_enrichment(sha256, summary, now))
     log.info(
         "virustotal result",
         extra={
@@ -1251,18 +1358,40 @@ def apply_vt_result(
     return n
 
 
-def _swap_unknown(conn: Connection, new: Enrichment) -> int:
-    """Replace every `local-ti unknown` row of new.value with `new`; NOTIFY each."""
+def _attach_vt(conn: Connection, new: Enrichment) -> int:
+    """Put `new` (a VirusTotal row) into every incident version that shows its hash
+    from a VT_SOURCES row and has no VirusTotal row yet. NOTIFY each one."""
     e = db.incident_enrichment
-    holders = conn.execute(
-        delete(e)
+    vt_row = e.alias("vt_row")
+    has_vt = (
+        select(vt_row.c.id)
         .where(
+            vt_row.c.endpoint_id == e.c.endpoint_id,
+            vt_row.c.incident_id == e.c.incident_id,
+            vt_row.c.incident_version == e.c.incident_version,
+            vt_row.c.indicator_type == "sha256",
+            vt_row.c.value == e.c.value,
+            vt_row.c.source == SOURCE_VT,
+        )
+        .exists()
+    )
+    holders = conn.execute(
+        select(e.c.endpoint_id, e.c.incident_id, e.c.incident_version)
+        .where(
+            e.c.source.in_(VT_SOURCES),
+            e.c.indicator_type == "sha256",
+            e.c.value == new.value,
+            ~has_vt,
+        )
+        .distinct()
+    ).all()
+    conn.execute(
+        delete(e).where(
             e.c.source == SOURCE_LOCAL,
             e.c.indicator_type == "sha256",
             e.c.value == new.value,
         )
-        .returning(e.c.endpoint_id, e.c.incident_id, e.c.incident_version)
-    ).all()
+    )
     for h in holders:
         conn.execute(
             pg_insert(e)
@@ -1283,50 +1412,79 @@ def _swap_unknown(conn: Connection, new: Enrichment) -> int:
 
 
 def reconcile_cached(engine: Engine) -> int:
-    """Swap `unknown` rows whose hash already has a VirusTotal answer. Only needed when
-    an incident was enriched while that answer was being written (a race), so the
-    unknown row would otherwise wait forever: the queue skips cached hashes."""
-    e, lk = db.incident_enrichment, db.ti_lookups
+    """Attach cached VirusTotal answers that an incident is missing. Only needed when
+    an incident was enriched while that answer was being written (a race): the queue
+    skips cached hashes, so the row would otherwise wait forever."""
+    e = db.incident_enrichment
+    vt_row = e.alias("vt_row")
+    missing = (
+        select(vt_row.c.id)
+        .where(
+            vt_row.c.endpoint_id == e.c.endpoint_id,
+            vt_row.c.incident_id == e.c.incident_id,
+            vt_row.c.incident_version == e.c.incident_version,
+            vt_row.c.indicator_type == "sha256",
+            vt_row.c.value == e.c.value,
+            vt_row.c.source == SOURCE_VT,
+        )
+        .exists()
+    )
     with engine.begin() as conn:
         hashes = list(
             conn.execute(
                 select(e.c.value)
                 .where(
-                    e.c.source == SOURCE_LOCAL,
+                    e.c.source.in_(VT_SOURCES),
                     e.c.indicator_type == "sha256",
-                    e.c.value.in_(
-                        select(lk.c.value).where(
-                            lk.c.provider == SOURCE_VT, lk.c.indicator_type == "sha256"
-                        )
-                    ),
+                    e.c.value.in_(_vt_cached()),
+                    ~missing,
                 )
                 .distinct()
             ).scalars()
         )
         cache = lookup_vt_cache(conn, hashes)
-        return sum(_swap_unknown(conn, vt_enrichment(h, *cache[h])) for h in hashes)
+        return sum(_attach_vt(conn, vt_enrichment(h, *cache[h])) for h in hashes)
 
 
 def vt_step(engine: Engine, vt: VirusTotal, cfg: TiConfig, now: datetime) -> int:
-    """Run the VirusTotal lookups the bucket and the daily cap allow. Returns calls."""
+    """Run the VirusTotal lookups the bucket and the daily cap allow. Returns answers."""
     with engine.connect() as conn:
         left = cfg.vt_daily_cap - vt_calls_today(conn, now)
-        queue = vt_queue(conn, max(0, min(left, cfg.vt_per_minute)))
-    calls = 0
+        want = max(0, min(left, cfg.vt_per_minute))
+        queue = [
+            h for h in vt_queue(conn, want + len(vt.retry_after)) if not vt.waiting(h)
+        ][:want]
+    answers = 0
     for sha in queue:
         try:
-            summary = vt.lookup(sha)
-        except httpx.HTTPError as exc:  # timeout, 5xx: not cached, retried next loop
+            summary = vt.lookup(
+                sha, lambda: record_vt_attempt(engine, now, cfg.vt_per_minute)
+            )
+        except VtError as exc:  # not cached; this hash waits, the others go on
             log.warning(
                 "virustotal lookup failed",
                 extra={"fields": {"sha256": sha, "error": str(exc)[:200]}},
             )
-            break
+            continue
         if summary is None:
             break  # no token; the next loop continues
-        calls += 1
+        answers += 1
         apply_vt_result(engine, sha, summary, now)
-    return calls
+    return answers
+
+
+def vt_wait_s(engine: Engine, vt: VirusTotal, cfg: TiConfig, now: datetime) -> float:
+    """How long the loop may sleep before VirusTotal work is due (60 s when idle or
+    when today's cap is used up)."""
+    with engine.connect() as conn:
+        if vt_calls_today(conn, now) >= cfg.vt_daily_cap:
+            return SWEEP_INTERVAL_S
+        queue = [
+            h for h in vt_queue(conn, 1 + len(vt.retry_after)) if not vt.waiting(h)
+        ]
+    if not queue:
+        return SWEEP_INTERVAL_S
+    return min(SWEEP_INTERVAL_S, max(1.0, vt.ready_in()))
 
 
 def vt_state_for(cfg: TiConfig) -> str:
@@ -1491,6 +1649,9 @@ def run(
     )
     if vt is None:
         log.info("virustotal off: NEXUS_VT_API_KEY unset")
+    else:  # a restart must not refill the bucket after recent requests
+        with engine.connect() as conn:
+            vt.bucket.spend(vt_recent_calls(conn, datetime.now(UTC)))
     if not cfg.abusech_auth_key:
         log.warning(
             "NEXUS_ABUSECH_AUTH_KEY unset: abuse.ch feeds that need it are skipped"
@@ -1520,9 +1681,7 @@ def run(
                 break
             timeout = SWEEP_INTERVAL_S
             if vt is not None:
-                with engine.connect() as conn:
-                    if vt_queue(conn, 1):
-                        timeout = min(timeout, max(1.0, vt.ready_in()))
+                timeout = vt_wait_s(engine, vt, cfg, datetime.now(UTC))
             wait_for_notify(listener, timeout)
         except (DBAPIError, psycopg.Error) as exc:
             log.error("database unavailable, retrying in %.0f s: %s", backoff, exc)

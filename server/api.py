@@ -438,14 +438,23 @@ def create_app(
         Endpoint agents and dashboard readers may fetch it."""
         if principal.kind != "endpoint":
             require_reader(principal)
-        with engine.connect() as conn:
-            version = _ti_version(conn)
-        etag = f'"{version}"'
+        # Version and body come from one REPEATABLE READ snapshot, so a feed load that
+        # commits meanwhile cannot put a newer body under the older ETag.
+        conn = engine.connect().execution_options(
+            isolation_level="REPEATABLE READ", postgresql_readonly=True
+        )
+        try:
+            conn.begin()
+            etag = f'"{_ti_version(conn)}"'
+        except Exception:
+            conn.close()
+            raise
         headers = {"ETag": etag, "Cache-Control": "no-cache"}
         if _etag_matches(if_none_match, etag):
+            conn.close()
             return Response(status_code=304, headers=headers)
         return StreamingResponse(
-            _iter_hashes(engine),
+            _iter_hashes(conn),
             media_type="text/plain; charset=utf-8",
             headers=headers,
         )
@@ -611,11 +620,12 @@ def _etag_matches(header: str, etag: str) -> bool:
     return "*" in tags or any(t.removeprefix("W/") == etag for t in tags)
 
 
-def _iter_hashes(engine: Engine) -> Any:
-    """Stream the list from a server-side cursor: constant memory even for the full
-    MalwareBazaar export. A version change mid-stream is caught by the next ETag."""
+def _iter_hashes(conn: Any) -> Any:
+    """Stream the list from a server-side cursor in the caller's snapshot: constant
+    memory even for the full MalwareBazaar export. Closes the connection at the end
+    or when the client goes away."""
     t = db.ti_indicators
-    with engine.connect() as conn:
+    try:
         result = conn.execute(
             select(t.c.value)
             .where(t.c.type == "sha256")
@@ -624,6 +634,8 @@ def _iter_hashes(engine: Engine) -> Any:
         )
         for part in result.scalars().partitions():
             yield "".join(f"{v}\n" for v in part)
+    finally:
+        conn.close()
 
 
 def _enrichment(conn: Any, inc: Any) -> list[dict[str, Any]]:

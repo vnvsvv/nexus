@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -881,7 +882,10 @@ def test_virustotal_server_error_is_retried_not_cached(client, engine) -> None:
     assert out["vt_calls"] == 0
     with engine.connect() as conn:
         assert len(ti.vt_queue(conn, 10)) == 4  # nothing cached, all still queued
-        assert ti.vt_calls_today(conn, NOW) == 0
+        assert ti.vt_calls_today(conn, NOW) == 4  # every attempt costs quota
+        assert ti.vt_recent_calls(conn, NOW) == 4
+    # each failed hash waits 10 min instead of blocking the head of the queue
+    assert all(vt.waiting(c * 64) for c in "abcd")
 
 
 @requires_db
@@ -925,3 +929,188 @@ def test_reconcile_unknown_row_left_by_a_race(client, engine) -> None:
         "malicious",
     )
     assert ti.reconcile_cached(engine) == 0
+
+
+# ---------------------------------------------------------------- review fixes (Anas, #32)
+
+
+def test_download_never_logs_the_key_and_keeps_it_on_one_host(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """B1: httpx logs request URLs at INFO and the export URL carries the key."""
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        if req.url.host == "mb-api.abuse.ch":
+            return httpx.Response(
+                302, headers={"location": "https://cdn.example.net/recent.csv"}
+            )
+        return httpx.Response(200, text=MB_CSV)
+
+    from server.config import setup_logging
+
+    root = logging.getLogger()
+    saved = (root.handlers[:], root.level)
+    try:
+        setup_logging("DEBUG")  # the production setup, at its most verbose
+        root.addHandler(caplog.handler)
+        caplog.handler.setLevel(logging.DEBUG)
+        key = "FAKEKEY-a1b2c3d4e5"
+        cfg = ti.TiConfig(lab_file=LAB_FILE, abusech_auth_key=key)
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        size = ti.download(cfg.malwarebazaar_url, tmp_path / "f", cfg, client)
+    finally:
+        root.handlers[:], _ = saved
+        root.setLevel(saved[1])
+    assert size == len(MB_CSV.encode())
+    assert key not in caplog.text
+    assert [r.url.host for r in seen] == ["mb-api.abuse.ch", "cdn.example.net"]
+    assert seen[0].headers["Auth-Key"] == key
+    assert "auth-key" not in seen[1].headers  # never sent to another host
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+
+
+def test_download_redirect_loop_and_same_host_keeps_header(tmp_path: Path) -> None:
+    seen: list[httpx.Request] = []
+
+    def loop(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return httpx.Response(302, headers={"location": "/again"})
+
+    cfg = ti.TiConfig(lab_file=LAB_FILE, abusech_auth_key="k")
+    client = httpx.Client(transport=httpx.MockTransport(loop))
+    with pytest.raises(RuntimeError, match="redirects"):
+        ti.download("https://feodotracker.abuse.ch/x", tmp_path / "f", cfg, client)
+    assert all(r.headers["Auth-Key"] == "k" for r in seen)  # same host: kept
+
+
+def test_virustotal_bad_json_is_a_retryable_error() -> None:
+    vt, _ = vt_client(lambda req: httpx.Response(200, text="<html>oops</html>"))
+    with pytest.raises(ti.VtError):
+        vt.lookup(EICAR)
+    assert vt.waiting(EICAR)
+    vt, _ = vt_client(lambda req: httpx.Response(200, json={"data": []}))
+    with pytest.raises(ti.VtError):
+        vt.lookup(A)
+    vt, _ = vt_client(lambda req: httpx.Response(500))
+    with pytest.raises(ti.VtError):
+        vt.lookup(A)
+
+
+def test_token_bucket_spend_after_restart() -> None:
+    b = ti.TokenBucket(4, Clock())
+    b.spend(3)
+    assert b.take() and not b.take()
+
+
+@requires_db
+def test_eicar_lab_hash_gets_virustotal_row_beside_lab_test(client, engine) -> None:
+    """P1: a hash only the lab file knows is still looked up once."""
+    load_lab(engine)
+    doc = l1()
+    doc["process_nodes"][0]["sha256"] = EICAR
+    post(client, doc)
+    cfg = ti.TiConfig(
+        lab_file=LAB_FILE,
+        vt_api_key="k",
+        malwarebazaar_url="off",
+        feodo_url="off",
+        urlhaus_url="off",
+    )
+    calls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sha = req.url.path.rsplit("/", 1)[1]
+        calls.append(sha)
+        return (
+            httpx.Response(200, json=vt_body(62))
+            if sha == EICAR
+            else httpx.Response(404)
+        )
+
+    vt, _ = vt_client(handler)
+    ti.run_once(engine, cfg, vt, now=NOW)
+    assert calls[0] == EICAR
+    enr = view(client)["server"]["enrichment"]
+    eicar = [(e["source"], e["verdict"]) for e in enr if e["value"] == EICAR]
+    assert eicar == [("virustotal", "malicious"), ("lab-indicators", "lab-test")]
+    assert validate_against_schema("server_incident_view", view(client)) == []
+    # nothing left to do: the lab row is not queued again, reconcile is quiet
+    with engine.connect() as conn:
+        assert EICAR not in ti.vt_queue(conn, 10)
+    assert ti.reconcile_cached(engine) == 0
+
+
+@requires_db
+def test_malwarebazaar_hit_does_not_spend_virustotal(client, engine, tmp_path) -> None:
+    ti.import_file(
+        engine, ti.SOURCE_MALWAREBAZAAR, write(tmp_path, "mb.csv", MB_CSV), CFG, now=NOW
+    )
+    doc = l1()
+    for p in doc["process_nodes"]:
+        p["sha256"] = B
+    for e in doc["evidence"]:
+        if e["event"].get("sha256"):
+            e["event"]["sha256"] = B
+    post(client, doc)
+    ti.sweep(engine, now=NOW, vt_state="queued")
+    with engine.connect() as conn:
+        assert ti.vt_queue(conn, 10) == []
+
+
+@requires_db
+def test_cap_reached_loop_sleeps_normally(client, engine) -> None:
+    post(client, l1())
+    cfg = ti.TiConfig(lab_file=LAB_FILE, vt_api_key="k", vt_daily_cap=1)
+    ti.sweep(engine, now=NOW, vt_state="queued")
+    vt, clock = vt_client(lambda req: httpx.Response(404))
+    vt.bucket.spend(4)
+    assert ti.vt_wait_s(engine, vt, cfg, NOW) == pytest.approx(15.0)  # next token
+    ti.record_vt_attempt(engine, NOW, 4)
+    assert ti.vt_wait_s(engine, vt, cfg, NOW) == ti.SWEEP_INTERVAL_S  # cap used up
+    with engine.connect() as conn:
+        assert ti.vt_calls_today(conn, NOW + timedelta(days=1)) == 0
+
+
+@requires_db
+def test_run_restores_recent_vt_calls_into_the_bucket(
+    client, engine, monkeypatch
+) -> None:
+    now = datetime.now(UTC)
+    for _ in range(4):
+        ti.record_vt_attempt(engine, now, 4)
+    made: list[ti.VirusTotal] = []
+    real = ti.VirusTotal
+
+    def spy(*a: Any, **k: Any) -> ti.VirusTotal:
+        made.append(real(*a, **k))
+        return made[-1]
+
+    monkeypatch.setattr(ti, "VirusTotal", spy)
+    cfg = ti.TiConfig(
+        lab_file=LAB_FILE,
+        vt_api_key="k",
+        malwarebazaar_url="off",
+        feodo_url="off",
+        urlhaus_url="off",
+    )
+    monkeypatch.setattr(ti, "vt_step", lambda *a, **k: 0)
+    ti.run(engine, TEST_DB_URL, cfg, max_loops=1)
+    assert made[0].bucket.tokens < 1  # 4 calls in the last minute: bucket empty
+
+
+@requires_db
+def test_empty_real_feed_is_accepted(engine, tmp_path) -> None:
+    ti.import_file(
+        engine, ti.SOURCE_FEODO, write(tmp_path, "f.csv", FEODO_CSV), CFG, now=NOW
+    )
+    empty = "# abuse.ch Feodo Tracker\n# no entries right now\n"
+    res = ti.import_file(
+        engine,
+        ti.SOURCE_FEODO,
+        write(tmp_path, "e.csv", empty),
+        CFG,
+        now=NOW + timedelta(hours=6),
+    )
+    assert (res.rows, res.total) == (0, 0)
