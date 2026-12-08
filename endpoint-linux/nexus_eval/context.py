@@ -61,39 +61,36 @@ class Placement:
     """C2's result for one record: the version checked and the roles of its bound events."""
 
     level: int  # a failure level below TIED, or TIED when it holds
-    version: Version | None = None
+    version: Version | None = None  # the named version, when supplied
+    # Named version not supplied: the latest later version of the incident, used only to
+    # decide whether to flag POSSIBLE_CONTEXT_REPEAT. Never checked, never credited.
+    flag_version: Version | None = None
     context_steps: list[str] = field(default_factory=list)
     reused_steps: list[str] = field(default_factory=list)
     view: tuple[Evidence, RuleMatch, bool] | None = None
 
 
 def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placement:
-    """C1 disposition and C2 (design §6, rev 5 'The named version').
+    """C1 disposition and C2 on the exact named version (rev 3 section 5).
 
-    Under A4b-B a later version can drop context an earlier one held (`_merge` re-ranks
-    the context pool), so when the named version is not supplied a later version may
-    still tie the record, but its failure is NAMED_VERSION_NOT_SUPPLIED, not the
-    record's absence. That placement keeps the checked version."""
+    A later version is never checked in its place: A4b-B re-ranks the context pool, so a
+    later version is not assumed to keep the context. When the named version is not
+    supplied the record earns nothing and the row says NAMED_VERSION_NOT_SUPPLIED."""
     if record.unknown_values():
         return Placement(VALUE_UNKNOWN)
     if record.disposition not in CREDITED_DISPOSITIONS or record.incident_version is None:
         return Placement(NOT_IN_INCIDENT)
     versions = groups.get(record.incident_id or "", [])
     named = [v for v in versions if v.incident.incident_version == record.incident_version]
-    later = [
-        v for v in versions if v.incident.incident_version > (record.incident_version or 0)
-    ]
-    if named:
-        version, failure = named[0], VERSION_LACKS_EVIDENCE
-    elif later:
-        version, failure = later[-1], NAMED_VERSION_NOT_SUPPLIED
-    elif versions:
-        return Placement(NAMED_VERSION_NOT_SUPPLIED)  # only older versions supplied
-    else:
-        return Placement(NOT_IN_INCIDENT)
+    if not named:
+        if not versions:
+            return Placement(NOT_IN_INCIDENT)
+        later = [v for v in versions if v.incident.incident_version > record.incident_version]
+        return Placement(NAMED_VERSION_NOT_SUPPLIED, flag_version=later[-1] if later else None)
+    version = named[0]
     incident = version.incident
     if (incident.endpoint_id, incident.os) != (record.endpoint_id, record.os):
-        return Placement(failure)
+        return Placement(VERSION_LACKS_EVIDENCE)
     items = defaultdict(list)
     for item in incident.evidence:
         items[item.event_id].append(item)
@@ -103,22 +100,22 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
         # Rev 3 sections 4-5: the event published under this id must hash to the record's
         # digest; membership by event id never counts.
         if not items[ref]:
-            return Placement(failure, version)
+            return Placement(VERSION_LACKS_EVIDENCE, version)
         digest = record.bound_events[step].event_sha256
         if not all(digest_matches(item.event, digest) for item in items[ref]):
-            return Placement(EVENT_DIGEST_MISMATCH if named else failure, version)
+            return Placement(EVENT_DIGEST_MISMATCH, version)
         roles = {item.role for item in items[ref]}
         if len(roles) != 1:
-            return Placement(failure, version)
+            return Placement(VERSION_LACKS_EVIDENCE, version)
         (role,) = roles
         if role == "context" and ref not in bound:
             placement.context_steps.append(step)
         elif role == "matched" and ref in bound:
             placement.reused_steps.append(step)
         else:
-            return Placement(failure, version)
+            return Placement(VERSION_LACKS_EVIDENCE, version)
     if not placement.context_steps:
-        return Placement(NOT_IN_INCIDENT if named else failure, version)
+        return Placement(NOT_IN_INCIDENT, version)
     # The record's suppression key belongs to the incident that holds the context, and a
     # rolled-over successor keeps that root: another root contradicts the placement.
     if record.root_process_instance_id != incident.root_process_instance_id:
@@ -423,10 +420,11 @@ def apply_context_records(
         if row["status"] not in UNRESOLVED:
             continue
         # A record naming an unsupplied version flags the run even when the later version
-        # dropped its context events, if that version still holds the run's process.
+        # dropped its context events, if that version still holds the run's process
+        # (a diagnostic only: that version is never checked or credited).
         unsupplied = any(
             row_levels[index] == NAMED_VERSION_NOT_SUPPLIED
-            and holds_run_process(run, placements[p].version)
+            and holds_run_process(run, placements[p].flag_version)
             for p, row_levels in enumerate(levels)
         )
         if unsupplied or context_present(run, supplied):

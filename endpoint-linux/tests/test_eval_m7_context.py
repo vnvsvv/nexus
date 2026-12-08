@@ -326,13 +326,16 @@ def test_record_naming_a_version_that_lacks_the_events(tmp_path, case):
     assert r2["possible_context_repeat_reason"] == "RECORD_VERSION_LACKS_EVIDENCE"
 
 
-def test_record_naming_an_unsupplied_version_is_checked_on_a_later_one(tmp_path, case):
+def test_record_naming_an_unsupplied_version_is_never_checked_on_a_later_one(tmp_path, case):
+    """Rev 3 section 5: a later version is not assumed to keep the context, so M7 never
+    falls back to it, even when (as here) it holds the same events. No credit."""
     host, second, m1, m2 = case
     later = deepcopy(host) | {"incident_version": 2}
     lines = [record(second, host, version=1), summary(1)]
     _, r2 = runs(compare(tmp_path, [later], [m1, m2], lines))
-    assert r2["status"] == "CONTEXT_ONLY"
-    assert r2["context_tie"][0]["checked_version"] == 2
+    assert r2["status"] == "UNASSOCIATED"
+    assert "context_records" not in r2 and "context_tie" not in r2
+    assert r2["possible_context_repeat_reason"] == "RECORD_NAMED_VERSION_NOT_SUPPLIED"
 
 
 def without_events(incident, *event_types, of="m7-2"):
@@ -479,6 +482,7 @@ def test_run_with_no_repeat_is_not_flagged_by_an_earlier_version(tmp_path, case)
 
 
 EVICTION = Path(__file__).parent / "data/eval/a4b-context-eviction"
+KEPT = Path(__file__).parent / "data/eval/a4b-context-kept"
 
 
 def eviction_fixture():
@@ -500,6 +504,48 @@ def test_real_builder_context_eviction_fixture_shape():
     assert held == [2, 0]  # v1 holds R2's start and connect as context; v2 evicted both
     assert any(node["process_instance_id"] == p2 for node in incidents[1]["process_nodes"])
     assert json.loads(lines[0])["incident_version"] == 1
+
+
+def kept_fixture():
+    """SYNTHETIC events; REAL incidents and record (PR #25 c24e435); v2 keeps R2's context."""
+    incidents = json.loads(gzip.decompress((KEPT / "incidents.json.gz").read_bytes()))
+    manifests = [json.loads((KEPT / f"manifests/{n}.json").read_text()) for n in (0, 1)]
+    return incidents, manifests, (KEPT / "records.jsonl").read_text().splitlines()
+
+
+def test_real_builder_kept_context_fixture_shape():
+    """v1 and v2 both publish R2's two events as context with the record's digests."""
+    incidents, _, lines = kept_fixture()
+    raw = json.loads(lines[0])
+    assert [v["incident_version"] for v in incidents] == [1, 2]
+    assert raw["incident_version"] == 1
+    for version in incidents:
+        published = {i["event_id"]: i for i in version["evidence"]}
+        for entry in raw["bound_events"].values():
+            item = published[entry["event_id"]]
+            assert item["role"] == "context"
+            assert event_digest(HostEvent.model_validate(item["event"])) == entry["event_sha256"]
+
+
+@pytest.mark.parametrize(
+    "supplied,status,reason,checked",
+    [
+        ("all", "CONTEXT_ONLY", None, 1),
+        ("v1", "CONTEXT_ONLY", None, 1),
+        ("v2", "UNASSOCIATED", "RECORD_NAMED_VERSION_NOT_SUPPLIED", None),
+    ],
+)
+def test_real_builder_kept_context_is_checked_on_the_named_version_only(
+    tmp_path, supplied, status, reason, checked
+):
+    """Rev 3 section 5 on real output: v2 holds R2's events unchanged, but the record names
+    v1. Without v1 the row says so and gets no credit; it is never tied through v2."""
+    incidents, manifests, lines = kept_fixture()
+    incidents = {"all": incidents, "v1": incidents[:1], "v2": incidents[1:]}[supplied]
+    row = by_manifest(compare(tmp_path, incidents, manifests, lines))["1.json"]
+    assert row["status"] == status
+    assert row.get("possible_context_repeat_reason") == reason
+    assert [tie["checked_version"] for tie in row.get("context_tie", [])] == ([checked] if checked else [])
 
 
 def test_real_record_file_loads_in_format_1_0():
