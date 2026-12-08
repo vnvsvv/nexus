@@ -50,6 +50,33 @@ def event_digest(event: HostEvent | Mapping[str, Any]) -> str:
     return hashlib.sha256(data).hexdigest()  # step 4
 
 
+def occurrence_identity(
+    *,
+    endpoint_id: str,
+    rule_id: str,
+    rule_version: str,
+    root_process_instance_id: str,
+    counting_process_instance_id: str | None,
+    trigger_event_id: str,
+    matched_at_utc: str,
+    bindings: Mapping[str, str],
+) -> str:
+    """Rev 3 section 3: the id of one detection, the digest (steps 2-4) of exactly these
+    fields. Event content, disposition and incident are not part of it."""
+    return event_digest(
+        {
+            "endpoint_id": endpoint_id,
+            "rule_id": rule_id,
+            "rule_version": rule_version,
+            "root_process_instance_id": root_process_instance_id,
+            "counting_process_instance_id": counting_process_instance_id,
+            "trigger_event_id": trigger_event_id,
+            "matched_at_utc": matched_at_utc,
+            "bindings": dict(bindings),
+        }
+    )
+
+
 def digest_matches(event: HostEvent | Mapping[str, Any], claimed: object) -> bool:
     """True only when `claimed` is exactly 64 lowercase hex and equals the event's digest.
     An event without a digest never matches."""

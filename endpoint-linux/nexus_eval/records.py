@@ -5,7 +5,9 @@ it lives outside `contracts/`).
 The reader checks shape only. Malformed files exit 2, exactly as rev 3 section 7 lists:
 invalid JSON or encoding, a line that is neither record nor summary, a missing key, a
 summary that is not last or not unique, a partial or wrong breakdown, a malformed digest or
-id, and one `occurrence_id` with different content (exact duplicate lines collapse). A
+id, one `occurrence_id` with different content (exact duplicate lines collapse), and,
+not in section 7's list but our reading of sections 2-3: `bound_events` that do not match
+`bindings`, and an `occurrence_id` that the record's own fields do not give. A
 value that is well-formed but unknown (`record_format_version`, `disposition`, `evidence`)
 is not malformed: the record earns no credit (context.py) and the file no longer vouches
 for absence. Whether a record ties a run, including its event digests, matched time and
@@ -20,7 +22,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from .digest import SHA256_HEX
+from .digest import SHA256_HEX, occurrence_identity
 from .evidence import canonical_rules
 from .inputs import (
     InputError,
@@ -91,6 +93,19 @@ class SuppressionRecord(Open):
         ):
             raise ValueError("bound_events must match bindings step for step")
         return self
+
+    def identity(self) -> str:
+        """The occurrence_id this record's own fields give (rev 3 section 3)."""
+        return occurrence_identity(
+            endpoint_id=self.endpoint_id,
+            rule_id=self.rule_id,
+            rule_version=self.rule_version,
+            root_process_instance_id=self.root_process_instance_id,
+            counting_process_instance_id=self.counting_process_instance_id,
+            trigger_event_id=self.trigger_event_id,
+            matched_at_utc=self.matched_at_utc,
+            bindings=self.bindings,
+        )
 
     def rule_known(self) -> bool:
         """(rule_id, rule_version) is a canonical rule of contracts/rules (rev 3 section 6)."""
@@ -246,6 +261,12 @@ def load_records(path: Path) -> RecordFile:
             record = SuppressionRecord.model_validate(value)
         except ValidationError as exc:
             raise malformed(f"line {number}, check failed at {first_error_location(exc)}") from None
+        # Held only for a known format: another format may identify differently (no credit).
+        if (
+            record.record_format_version in RECORD_FORMAT_VERSIONS
+            and record.occurrence_id != record.identity()
+        ):
+            raise malformed(f"line {number}, occurrence_id does not match the record's fields")
         content = canonical_line(value)
         prior = by_occurrence.get(record.occurrence_id)
         if prior is None:

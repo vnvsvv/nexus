@@ -25,8 +25,25 @@ PRODUCER = {"package": "synthetic-test", "version": "0", "git_sha": "unknown"}
 
 
 def occ(name):
-    """A well-formed occurrence id (64 lowercase hex) for a test label."""
+    """A well-formed digest or id (64 lowercase hex) that belongs to nothing."""
     return sha256(name.encode()).hexdigest()
+
+
+IDENTITY_KEYS = [
+    "endpoint_id", "rule_id", "rule_version", "root_process_instance_id",
+    "counting_process_instance_id", "trigger_event_id", "matched_at_utc", "bindings",
+]
+
+
+def identify(value):
+    """`value` with occurrence_id recomputed from its own fields (rev 3 section 3). Written
+    out here, not imported, so the tests do not check M7's identity with itself."""
+    text = json.dumps(
+        {key: value[key] for key in IDENTITY_KEYS},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    )
+    value["occurrence_id"] = sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    return value
 
 
 def digests(events):
@@ -61,12 +78,13 @@ def bound(incident):
     return {"bin": events["process_start"], "net": events["network_connect"]}
 
 
-def record(incident, host, occurrence="occ-1", version=1, **changes):
-    """SYNTHETIC format 1.0 record for `incident`'s run, merged into `host` with complete evidence."""
+def record(incident, host, version=1, trigger="net", **changes):
+    """SYNTHETIC format 1.0 record for `incident`'s run, merged into `host` with complete
+    evidence. `trigger` names the triggering step: another trigger is another detection."""
     events = bound(incident)
     value = {
         "record_format_version": "1.0",
-        "occurrence_id": occ(occurrence),
+        "occurrence_id": None,
         "producer": PRODUCER,
         "endpoint_id": ENDPOINT,
         "os": "linux",
@@ -74,7 +92,7 @@ def record(incident, host, occurrence="occ-1", version=1, **changes):
         "rule_version": "1.0",
         "root_process_instance_id": host["root_process_instance_id"],
         "counting_process_instance_id": None,
-        "trigger_event_id": events["net"]["event_id"],
+        "trigger_event_id": events[trigger]["event_id"],
         "matched_at_utc": events["net"]["timestamp_utc"],
         "bindings": {step: event["event_id"] for step, event in events.items()},
         "bound_events": digests(events),
@@ -85,7 +103,8 @@ def record(incident, host, occurrence="occ-1", version=1, **changes):
         "evidence": "complete",
         "already_represented": False,
     }
-    return value | changes
+    value |= changes
+    return value if "occurrence_id" in changes else identify(value)
 
 
 def summary(records, failures=0):
@@ -172,7 +191,8 @@ def test_record_makes_the_repeat_context_only_and_leaves_the_detected_run_unchan
     assert r2["root"]["reason_code"] == "CONTEXT_ONLY_RUN"
     assert r2["process_recall"]["value"] is None
     assert r2["context_tie"] == [
-        {"occurrence_id": occ("occ-1"), "checked_version": 1, "context_steps": ["bin", "net"], "reused_matched_steps": []}
+        {"occurrence_id": record(second, host)["occurrence_id"], "checked_version": 1,
+         "context_steps": ["bin", "net"], "reused_matched_steps": []}
     ]
     assert report["status"] == "COMPLETED_WITH_CONTEXT_ONLY_RUNS"
     assert report["suppression_record_input"] | {"sha256": "-"} == {
@@ -256,7 +276,7 @@ def test_ambiguous_row_from_records_says_when_its_record_file_is_incomplete(tmp_
     host, second, m1, m2 = case
     third, _ = l2_run(3)
     elsewhere = with_context(third, second)
-    lines = [record(second, host, "occ-1"), record(second, elsewhere, "occ-2")]
+    lines = [record(second, host), record(second, elsewhere, trigger="bin")]
     _, r2 = runs(compare(tmp_path, [host, elsewhere], [m1, m2], lines))
     assert r2["status"] == "AMBIGUOUS_INCIDENT"
     assert r2["diagnostics"][-2:] == ["MULTIPLE_CONTEXT_REPRESENTATIONS", "RECORD_FILE_INCOMPLETE"]
@@ -311,6 +331,7 @@ def test_record_reusing_another_runs_matched_start_does_not_tie(tmp_path, case):
     value = record(second, host)
     value["bindings"]["bin"] = bound(first)["bin"]["event_id"]
     value["bound_events"]["bin"] = digests(bound(first))["bin"]
+    identify(value)
     r1, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
     assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
     assert r1["status"] == "EVALUATED" and "own_repeat_records" not in r1
@@ -669,7 +690,8 @@ def test_real_builder_record_with_a_rewritten_root_does_not_tie(tmp_path):
     incidents, manifests, lines = eviction_fixture()
     first = json.loads(lines[0])
     assert first["root_process_instance_id"] == incidents[0]["root_process_instance_id"]
-    lines = [json.dumps(first | {"root_process_instance_id": f"{ENDPOINT}:p2"}), *lines[1:]]
+    rewritten = identify(first | {"root_process_instance_id": f"{ENDPOINT}:p2"})
+    lines = [json.dumps(rewritten), *lines[1:]]
     rows = by_manifest(compare(tmp_path, incidents, manifests, lines))
     assert rows["1.json"]["status"] == "UNASSOCIATED"
     assert "context_records" not in rows["1.json"]
@@ -709,8 +731,8 @@ def test_furthest_reason_wins_when_records_fail_at_different_conditions(tmp_path
     m2 = deepcopy(m2)
     m2["steps"][1]["src_port"] += 1
     lines = [
-        record(second, host, "occ-1", disposition="rejected"),
-        record(second, host, "occ-2"),
+        record(second, host, disposition="rejected"),
+        record(second, host, trigger="bin"),
         summary(2),
     ]
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
@@ -721,11 +743,21 @@ def test_furthest_reason_wins_when_records_fail_at_different_conditions(tmp_path
 def test_several_compatible_records_tie_one_run(tmp_path, case):
     """Control 15."""
     host, second, m1, m2 = case
-    lines = [record(second, host, f"occ-{n}") for n in range(3)] + [summary(3)]
-    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    # Three detections: two triggers on the same bindings, and one binding a second copy of
+    # the connect (same tuple, another event id), so each has its own identity.
+    again = deepcopy(next(i for i in host["evidence"] if i["event_id"] == bound(second)["net"]["event_id"]))
+    again["event_id"] = again["event"]["event_id"] = f"{ENDPOINT}:evt-0002000000bb"
+    host["evidence"].append(again)
+    third = record(second, host)
+    third["bindings"]["net"] = third["trigger_event_id"] = again["event_id"]
+    third["bound_events"]["net"] = digests({"net": again["event"]})["net"]
+    lines = [record(second, host), record(second, host, trigger="bin"), identify(third)]
+    ids = [line["occurrence_id"] for line in lines]
+    assert len(set(ids)) == 3
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [*lines, summary(3)]))
     assert r2["status"] == "CONTEXT_ONLY"
     assert r2["context_records"] == 3
-    assert [r["occurrence_id"] for r in r2["suppression_records"]] == [occ(f"occ-{n}") for n in range(3)]
+    assert [r["occurrence_id"] for r in r2["suppression_records"]] == ids
 
 
 def test_identical_retry_counts_once_and_conflicting_retry_is_an_input_error(tmp_path, case):
@@ -745,7 +777,7 @@ def test_records_placing_the_run_in_two_incidents_are_ambiguous(tmp_path, case):
     host, second, m1, m2 = case
     third, _ = l2_run(3)
     elsewhere = with_context(third, second)
-    lines = [record(second, host, "occ-1"), record(second, elsewhere, "occ-2"), summary(2)]
+    lines = [record(second, host), record(second, elsewhere, trigger="bin"), summary(2)]
     _, r2 = runs(compare(tmp_path, [host, elsewhere], [m1, m2], lines))
     assert r2["status"] == "AMBIGUOUS_INCIDENT"
     assert r2["association"] == "AMBIGUOUS"
@@ -802,6 +834,7 @@ def test_record_repeating_the_detected_runs_own_activity_is_informational(tmp_pa
         "bindings": {"bin": start["event_id"], "net": event["event_id"]},
         "bound_events": digests({"bin": start, "net": event}),
     }
+    identify(value)
     (r1,) = compare(tmp_path, [host], [m1], [value, summary(1)])["runs"]
     assert r1["status"] == "EVALUATED"
     assert r1["own_repeat_records"] == 1
@@ -911,6 +944,81 @@ def test_malformed_record_file_is_an_input_error(tmp_path, case, lines):
 def test_record_file_with_invalid_encoding_is_an_input_error(tmp_path, case, raw):
     host, _, m1, m2 = case
     compare(tmp_path, [host], [m1, m2], raw=raw, expected_exit=2)
+
+
+@pytest.mark.parametrize(
+    "key,new",
+    [
+        ("endpoint_id", "linux-vm-02"),
+        ("rule_id", "NX-LIN-001"),
+        ("rule_version", "9.9"),
+        ("root_process_instance_id", f"{ENDPOINT}:other"),
+        ("counting_process_instance_id", f"{ENDPOINT}:other"),
+        ("trigger_event_id", f"{ENDPOINT}:evt-other"),
+        ("matched_at_utc", "2026-11-15T10:00:00.000Z"),
+        ("bindings", None),
+    ],
+)
+def test_record_whose_fields_do_not_give_its_occurrence_id_is_malformed(tmp_path, case, key, new):
+    """Rev 3 section 3: the id is the digest of these eight fields. A field changed under the
+    same id is a malformed record, exit 2."""
+    host, second, m1, m2 = case
+    value = record(second, host)
+    if key == "bindings":  # another step name, still consistent with bound_events
+        value["bindings"]["extra"] = value["bindings"]["net"]
+        value["bound_events"]["extra"] = value["bound_events"]["net"]
+    else:
+        value[key] = new
+    compare(tmp_path, [host], [m1, m2], [value, summary(1)], expected_exit=2)
+
+
+def test_record_with_another_wellformed_occurrence_id_is_malformed(tmp_path, case):
+    host, second, m1, m2 = case
+    value = record(second, host, occurrence_id=occ("not this record"))
+    compare(tmp_path, [host], [m1, m2], [value, summary(1)], expected_exit=2)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"disposition": "rejected"}, {"evidence": "partial"}, {"incident_id": "linux-vm-01:INC-other"},
+     {"already_represented": True}, {"reason": "text"}],
+)
+def test_fields_outside_the_identity_do_not_change_it(tmp_path, case, change):
+    host, second, m1, m2 = case
+    original = record(second, host)
+    value = original | change
+    assert identify(dict(value))["occurrence_id"] == original["occurrence_id"]
+    compare(tmp_path, [host], [m1, m2], [value, summary(1)])
+
+
+def test_unknown_format_version_is_not_held_to_the_1_0_identity(tmp_path, case):
+    """Another format may identify differently: no credit and a reason, never exit 2."""
+    host, second, m1, m2 = case
+    value = record(second, host, record_format_version="2.0", occurrence_id=occ("2.0 identity"))
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
+    assert r2["possible_context_repeat_reason"] == "RECORD_VALUE_UNKNOWN"
+
+
+def test_real_core_occurrence_ids_equal_the_recomputed_ones():
+    """Every record of the three real fixtures (Core's own ids, PR #25 c24e435)."""
+    from nexus_eval.digest import occurrence_identity
+
+    lines = [
+        json.loads(line)
+        for name in ("a4b-context-eviction", "a4b-context-kept", "a4b-dispositions")
+        for line in (EVICTION.parent / name / "records.jsonl").read_text().splitlines()
+    ]
+    found = [line for line in lines if "kind" not in line]
+    assert len(found) == 10
+    for value in found:
+        fields = {key: value[key] for key in IDENTITY_KEYS}
+        assert occurrence_identity(**fields) == value["occurrence_id"] == identify(dict(value))["occurrence_id"]
+
+
+def test_real_record_with_a_rewritten_root_and_the_old_id_is_malformed(tmp_path):
+    incidents, manifests, lines = eviction_fixture()
+    first = json.loads(lines[0]) | {"root_process_instance_id": f"{ENDPOINT}:p2"}
+    compare(tmp_path, incidents, manifests, [json.dumps(first), *lines[1:]], expected_exit=2)
 
 
 def test_summary_breakdown_that_sums_is_loaded_and_reported(tmp_path, case):
@@ -1084,7 +1192,7 @@ def test_unknown_value_stops_the_file_vouching_for_absence(tmp_path, case):
 
 def test_context_only_row_says_when_its_file_has_unknown_values(tmp_path, case):
     host, second, m1, m2 = case
-    lines = [record(second, host), record(second, host, "occ-2", disposition="archived"), summary(2)]
+    lines = [record(second, host), record(second, host, trigger="bin", disposition="archived"), summary(2)]
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
     assert r2["status"] == "CONTEXT_ONLY"
     assert r2["diagnostics"] == ["RUN_REPRESENTED_AS_CONTEXT", "RECORD_FILE_HAS_UNKNOWN_VALUES"]
@@ -1185,7 +1293,7 @@ def l1_second_run():
     events = {item["event_id"]: item["event"] for item in host["evidence"]}
     value = {
         "record_format_version": "1.0",
-        "occurrence_id": occ("occ-l1"),
+        "occurrence_id": None,
         "producer": PRODUCER,
         "endpoint_id": "linux-vm-01",
         "os": "linux",
@@ -1204,7 +1312,7 @@ def l1_second_run():
         "evidence": "complete",
         "already_represented": False,
     }
-    return host, m1, m2, value
+    return host, m1, m2, identify(value)
 
 
 def test_l1_record_reusing_r1s_matched_interpreter_is_context_only(tmp_path):
@@ -1220,7 +1328,7 @@ def test_l1_record_reusing_r1s_matched_interpreter_is_context_only(tmp_path):
     assert r2["status"] == "CONTEXT_ONLY"
     assert r2["context_tie"] == [
         {
-            "occurrence_id": occ("occ-l1"),
+            "occurrence_id": value["occurrence_id"],
             "checked_version": 1,
             "context_steps": ["net", "read", "shell"],
             "reused_matched_steps": ["interp"],
@@ -1257,7 +1365,7 @@ def l3_second_run():
     trigger = max(match["bindings"].values(), key=lambda ref: events[ref]["timestamp_utc"])
     value = {
         "record_format_version": "1.0",
-        "occurrence_id": occ("occ-l3"),
+        "occurrence_id": None,
         "producer": PRODUCER,
         "endpoint_id": ENDPOINT,
         "os": "linux",
@@ -1276,7 +1384,7 @@ def l3_second_run():
         "evidence": "complete",
         "already_represented": False,
     }
-    return host, m1, copy(m1), value
+    return host, m1, copy(m1), identify(value)
 
 
 def test_l3_record_of_another_scanner_process_is_context_only(tmp_path):
@@ -1295,6 +1403,7 @@ def test_l3_record_whose_counting_process_is_not_the_bound_process_is_not_tied(t
     process verified for R2's workload."""
     host, m1, m2, value = l3_second_run()
     value["counting_process_instance_id"] = counting
+    identify(value)
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
     assert r2["status"] == "UNASSOCIATED"
     assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
@@ -1305,6 +1414,7 @@ def test_l3_threshold_record_without_counting_process_earns_no_credit(tmp_path):
     cannot tie (no credit, exit 0). A missing key is malformed (see the malformed tests)."""
     host, m1, m2, value = l3_second_run()
     value["counting_process_instance_id"] = None
+    identify(value)
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
     assert r2["status"] == "UNASSOCIATED"
     assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
