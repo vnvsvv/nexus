@@ -1,80 +1,106 @@
-"""Core suppression records (design §6): an optional, versioned lab artifact.
+"""Core suppression records (design §6): an optional lab artifact, format 1.0 of the
+suppression-record interface revision 3 (agreed with Core's owner; not a contract object,
+it lives outside `contracts/`).
 
-Not a contract object: Anas decided records live outside `contracts/` (design §12a).
-Core's recorder is part of PR #25 (A4b-B, not merged when this was written). Its records
-use another format (other field and disposition names, no bound events), which this
-reader does not accept: the Core/M7 record interface is pending agreement. Until then this
-reader follows the design's field table and is tested only with SYNTHETIC records. Fields
-the design leaves open are listed in the package README ("Suppression records") as
-questions for the Core owner.
+The reader checks shape only. Malformed files exit 2, exactly as rev 3 section 7 lists:
+invalid JSON or encoding, a line that is neither record nor summary, a missing key, a
+summary that is not last or not unique, a partial or wrong breakdown, a malformed digest or
+id, and one `occurrence_id` with different content (exact duplicate lines collapse). A
+value that is well-formed but unknown (`record_format_version`, `disposition`, `evidence`)
+is not malformed: the record earns no credit (context.py) and the file no longer vouches
+for absence. Whether a record ties a run, including its event digests, matched time and
+trigger, is decided against the incident versions in context.py.
 """
 
 import json
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from nexus_contracts import HostEvent
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from .digest import SHA256_HEX
 from .inputs import (
-    SINGLE_PROCESS_SCENARIOS,
-    UTC_MILLIS,
     InputError,
     InputIO,
     finite_float,
     first_error_location,
     reject_constant,
     unique_keys,
-    utc,
 )
 
-RECORD_FORMAT_VERSIONS = {"1.0"}  # TODO(Anas): accepted versions (design question)
+RECORD_FORMAT_VERSIONS = {"1.0"}
+DISPOSITIONS = {"merged", "duplicate", "promoted", "rejected", "dropped_capacity", "unsupported"}
+EVIDENCE_VALUES = {"complete", "partial", "none"}
+BREAKDOWN = ("lost", "pending", "write_failed")
+SHA256_PATTERN = r"^[0-9a-f]{64}$"
+assert SHA256_HEX.pattern == SHA256_PATTERN[1:-1]
 
 
-class SuppressionRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class Open(BaseModel):
+    """Keys beyond format 1.0 are allowed here and refused for format 1.0 in the record."""
 
+    model_config = ConfigDict(extra="allow", strict=True)
+
+
+class Producer(Open):
+    package: str
+    version: str
+    git_sha: str
+
+
+class BoundEvent(Open):
+    event_id: str = Field(min_length=1)
+    event_sha256: str = Field(pattern=SHA256_PATTERN)
+    # Optional in the format; Core never writes it. Not read: M7 uses the incident's event.
+    # TODO(plan C8): require it to hash to event_sha256.
+    event: dict[str, Any] | None = None
+
+
+class SuppressionRecord(Open):
     record_format_version: str
-    occurrence_id: str = Field(min_length=1)
-    producer: Any  # copied unread; its shape is an open question for Core's owner
+    occurrence_id: str = Field(pattern=SHA256_PATTERN)
+    producer: Producer
     endpoint_id: str = Field(min_length=1)
-    os: Literal["linux", "windows"]
+    os: str = Field(min_length=1)
     rule_id: str = Field(min_length=1)
-    rule_version: str | None = None
+    rule_version: str = Field(min_length=1)
     root_process_instance_id: str = Field(min_length=1)
-    counting_process_instance_id: str | None = None
+    counting_process_instance_id: str | None
     trigger_event_id: str = Field(min_length=1)
     matched_at_utc: str
     bindings: dict[str, str] = Field(min_length=1)
-    bound_events: dict[str, HostEvent]
-    disposition: Literal["added_as_context", "truncated", "refused", "promoted"]
-    incident_id: str | None = None
-    incident_version: int | None = Field(default=None, ge=1)
+    bound_events: dict[str, BoundEvent]
+    disposition: str
+    reason: str | None
+    incident_id: str | None
+    incident_version: int | None = Field(ge=1)
+    evidence: str | None
+    already_represented: bool | None
 
     @model_validator(mode="after")
-    def self_consistent(self) -> "SuppressionRecord":
-        if self.record_format_version not in RECORD_FORMAT_VERSIONS:
-            raise ValueError("unsupported record_format_version")
-        if not UTC_MILLIS.fullmatch(self.matched_at_utc):
-            raise ValueError("matched_at_utc must be UTC with milliseconds and Z")
+    def well_formed(self) -> "SuppressionRecord":
+        if self.record_format_version in RECORD_FORMAT_VERSIONS:
+            parts = [self, self.producer, *self.bound_events.values()]
+            if any(part.model_extra for part in parts):
+                raise ValueError("a key that format 1.0 does not have")
         if set(self.bound_events) != set(self.bindings) or any(
             self.bound_events[step].event_id != ref for step, ref in self.bindings.items()
         ):
             raise ValueError("bound_events must match bindings step for step")
-        if self.trigger_event_id not in self.bindings.values():
-            raise ValueError("trigger_event_id is not one of the bindings")
-        latest = max(utc(event.timestamp_utc) for event in self.bound_events.values())
-        if utc(self.matched_at_utc) != latest:
-            raise ValueError("matched_at_utc is not the latest bound event time")
-        if self.rule_id == SINGLE_PROCESS_SCENARIOS["L3"] and not self.counting_process_instance_id:
-            raise ValueError("a threshold record needs counting_process_instance_id")
-        if self.disposition == "added_as_context" and (
-            self.incident_id is None or self.incident_version is None
-        ):
-            raise ValueError("added_as_context needs incident_id and incident_version")
         return self
+
+    def unknown_values(self) -> list[str]:
+        """Well-formed values this reader does not know (rev 3 section 6): no credit."""
+        unknown = []
+        if self.record_format_version not in RECORD_FORMAT_VERSIONS:
+            unknown.append("record_format_version")
+        if self.disposition not in DISPOSITIONS:
+            unknown.append("disposition")
+        if self.evidence is not None and self.evidence not in EVIDENCE_VALUES:
+            unknown.append("evidence")
+        return unknown
 
 
 @dataclass
@@ -88,9 +114,18 @@ class RecordFile:
     name: str
     sha256: str
     record_lines: int
-    recording_failures: int | None
+    summary_line: dict[str, int] | None
     complete: bool
     entries: list[Entry] = field(default_factory=list)
+
+    @property
+    def unknown_value_records(self) -> int:
+        return sum(bool(entry.record.unknown_values()) for entry in self.entries)
+
+    @property
+    def vouches_for_absence(self) -> bool:
+        """A missing record means no record only in a complete file without unknown values."""
+        return self.complete and not self.unknown_value_records
 
     def summary(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -100,8 +135,12 @@ class RecordFile:
             "occurrences": len(self.entries),
             "records_file_complete": self.complete,
         }
-        if self.recording_failures is not None:
-            result["recording_failures"] = self.recording_failures
+        if self.summary_line is not None:
+            result.update(
+                (key, value) for key, value in self.summary_line.items() if key != "records"
+            )
+        if self.unknown_value_records:
+            result["records_with_unknown_values"] = self.unknown_value_records
         return result
 
     def ref(self, entry: Entry) -> dict[str, Any]:
@@ -124,18 +163,22 @@ def canonical_line(value: dict[str, Any]) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
-def is_summary(value: dict[str, Any]) -> bool:
-    """PROVISIONAL (until Anas confirms): the recorder's closing summary line."""
-    return value.get("kind") == "summary"
-
-
-def summary_counts(value: dict[str, Any]) -> tuple[int, int] | None:
-    records, failures = value.get("records"), value.get("recording_failures")
-    if set(value) != {"kind", "records", "recording_failures"} or any(
-        type(count) is not int or count < 0 for count in (records, failures)
+def summary_counts(value: dict[str, Any]) -> dict[str, int] | None:
+    """The closing line's counts, or None when it is malformed (rev 3 section 2): records and
+    recording_failures, optionally all three of lost, pending and write_failed summing to
+    recording_failures."""
+    keys = set(value) - {"kind"}
+    if keys not in (
+        {"records", "recording_failures"},
+        {"records", "recording_failures", *BREAKDOWN},
     ):
         return None
-    return records, failures
+    if any(type(count) is not int or count < 0 for key, count in value.items() if key != "kind"):
+        return None
+    if len(keys) > 2 and sum(value[key] for key in BREAKDOWN) != value["recording_failures"]:
+        return None
+    order = ("records", "recording_failures", *BREAKDOWN)
+    return {key: value[key] for key in order if key in value}
 
 
 def load_records(path: Path) -> RecordFile:
@@ -143,10 +186,14 @@ def load_records(path: Path) -> RecordFile:
         raw = path.read_bytes()
     except OSError as exc:
         raise InputIO(f"INPUT_IO: cannot read suppression records ({exc.strerror})") from None
+
+    def malformed(detail: str) -> InputError:
+        return InputError(f"INVALID_SUPPRESSION_RECORD: {path.name}, {detail}")
+
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        raise InputError(f"INVALID_SUPPRESSION_RECORD: {path.name}, not UTF-8") from None
+        raise malformed("not UTF-8") from None
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
@@ -159,26 +206,29 @@ def load_records(path: Path) -> RecordFile:
                 parse_constant=reject_constant,
                 parse_float=finite_float,
             )
-            json.dumps(value, ensure_ascii=False).encode("utf-8")
+            json.dumps(value, ensure_ascii=False).encode("utf-8")  # no lone surrogate
         except (ValueError, RecursionError):
-            raise InputError(
-                f"INVALID_SUPPRESSION_RECORD: {path.name}, line {number} is not a JSON object"
-            ) from None
+            raise malformed(f"line {number} is not a JSON object") from None
         if not isinstance(value, dict):
-            raise InputError(
-                f"INVALID_SUPPRESSION_RECORD: {path.name}, line {number} is not a JSON object"
-            )
+            raise malformed(f"line {number} is not a JSON object")
         values.append((number, value))
 
-    summaries = [(number, value) for number, value in values if is_summary(value)]
-    records = [(number, value) for number, value in values if not is_summary(value)]
-    # Complete only with exactly one valid summary, on the last line, counting every
-    # record line and reporting zero failures (design §6, rev 5).
-    counts = summary_counts(summaries[0][1]) if len(summaries) == 1 else None
-    complete = (
-        counts is not None
-        and summaries[0][0] == len(values)
-        and counts == (len(records), 0)
+    summaries = [(number, value) for number, value in values if "kind" in value]
+    records = [(number, value) for number, value in values if "kind" not in value]
+    if len(summaries) > 1:
+        raise malformed(f"summary lines {summaries[0][0]} and {summaries[1][0]}; one is allowed")
+    counts = None
+    if summaries:
+        number, value = summaries[0]
+        counts = summary_counts(value) if value["kind"] == "summary" else None
+        if counts is None:
+            raise malformed(f"line {number} is neither a record nor a valid summary")
+        if number != len(values):
+            raise malformed(f"summary on line {number} is not the last line")
+    # Complete only with the summary last, counting every record line, and zero failures.
+    complete = counts is not None and (counts["records"], counts["recording_failures"]) == (
+        len(records),
+        0,
     )
 
     by_occurrence: dict[str, tuple[Entry, str]] = {}
@@ -186,10 +236,7 @@ def load_records(path: Path) -> RecordFile:
         try:
             record = SuppressionRecord.model_validate(value)
         except ValidationError as exc:
-            raise InputError(
-                f"INVALID_SUPPRESSION_RECORD: {path.name}, line {number}, "
-                f"check failed at {first_error_location(exc)}"
-            ) from None
+            raise malformed(f"line {number}, check failed at {first_error_location(exc)}") from None
         content = canonical_line(value)
         prior = by_occurrence.get(record.occurrence_id)
         if prior is None:
@@ -202,7 +249,7 @@ def load_records(path: Path) -> RecordFile:
         name=path.name,
         sha256=sha256(raw).hexdigest(),
         record_lines=len(records),
-        recording_failures=counts[1] if counts else None,
+        summary_line=counts,
         complete=complete,
         entries=[entry for entry, _ in by_occurrence.values()],
     )

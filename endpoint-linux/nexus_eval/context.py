@@ -2,8 +2,9 @@
 
 M7 does not decide whether the engine would have suppressed a run. A run is
 CONTEXT_ONLY only when a supplied record satisfies C1-C5. Records never anchor a run and
-never change an anchored run's status. Every input in the tests is SYNTHETIC: Core's
-recorder (PR #25) writes another format, and the record interface is pending agreement.
+never change an anchored run's status. Records are format 1.0 of the suppression-record
+interface rev 3: each bound event is checked by its digest (digest.py) against the event
+published in the incident version, never by event id alone.
 """
 
 from collections import Counter, defaultdict
@@ -20,27 +21,33 @@ from .compare import (
     single_process_run_supported,
     version_ref,
 )
+from .digest import digest_matches
 from .evidence import Evidence
-from .inputs import SINGLE_PROCESS_SCENARIOS, Run, Version
-from .links import canonical
+from .inputs import SINGLE_PROCESS_SCENARIOS, UTC_MILLIS, Run, Version, utc
 from .records import RecordFile, SuppressionRecord
 
 SCENARIO_RULES = {"L1": "NX-LIN-001", **SINGLE_PROCESS_SCENARIOS}
 
+CREDITED_DISPOSITIONS = {"merged", "duplicate"}
+
 # How far a record got towards tying a run. Higher is further.
 (
     NO_RECORD,
+    VALUE_UNKNOWN,
     NOT_IN_INCIDENT,
     NAMED_VERSION_NOT_SUPPLIED,
     VERSION_LACKS_EVIDENCE,
+    EVENT_DIGEST_MISMATCH,
     ROOT_CONTRADICTS_INCIDENT,
     NOT_TIED,
     TIED,
-) = range(7)
+) = range(9)
 REASONS = {
+    VALUE_UNKNOWN: "RECORD_VALUE_UNKNOWN",
     NOT_IN_INCIDENT: "RECORD_NOT_IN_INCIDENT",
     NAMED_VERSION_NOT_SUPPLIED: "RECORD_NAMED_VERSION_NOT_SUPPLIED",
     VERSION_LACKS_EVIDENCE: "RECORD_VERSION_LACKS_EVIDENCE",
+    EVENT_DIGEST_MISMATCH: "RECORD_EVENT_DIGEST_MISMATCH",
     ROOT_CONTRADICTS_INCIDENT: "RECORD_ROOT_CONTRADICTS_INCIDENT",
     NOT_TIED: "RECORD_NOT_TIED",
 }
@@ -67,7 +74,9 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
     the context pool), so when the named version is not supplied a later version may
     still tie the record, but its failure is NAMED_VERSION_NOT_SUPPLIED, not the
     record's absence. That placement keeps the checked version."""
-    if record.disposition != "added_as_context":
+    if record.unknown_values():
+        return Placement(VALUE_UNKNOWN)
+    if record.disposition not in CREDITED_DISPOSITIONS or record.incident_version is None:
         return Placement(NOT_IN_INCIDENT)
     versions = groups.get(record.incident_id or "", [])
     named = [v for v in versions if v.incident.incident_version == record.incident_version]
@@ -85,18 +94,23 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
     incident = version.incident
     if (incident.endpoint_id, incident.os) != (record.endpoint_id, record.os):
         return Placement(failure)
-    published: dict[str, set[str | None]] = defaultdict(set)
-    roles: dict[str, set[str]] = defaultdict(set)
+    items = defaultdict(list)
     for item in incident.evidence:
-        published[item.event_id].add(canonical(item.event))
-        roles[item.event_id].add(item.role)
+        items[item.event_id].append(item)
     bound = {ref for rule in incident.rule_matches for ref in rule.bindings.values()}
     placement = Placement(TIED, version)
     for step, ref in sorted(record.bindings.items()):
-        # Copies are exact (§2.1, decision D): same event_id and identical content.
-        if published.get(ref) != {canonical(record.bound_events[step])} or len(roles[ref]) != 1:
+        # Rev 3 sections 4-5: the event published under this id must hash to the record's
+        # digest; membership by event id never counts.
+        if not items[ref]:
             return Placement(failure, version)
-        (role,) = roles[ref]
+        digest = record.bound_events[step].event_sha256
+        if not all(digest_matches(item.event, digest) for item in items[ref]):
+            return Placement(EVENT_DIGEST_MISMATCH if named else failure, version)
+        roles = {item.role for item in items[ref]}
+        if len(roles) != 1:
+            return Placement(failure, version)
+        (role,) = roles
         if role == "context" and ref not in bound:
             placement.context_steps.append(step)
         elif role == "matched" and ref in bound:
@@ -109,6 +123,20 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
     # rolled-over successor keeps that root: another root contradicts the placement.
     if record.root_process_instance_id != incident.root_process_instance_id:
         return Placement(ROOT_CONTRADICTS_INCIDENT, version)
+    # Checks the reader cannot make without the events (rev 3 section 2): the trigger is
+    # bound, matched_at_utc is the latest bound event's time, a threshold record names
+    # its counting process. Failing any of them, the record cannot tie.
+    times = [items[ref][0].event.timestamp_utc for ref in record.bindings.values()]
+    if (
+        record.trigger_event_id not in record.bindings.values()
+        or not UTC_MILLIS.fullmatch(record.matched_at_utc)
+        or utc(record.matched_at_utc) != max(map(utc, times))
+        or (
+            record.rule_id == SINGLE_PROCESS_SCENARIOS["L3"]
+            and record.counting_process_instance_id is None
+        )
+    ):
+        return Placement(NOT_TIED, version)
     placement.view = record_view(record, version, placement.context_steps)
     return placement
 
@@ -227,7 +255,7 @@ def possible_repeat_reason(records: RecordFile | None, levels: list[int]) -> str
         return "RECORDS_NOT_SUPPLIED"
     furthest = max(levels, default=NO_RECORD)
     if furthest == NO_RECORD:
-        return "NO_SUPPRESSION_RECORD" if records.complete else "RECORDS_INCOMPLETE"
+        return "NO_SUPPRESSION_RECORD" if records.vouches_for_absence else "RECORDS_INCOMPLETE"
     return REASONS[furthest]
 
 
@@ -326,11 +354,14 @@ def apply_context_records(
 
     def from_records(row: dict[str, Any], status: str, diagnostic: str) -> None:
         """A row resolved from records. From an incomplete file a competing record may
-        be lost, so C5 uniqueness cannot be certified: the row says so (review item 3)."""
+        be lost, so C5 uniqueness cannot be certified: the row says so (review item 3). A
+        record with an unknown value could be such a competitor too (rev 3 section 6)."""
         assert records is not None
         unresolved_row(row, status, diagnostic)
         if not records.complete:
             row["diagnostics"].append("RECORD_FILE_INCOMPLETE")
+        if records.unknown_value_records:
+            row["diagnostics"].append("RECORD_FILE_HAS_UNKNOWN_VALUES")
 
     for index in sorted(unresolved):
         row = results[index]

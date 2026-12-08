@@ -320,8 +320,18 @@ def record_input_lines(report: dict[str, Any]) -> list[str]:
     failures = (
         f", {records['recording_failures']} recording failures"
         if "recording_failures" in records
-        else ", no valid summary line"
+        else ", no summary line"
     )
+    if "lost" in records:
+        failures += (
+            f" ({records['lost']} lost, {records['pending']} pending, "
+            f"{records['write_failed']} write_failed)"
+        )
+    if "records_with_unknown_values" in records:
+        failures += (
+            f", {records['records_with_unknown_values']} record(s) with unknown values "
+            "(no credit; absence not trusted)"
+        )
     state = "complete" if records["records_file_complete"] else "INCOMPLETE"
     return [
         f"Suppression records **{inline(records['name'])}** (SHA-256 `{records['sha256']}`) — "

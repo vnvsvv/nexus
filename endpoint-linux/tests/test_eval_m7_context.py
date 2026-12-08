@@ -1,24 +1,40 @@
 """M7 case C (design §6): context-only runs from Core suppression records.
 
 Every input here is SYNTHETIC: incidents built by the real A4a builder from synthetic
-events, then edited in memory, and hand-written suppression records. The one exception
-is the a4b-context-eviction fixture: incidents from PR #25's A4b-B builder on synthetic
-events, and a record converted from that builder's output by a review adapter (see the
-fixture README). Core's own records use another format; the record interface is pending
-agreement, so no record here is in a format Core emits.
+events, then edited in memory, and hand-written records in format 1.0 of the
+suppression-record interface rev 3 (producer "synthetic-test"). The exception is the
+a4b-context-eviction fixture: synthetic events, but incidents and records are real
+output of PR #25's A4b-B builder and recorder (see the fixture README).
 """
 
 import gzip
 import json
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from nexus_contracts import HostEvent
 from nexus_eval.__main__ import main
+from nexus_eval.digest import event_digest
 from test_eval_m7 import ENDPOINT, by_manifest, l2_run
 from test_eval_m8 import stamp
 
 RULE = "NX-LIN-003"
+PRODUCER = {"package": "synthetic-test", "version": "0", "git_sha": "unknown"}
+
+
+def occ(name):
+    """A well-formed occurrence id (64 lowercase hex) for a test label."""
+    return sha256(name.encode()).hexdigest()
+
+
+def digests(events):
+    """bound_events entries for published event dicts: id and rev 3 digest."""
+    return {
+        step: {"event_id": event["event_id"], "event_sha256": event_digest(HostEvent.model_validate(event))}
+        for step, event in events.items()
+    }
 
 
 def as_context(incident):
@@ -46,24 +62,28 @@ def bound(incident):
 
 
 def record(incident, host, occurrence="occ-1", version=1, **changes):
-    """SYNTHETIC suppression record for `incident`'s run, placed in `host`."""
+    """SYNTHETIC format 1.0 record for `incident`'s run, merged into `host` with complete evidence."""
     events = bound(incident)
     value = {
         "record_format_version": "1.0",
-        "occurrence_id": occurrence,
-        "producer": {"synthetic": True},
+        "occurrence_id": occ(occurrence),
+        "producer": PRODUCER,
         "endpoint_id": ENDPOINT,
         "os": "linux",
         "rule_id": RULE,
         "rule_version": "1.0",
         "root_process_instance_id": host["root_process_instance_id"],
+        "counting_process_instance_id": None,
         "trigger_event_id": events["net"]["event_id"],
         "matched_at_utc": events["net"]["timestamp_utc"],
         "bindings": {step: event["event_id"] for step, event in events.items()},
-        "bound_events": events,
-        "disposition": "added_as_context",
+        "bound_events": digests(events),
+        "disposition": "merged",
+        "reason": None,
         "incident_id": host["incident_id"],
         "incident_version": version,
+        "evidence": "complete",
+        "already_represented": False,
     }
     return value | changes
 
@@ -72,8 +92,9 @@ def summary(records, failures=0):
     return {"kind": "summary", "records": records, "recording_failures": failures}
 
 
-def compare(tmp_path, incidents, manifests, lines=None, expected_exit=0):
-    """Run the real CLI; `lines` (JSON objects or raw strings) becomes the record file."""
+def compare(tmp_path, incidents, manifests, lines=None, expected_exit=0, raw=None):
+    """Run the real CLI; `lines` (JSON objects or raw strings), or `raw` bytes, becomes the
+    record file."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     inc = tmp_path / "incidents.json"
     inc.write_text(json.dumps(incidents))
@@ -83,11 +104,14 @@ def compare(tmp_path, incidents, manifests, lines=None, expected_exit=0):
         (directory / f"{index}.json").write_text(json.dumps(item))
     md, data = tmp_path / "report.md", tmp_path / "report.json"
     args = ["compare", "--incidents", str(inc), "--manifests", str(directory)]
-    if lines is not None:
+    if lines is not None or raw is not None:
         path = tmp_path / "records.jsonl"
-        path.write_text(
-            "".join((line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines)
-        )
+        if raw is not None:
+            path.write_bytes(raw)
+        else:
+            path.write_text(
+                "".join((line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines)
+            )
         args += ["--suppression-records", str(path)]
     args += ["--out", str(md), "--json-out", str(data), "--provenance", "synthetic"]
     assert main(args) == expected_exit
@@ -148,7 +172,7 @@ def test_record_makes_the_repeat_context_only_and_leaves_the_detected_run_unchan
     assert r2["root"]["reason_code"] == "CONTEXT_ONLY_RUN"
     assert r2["process_recall"]["value"] is None
     assert r2["context_tie"] == [
-        {"occurrence_id": "occ-1", "checked_version": 1, "context_steps": ["bin", "net"], "reused_matched_steps": []}
+        {"occurrence_id": occ("occ-1"), "checked_version": 1, "context_steps": ["bin", "net"], "reused_matched_steps": []}
     ]
     assert report["status"] == "COMPLETED_WITH_CONTEXT_ONLY_RUNS"
     assert report["suppression_record_input"] | {"sha256": "-"} == {
@@ -188,7 +212,6 @@ def test_without_records_the_repeat_keeps_todays_status_and_is_flagged(tmp_path,
         ([summary(0, failures=1)], "RECORDS_INCOMPLETE"),            # control 18
         ([], "RECORDS_INCOMPLETE"),                                  # control 18, no summary
         ([summary(1)], "RECORDS_INCOMPLETE"),                        # count does not match
-        ([summary(0), summary(0)], "RECORDS_INCOMPLETE"),
     ],
 )
 def test_absence_of_records_is_trusted_only_in_a_complete_file(tmp_path, case, lines, reason):
@@ -212,7 +235,6 @@ def test_present_records_in_an_incomplete_file_stay_usable(tmp_path, case):
         ([], False),                                   # no summary
         ([summary(1, failures=1)], False),             # a recording failure
         ([summary(2)], False),                         # count does not match
-        ([summary(1), summary(1)], False),             # two summaries
         ([summary(1)], True),                          # control: complete
     ],
 )
@@ -247,9 +269,9 @@ def test_record_for_another_rule_or_endpoint_is_no_record(tmp_path, case):
     assert r2["possible_context_repeat_reason"] == "NO_SUPPRESSION_RECORD"
 
 
-@pytest.mark.parametrize("disposition", ["truncated", "refused", "promoted"])
-def test_record_not_added_as_context_never_ties(tmp_path, case, disposition):
-    """Control 5 (truncated, refused); promoted is the capacity path."""
+@pytest.mark.parametrize("disposition", ["promoted", "rejected", "dropped_capacity", "unsupported"])
+def test_record_core_did_not_merge_never_ties(tmp_path, case, disposition):
+    """Control 5 under rev 3: only Core's merged or duplicate records can tie."""
     host, second, m1, m2 = case
     lines = [record(second, host, disposition=disposition), summary(1)]
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
@@ -287,7 +309,7 @@ def test_record_reusing_another_runs_matched_start_does_not_tie(tmp_path, case):
     first, _ = l2_run(1)
     value = record(second, host)
     value["bindings"]["bin"] = bound(first)["bin"]["event_id"]
-    value["bound_events"]["bin"] = bound(first)["bin"]
+    value["bound_events"]["bin"] = digests(bound(first))["bin"]
     r1, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
     assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
     assert r1["status"] == "EVALUATED" and "own_repeat_records" not in r1
@@ -460,7 +482,8 @@ EVICTION = Path(__file__).parent / "data/eval/a4b-context-eviction"
 
 
 def eviction_fixture():
-    """SYNTHETIC events through PR #25's A4b-B builder (31adeb0); see the fixture README."""
+    """SYNTHETIC events; REAL incidents and records from PR #25's builder and recorder
+    (c24e435); see the fixture README and generate_a4b_fixtures.py."""
     incidents = json.loads(gzip.decompress((EVICTION / "incidents.json.gz").read_bytes()))
     manifests = [json.loads((EVICTION / f"manifests/{n}.json").read_text()) for n in (0, 1)]
     lines = (EVICTION / "records.jsonl").read_text().splitlines()
@@ -477,6 +500,50 @@ def test_real_builder_context_eviction_fixture_shape():
     assert held == [2, 0]  # v1 holds R2's start and connect as context; v2 evicted both
     assert any(node["process_instance_id"] == p2 for node in incidents[1]["process_nodes"])
     assert json.loads(lines[0])["incident_version"] == 1
+
+
+def test_real_record_file_loads_in_format_1_0():
+    """Rev 3 records as Core writes them: every key, producer metadata, digests only."""
+    from nexus_eval.records import load_records
+
+    loaded = load_records(EVICTION / "records.jsonl")
+    assert loaded.complete is True
+    assert loaded.summary() | {"sha256": "-"} == {
+        "name": "records.jsonl", "sha256": "-", "record_lines": 1, "occurrences": 1,
+        "records_file_complete": True, "recording_failures": 0,
+        "lost": 0, "pending": 0, "write_failed": 0,
+    }
+    (entry,) = loaded.entries
+    raw = json.loads((EVICTION / "records.jsonl").read_text().splitlines()[0])
+    assert sorted(raw) == sorted(REQUIRED_KEYS)
+    assert raw["producer"] == {
+        "package": "nexus_endpoint_core",
+        "version": "0.1.0",
+        "git_sha": "c24e435213bb6cf67d80d69eefbcb48a8061ee49",
+    }
+    assert (raw["disposition"], raw["evidence"], raw["incident_version"]) == ("merged", "complete", 1)
+    assert entry.record.occurrence_id == raw["occurrence_id"]
+
+
+def test_real_record_digests_equal_m7s_digest_of_the_named_version():
+    """Core's event_sha256 equals M7's own digest of the event published in v1."""
+    incidents, _, lines = eviction_fixture()
+    raw = json.loads(lines[0])
+    published = {item["event_id"]: item["event"] for item in incidents[0]["evidence"]}
+    for entry in raw["bound_events"].values():
+        event = HostEvent.model_validate(published[entry["event_id"]])
+        assert event_digest(event) == entry["event_sha256"]
+
+
+def test_real_record_whose_published_event_changed_does_not_tie(tmp_path):
+    """One field of R2's connect in v1 changed: the real record's digest no longer matches."""
+    incidents, manifests, lines = eviction_fixture()
+    net = json.loads(lines[0])["bindings"]["net"]
+    item = next(i for i in incidents[0]["evidence"] if i["event_id"] == net)
+    item["event"]["attributes"] = {"changed": True}
+    rows = by_manifest(compare(tmp_path, incidents, manifests, lines))
+    assert rows["1.json"]["status"] == "UNASSOCIATED"
+    assert rows["1.json"]["possible_context_repeat_reason"] == "RECORD_EVENT_DIGEST_MISMATCH"
 
 
 @pytest.mark.parametrize(
@@ -544,7 +611,7 @@ def test_furthest_reason_wins_when_records_fail_at_different_conditions(tmp_path
     m2 = deepcopy(m2)
     m2["steps"][1]["src_port"] += 1
     lines = [
-        record(second, host, "occ-1", disposition="truncated"),
+        record(second, host, "occ-1", disposition="rejected"),
         record(second, host, "occ-2"),
         summary(2),
     ]
@@ -560,7 +627,7 @@ def test_several_compatible_records_tie_one_run(tmp_path, case):
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
     assert r2["status"] == "CONTEXT_ONLY"
     assert r2["context_records"] == 3
-    assert [r["occurrence_id"] for r in r2["suppression_records"]] == ["occ-0", "occ-1", "occ-2"]
+    assert [r["occurrence_id"] for r in r2["suppression_records"]] == [occ(f"occ-{n}") for n in range(3)]
 
 
 def test_identical_retry_counts_once_and_conflicting_retry_is_an_input_error(tmp_path, case):
@@ -571,7 +638,7 @@ def test_identical_retry_counts_once_and_conflicting_retry_is_an_input_error(tmp
     assert runs(report)[1]["context_records"] == 1
     assert report["suppression_record_input"]["occurrences"] == 1
     assert report["suppression_record_input"]["record_lines"] == 2
-    changed = record(second, host, producer={"synthetic": "other"})
+    changed = record(second, host, producer=PRODUCER | {"version": "1"})
     compare(tmp_path / "b", [host], [m1, m2], [again, changed, summary(2)], expected_exit=2)
 
 
@@ -635,32 +702,219 @@ def test_record_repeating_the_detected_runs_own_activity_is_informational(tmp_pa
         "trigger_event_id": event["event_id"],
         "matched_at_utc": event["timestamp_utc"],
         "bindings": {"bin": start["event_id"], "net": event["event_id"]},
-        "bound_events": {"bin": start, "net": event},
+        "bound_events": digests({"bin": start, "net": event}),
     }
     (r1,) = compare(tmp_path, [host], [m1], [value, summary(1)])["runs"]
     assert r1["status"] == "EVALUATED"
     assert r1["own_repeat_records"] == 1
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"matched_at_utc": stamp(59)},                      # not the latest bound event time
-        {"trigger_event_id": "linux-vm-01:evt-unknown"},    # not one of the bindings
-        {"record_format_version": "2.0"},
-        {"incident_version": None},                         # added_as_context needs it
-        {"unexpected": 1},
-    ],
-)
-def test_malformed_record_is_an_input_error(tmp_path, case, change):
+REQUIRED_KEYS = [
+    "record_format_version", "occurrence_id", "producer", "endpoint_id", "os", "rule_id",
+    "rule_version", "root_process_instance_id", "counting_process_instance_id",
+    "trigger_event_id", "matched_at_utc", "bindings", "bound_events", "disposition",
+    "reason", "incident_id", "incident_version", "evidence", "already_represented",
+]
+
+
+def test_record_helper_writes_all_19_keys(case):
+    host, second, _, _ = case
+    assert sorted(record(second, host)) == sorted(REQUIRED_KEYS)
+
+
+@pytest.mark.parametrize("key", REQUIRED_KEYS)
+def test_record_missing_a_key_is_malformed(tmp_path, case, key):
+    """Rev 3 sections 2 and 7: every key is always present; null is written, not omitted."""
     host, second, m1, m2 = case
-    value = {k: v for k, v in (record(second, host) | change).items() if v is not None}
+    value = record(second, host)
+    del value[key]
     compare(tmp_path, [host], [m1, m2], [value, summary(1)], expected_exit=2)
 
 
-def test_non_json_record_line_is_an_input_error(tmp_path, case):
+def edit(value, path, new):
+    """`value` with the item at `path` (keys) replaced by `new`, or removed when `new` is ...."""
+    value = deepcopy(value)
+    target = value
+    for key in path[:-1]:
+        target = target[key]
+    if new is ...:
+        del target[path[-1]]
+    else:
+        target[path[-1]] = new
+    return value
+
+
+@pytest.mark.parametrize(
+    "path,new",
+    [
+        (("unexpected",), 1),                              # extra key in format 1.0
+        (("occurrence_id",), "occ-1"),                     # not 64 lowercase hex
+        (("occurrence_id",), occ("x").upper()),
+        (("bound_events", "net", "event_sha256"), "E" * 64),   # malformed digest
+        (("bound_events", "net", "event_sha256"), "e" * 63),
+        (("bound_events", "net", "event_sha256"), ...),
+        (("bound_events", "net", "extra"), 1),
+        (("bound_events", "net", "event_id"), "linux-vm-01:evt-other"),  # contradicts bindings
+        (("bound_events", "bin"), ...),                    # steps differ from bindings
+        (("bindings",), {}),
+        (("producer", "git_sha"), ...),
+        (("producer", "extra"), 1),
+        (("producer",), "core"),
+        (("incident_version",), "1"),                      # wrong JSON type
+        (("incident_version",), 0),
+        (("already_represented",), "no"),
+        (("rule_version",), None),                         # required, not nullable
+        (("trigger_event_id",), None),
+        (("disposition",), None),
+        (("record_format_version",), 1),
+    ],
+)
+def test_malformed_record_is_an_input_error(tmp_path, case, path, new):
+    host, second, m1, m2 = case
+    value = edit(record(second, host), path, new)
+    compare(tmp_path, [host], [m1, m2], [value, summary(1)], expected_exit=2)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["{not json"],
+        [{"kind": "other"}],                                       # neither record nor summary
+        [summary(0), summary(0)],                                  # summary not unique
+        ["RECORD", summary(1), "RECORD"],                          # summary not last
+        [summary(0) | {"extra": 1}],
+        [summary(0) | {"records": -1}],
+        [summary(0) | {"records": True}],
+        [summary(1, failures=1) | {"lost": 1}],                    # partial breakdown
+        [summary(1, failures=1) | {"lost": 1, "pending": 0}],
+        [summary(0, failures=1) | {"lost": 0, "pending": 0, "write_failed": 0}],  # wrong sum
+        ["RECORD", "RECORD-CHANGED", summary(2)],                  # one id, different content
+        ["RECORD-SURROGATE", summary(1)],                          # invalid Unicode text
+    ],
+)
+def test_malformed_record_file_is_an_input_error(tmp_path, case, lines):
+    host, second, m1, m2 = case
+    value = record(second, host)
+    swap = {
+        "RECORD": value,
+        "RECORD-CHANGED": value | {"already_represented": True},
+        "RECORD-SURROGATE": value | {"rule_id": "NX-LIN-003\udc80"},
+    }
+    lines = [swap.get(line, line) if isinstance(line, str) else line for line in lines]
+    compare(tmp_path, [host], [m1, m2], lines, expected_exit=2)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"kind": "summary", "records": 0, "recording_failures": 0}\xff\n',  # not UTF-8
+    ],
+)
+def test_record_file_with_invalid_encoding_is_an_input_error(tmp_path, case, raw):
     host, _, m1, m2 = case
-    compare(tmp_path, [host], [m1, m2], ["{not json", summary(1)], expected_exit=2)
+    compare(tmp_path, [host], [m1, m2], raw=raw, expected_exit=2)
+
+
+def test_summary_breakdown_that_sums_is_loaded_and_reported(tmp_path, case):
+    host, second, m1, m2 = case
+    tail = summary(1, failures=3) | {"lost": 1, "pending": 2, "write_failed": 0}
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host), tail])
+    assert report["suppression_record_input"] | {"sha256": "-"} == {
+        "name": "records.jsonl", "sha256": "-", "record_lines": 1, "occurrences": 1,
+        "records_file_complete": False, "recording_failures": 3,
+        "lost": 1, "pending": 2, "write_failed": 0,
+    }
+    assert "1 lost, 2 pending, 0 write_failed" in report["markdown"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"matched_at_utc": stamp(59)},                       # not the latest bound event time
+        {"matched_at_utc": "2026-11-15T10:00:21.200+00:00"},  # not UTC milliseconds with Z
+        {"trigger_event_id": "linux-vm-01:evt-unknown"},     # not one of the bindings
+    ],
+)
+def test_inconsistent_record_earns_no_credit_and_is_not_malformed(tmp_path, case, change):
+    """Rev 3 section 7 lists what is malformed; these are not on the list. The record cannot
+    tie (no credit, a reason) and the run is evaluated with exit 0."""
+    host, second, m1, m2 = case
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [record(second, host, **change), summary(1)]))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+
+
+@pytest.mark.parametrize("change", [{"incident_version": None}, {"incident_id": None}])
+def test_merged_record_without_a_named_version_earns_no_credit(tmp_path, case, change):
+    """Well-formed (null is allowed) but it names no frozen version to check: no credit."""
+    host, second, m1, m2 = case
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [record(second, host, **change), summary(1)]))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_IN_INCIDENT"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"record_format_version": "2.0"},
+        {"record_format_version": "2.0", "future_key": {"any": 1}},
+        {"disposition": "archived"},
+        {"evidence": "most"},
+    ],
+)
+def test_unknown_record_value_earns_no_credit_and_is_not_malformed(tmp_path, case, change):
+    """Rev 3 section 6: an unknown value earns no credit, is reported, and the file no longer
+    vouches for absence. Never exit 2."""
+    host, second, m1, m2 = case
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host, **change), summary(1)])
+    _, r2 = runs(report)
+    assert r2["status"] == "UNASSOCIATED"
+    assert "context_records" not in r2
+    assert r2["possible_context_repeat_reason"] == "RECORD_VALUE_UNKNOWN"
+    assert report["suppression_record_input"]["records_with_unknown_values"] == 1
+    assert "1 record(s) with unknown values" in report["markdown"]
+
+
+def test_unknown_value_stops_the_file_vouching_for_absence(tmp_path, case):
+    """A record for another rule with an unknown value: the run has no record, but the file
+    cannot say so with confidence (RECORDS_INCOMPLETE, not NO_SUPPRESSION_RECORD)."""
+    host, second, m1, m2 = case
+    other = record(second, host, rule_id="NX-LIN-001", disposition="archived")
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [other, summary(1)]))
+    assert r2["possible_context_repeat_reason"] == "RECORDS_INCOMPLETE"
+
+
+def test_context_only_row_says_when_its_file_has_unknown_values(tmp_path, case):
+    host, second, m1, m2 = case
+    lines = [record(second, host), record(second, host, "occ-2", disposition="archived"), summary(2)]
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert r2["status"] == "CONTEXT_ONLY"
+    assert r2["diagnostics"] == ["RUN_REPRESENTED_AS_CONTEXT", "RECORD_FILE_HAS_UNKNOWN_VALUES"]
+
+
+def test_record_whose_digest_differs_from_the_published_event_does_not_tie(tmp_path, case):
+    """Rev 3 section 4: the published event's digest must equal the record's."""
+    host, second, m1, m2 = case
+    value = record(second, host)
+    value["bound_events"]["net"]["event_sha256"] = occ("another event")
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_EVENT_DIGEST_MISMATCH"
+
+
+def test_record_ties_by_digest_not_by_event_id_alone(tmp_path, case):
+    """Event-id membership never counts (rev 3 section 5): the incident holds the same id
+    with one field changed, so the record's digest no longer matches."""
+    host, second, m1, m2 = case
+    lines = [record(second, host), summary(1)]
+    changed = deepcopy(host)
+    net = next(i for i in changed["evidence"] if i["event_id"] == bound(second)["net"]["event_id"])
+    net["event"]["attributes"] = {"changed": True}
+    _, r2 = runs(compare(tmp_path, [changed], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_EVENT_DIGEST_MISMATCH"
+
+
 
 
 # --- L1 and L3 context paths (commit 5) ---
@@ -733,20 +987,24 @@ def l1_second_run():
     events = {item["event_id"]: item["event"] for item in host["evidence"]}
     value = {
         "record_format_version": "1.0",
-        "occurrence_id": "occ-l1",
-        "producer": {"synthetic": True},
+        "occurrence_id": occ("occ-l1"),
+        "producer": PRODUCER,
         "endpoint_id": "linux-vm-01",
         "os": "linux",
         "rule_id": "NX-LIN-001",
         "rule_version": "1.0",
         "root_process_instance_id": host["root_process_instance_id"],
+        "counting_process_instance_id": None,
         "trigger_event_id": bindings["net"],
         "matched_at_utc": events[bindings["net"]]["timestamp_utc"],
         "bindings": bindings,
-        "bound_events": {step: events[ref] for step, ref in bindings.items()},
-        "disposition": "added_as_context",
+        "bound_events": digests({step: events[ref] for step, ref in bindings.items()}),
+        "disposition": "merged",
+        "reason": None,
         "incident_id": host["incident_id"],
         "incident_version": host["incident_version"],
+        "evidence": "complete",
+        "already_represented": False,
     }
     return host, m1, m2, value
 
@@ -764,7 +1022,7 @@ def test_l1_record_reusing_r1s_matched_interpreter_is_context_only(tmp_path):
     assert r2["status"] == "CONTEXT_ONLY"
     assert r2["context_tie"] == [
         {
-            "occurrence_id": "occ-l1",
+            "occurrence_id": occ("occ-l1"),
             "checked_version": 1,
             "context_steps": ["net", "read", "shell"],
             "reused_matched_steps": ["interp"],
@@ -801,8 +1059,8 @@ def l3_second_run():
     trigger = max(match["bindings"].values(), key=lambda ref: events[ref]["timestamp_utc"])
     value = {
         "record_format_version": "1.0",
-        "occurrence_id": "occ-l3",
-        "producer": {"synthetic": True},
+        "occurrence_id": occ("occ-l3"),
+        "producer": PRODUCER,
         "endpoint_id": ENDPOINT,
         "os": "linux",
         "rule_id": "NX-LIN-002",
@@ -812,10 +1070,13 @@ def l3_second_run():
         "trigger_event_id": trigger,
         "matched_at_utc": match["matched_at_utc"],
         "bindings": match["bindings"],
-        "bound_events": {step: events[ref] for step, ref in match["bindings"].items()},
-        "disposition": "added_as_context",
+        "bound_events": digests({step: events[ref] for step, ref in match["bindings"].items()}),
+        "disposition": "merged",
+        "reason": None,
         "incident_id": host["incident_id"],
         "incident_version": host["incident_version"],
+        "evidence": "complete",
+        "already_represented": False,
     }
     return host, m1, copy(m1), value
 
@@ -841,10 +1102,14 @@ def test_l3_record_whose_counting_process_is_not_the_bound_process_is_not_tied(t
     assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
 
 
-def test_l3_threshold_record_without_counting_process_is_an_input_error(tmp_path):
+def test_l3_threshold_record_without_counting_process_earns_no_credit(tmp_path):
+    """Rev 3: a null counting process is a well-formed value; for a threshold rule it
+    cannot tie (no credit, exit 0). A missing key is malformed (see the malformed tests)."""
     host, m1, m2, value = l3_second_run()
-    del value["counting_process_instance_id"]
-    compare(tmp_path, [host], [m1, m2], [value, summary(1)], expected_exit=2)
+    value["counting_process_instance_id"] = None
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
 
 
 # --- context_reconstruction and R1's precision (commit 5; controls 12, 13) ---
@@ -893,10 +1158,10 @@ def test_edges_cross_between_detected_and_context_runs_only_when_proven(tmp_path
 
 
 def test_without_a_context_only_run_r1_is_scored_alone(tmp_path, case):
-    """A failed record (here: truncated) never adds R2 to R1's sharing runs."""
+    """A failed record (here: rejected) never adds R2 to R1's sharing runs."""
     host, second, m1, m2 = case
     plain = runs(compare(tmp_path / "a", [host], [m1, m2]))
-    lines = [record(second, host, disposition="truncated"), summary(1)]
+    lines = [record(second, host, disposition="rejected"), summary(1)]
     r1, _ = runs(compare(tmp_path / "b", [host], [m1, m2], lines))
     assert r1 == plain[0]
 
