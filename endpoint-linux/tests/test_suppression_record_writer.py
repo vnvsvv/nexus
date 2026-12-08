@@ -7,6 +7,10 @@ read back with M7's own reader.
 import ast
 import io
 import json
+import os
+import signal
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -288,3 +292,24 @@ def test_interrupt_inside_the_drain_never_leaves_a_complete_looking_file(tmp_pat
         out.drain()
         out.drain()
     assert lines(path)[-1] == {"kind": "summary", "records": 1, "recording_failures": 1}
+
+
+KILLED_RUN = """
+import os, signal, sys
+from tests.test_suppression_record_writer import PRODUCER, Builder, Occurrence
+from tools.suppression_record_writer import SuppressionRecordWriter
+
+writer = SuppressionRecordWriter(sys.argv[1], Builder([Occurrence(1), Occurrence(2)]), PRODUCER)
+writer.drain()
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+
+
+def test_a_killed_run_leaves_an_incomplete_file_that_m7_reads(tmp_path):
+    path = tmp_path / "records.jsonl"
+    env = os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)}
+    run = subprocess.run([sys.executable, "-c", KILLED_RUN, str(path)], env=env, check=False)
+    assert run.returncode == -signal.SIGKILL
+    assert [line.get("kind") for line in lines(path)] == [None, None]  # no summary
+    loaded = load_records(path)
+    assert not loaded.complete and len(loaded.entries) == 2

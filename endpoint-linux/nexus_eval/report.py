@@ -338,7 +338,7 @@ def record_breakdown_lines(report: dict[str, Any]) -> list[str]:
         if row["credit"]:
             credit = f"yes, {inline(row['run'])}"
             if not row["uniqueness_certified"]:
-                credit += " (file incomplete: uniqueness not certified)"
+                credit += " (provisional; file incomplete: uniqueness not certified)"
         reason = row["reason_code"]
         if row.get("evidence_disagrees"):
             reason += ", RECORD_EVIDENCE_DISAGREES"
@@ -390,10 +390,12 @@ def rate_lines(rates: dict[str, Any]) -> list[str]:
     ]:
         strict = block["detection_rate_context_only_counted_as_not_detected"]
         excluded = block["detection_rate_context_only_excluded"]
+        provisional = block.get("provisional_context_only_runs")
+        note = f" ({provisional} provisional: record file incomplete, not excluded)" if provisional else ""
         lines.append(
             f"- {label}: detected {metric(strict)}, context-only counted as not detected "
             f"({strict['label']}); {metric(excluded)} with context-only runs excluded ({excluded['label']}). "
-            f"Context-only runs {block['context_only_runs']}, possible context repeats "
+            f"Context-only runs {block['context_only_runs']}{note}, possible context repeats "
             f"{block['possible_context_repeat_runs']}, supplied runs {block['supplied_runs']}."
         )
     return ["Detection rates", "", *lines]

@@ -2,21 +2,26 @@
 suppression-record interface revision 3 (agreed with Core's owner; not a contract object,
 it lives outside `contracts/`).
 
-The reader checks shape only. Malformed files exit 2, exactly as rev 3 section 7 lists:
+The reader checks the file and each record against itself. Exit 2 means a malformed file
+or a record that contradicts itself, never a disagreement with the supplied incidents. As
+rev 3 section 7 lists:
 invalid JSON or encoding, a line that is neither record nor summary, a missing key, a
 summary that is not last or not unique, a partial or wrong breakdown, a malformed digest or
 id, one `occurrence_id` with different content (exact duplicate lines collapse), and,
 not in section 7's list but our reading of sections 2-3: `bound_events` that do not match
-`bindings`, an `occurrence_id` that the record's own fields do not give, and a carried
-`event` that does not match its entry. A
+`bindings`, an `occurrence_id` that the record's own fields do not give, a carried
+`event` that does not match its entry, and a `matched_at_utc` that the carried events
+contradict. A
 value that is well-formed but unknown (`record_format_version`, `disposition`, `evidence`)
 is not malformed: the record earns no credit, and the file is not trusted, so it gives no
-credit at all and does not vouch for absence (context.py). Whether a record ties a run, including its event digests, matched time and
-trigger, is decided against the incident versions in context.py.
+credit at all and does not vouch for absence (context.py). Whether a record ties a run,
+including its event digests, matched time and trigger, is decided against the incident
+versions in context.py.
 """
 
 import json
 from dataclasses import dataclass, field
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -28,12 +33,14 @@ from nexus_contracts.models import HostEvent
 from .digest import SHA256_HEX, digest_matches, occurrence_identity
 from .evidence import canonical_rules
 from .inputs import (
+    UTC_MILLIS,
     InputError,
     InputIO,
     finite_float,
     first_error_location,
     reject_constant,
     unique_keys,
+    utc,
 )
 
 RECORD_FORMAT_VERSIONS = {"1.0"}
@@ -120,6 +127,32 @@ class SuppressionRecord(Open):
             matched_at_utc=self.matched_at_utc,
             bindings=self.bindings,
         )
+
+    def matched_time(self) -> datetime | None:
+        """matched_at_utc as a time, or None when it is not a real UTC-milliseconds time."""
+        if not UTC_MILLIS.fullmatch(self.matched_at_utc):
+            return None
+        try:
+            return utc(self.matched_at_utc)
+        except ValueError:  # the shape of a date that does not exist
+            return None
+
+    def matched_time_fits_carried_events(self) -> bool:
+        """Rev 3 section 2: matched_at_utc is the latest bound event's time. Checked here
+        only against events the record itself carries (after event_fits): none may be
+        later, and when all are carried the latest must equal it. Without carried events it
+        is checked against the incident's events in context.py."""
+        matched = self.matched_time()
+        carried = [
+            utc(HostEvent.model_validate(entry.event).timestamp_utc)
+            for entry in self.bound_events.values()
+            if entry.event is not None
+        ]
+        if matched is None or not carried:
+            return True
+        if len(carried) == len(self.bound_events):
+            return max(carried) == matched
+        return max(carried) <= matched
 
     def rule_known(self) -> bool:
         """(rule_id, rule_version) is a canonical rule of contracts/rules (rev 3 section 6)."""
@@ -295,6 +328,11 @@ def load_records(path: Path) -> RecordFile:
             entry.event_fits() for entry in record.bound_events.values()
         ):
             raise malformed(f"line {number}, a bound event does not match its entry")
+        if (
+            record.record_format_version in RECORD_FORMAT_VERSIONS
+            and not record.matched_time_fits_carried_events()
+        ):
+            raise malformed(f"line {number}, matched_at_utc contradicts the record's own events")
         content = canonical_line(value)
         prior = by_occurrence.get(record.occurrence_id)
         if prior is None:

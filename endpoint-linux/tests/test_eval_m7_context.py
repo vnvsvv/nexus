@@ -1382,8 +1382,6 @@ def bad_record(second, host, condition):
         ("digest", "digest_mismatch"),
         ("event_absent", "digest_mismatch"),
         ("root", "root_differs"),
-        ("version_not_supplied", "missing_version"),
-        ("incident_not_supplied", "missing_version"),
     ],
 )
 def test_untrusted_file_earns_no_credit(tmp_path, case, condition, counted):
@@ -1420,6 +1418,131 @@ def test_expected_record_failures_keep_the_file_trusted(tmp_path, case, change):
     assert runs(report)[1]["status"] == "CONTEXT_ONLY"
     assert report["suppression_record_input"]["records_file_trusted"] is True
     assert "untrusted_because" not in report["suppression_record_input"]
+
+
+@pytest.mark.parametrize("condition", ["version_not_supplied", "incident_not_supplied", "no_version_named"])
+def test_unsupplied_version_denies_only_its_own_record(tmp_path, case, condition):
+    """Agreed rule: the record naming it earns nothing; the other record keeps its credit."""
+    host, second, m1, m2 = case
+    if condition == "no_version_named":
+        other = record(second, host, trigger="bin", incident_version=None)
+    else:
+        other = bad_record(second, host, condition)
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host), other, summary(2)])
+    r2 = runs(report)[1]
+    assert (r2["status"], r2["context_records"]) == ("CONTEXT_ONLY", 1)
+    assert report["suppression_record_input"]["records_file_trusted"] is True
+    # A supplied incident without the named version; otherwise there is no incident to name.
+    reason = "RECORD_NAMED_VERSION_NOT_SUPPLIED" if condition == "version_not_supplied" else "RECORD_NOT_IN_INCIDENT"
+    assert breakdown(report) == [
+        ("merged", "complete", True, "CONTEXT_ONLY_CREDIT"),
+        ("merged", "complete", False, reason),
+    ]
+
+
+def test_untrusting_failures_list():
+    from nexus_eval.context import UNTRUSTING_FAILURES
+
+    assert UNTRUSTING_FAILURES == {
+        "unknown_record_format_version", "unknown_disposition", "unknown_evidence",
+        "unknown_rule", "digest_mismatch", "root_differs",
+    }
+
+
+# Step 2: an incomplete file gives a provisional CONTEXT_ONLY and nothing that depends on C5.
+INCOMPLETE = {
+    "no_summary": [],
+    "recording_failures": [summary(1, failures=1)],
+    "count_differs": [summary(2)],
+}
+
+
+@pytest.mark.parametrize("tail", INCOMPLETE.values(), ids=INCOMPLETE)
+def test_incomplete_file_gives_provisional_context_only_without_any_credit(tmp_path, case, tail):
+    host, second, m1, m2 = case
+    without = compare(tmp_path / "a", [host], [m1, m2])
+    report = compare(tmp_path / "b", [host], [m1, m2], [record(second, host), *tail])
+    r1, r2 = runs(report)
+    assert (r2["status"], r2["provisional"], r2["detection_credit"]) == ("CONTEXT_ONLY", True, False)
+    assert "RECORD_FILE_INCOMPLETE" in r2["diagnostics"]
+    # The detected run is scored exactly as without records: no sharing, no edge exclusion.
+    assert r1 == runs(without)[0]
+    # Neither detection rate moves.
+    session = report["detection_rates"]["session"]
+    before = without["detection_rates"]["session"]
+    for name in ("detection_rate_context_only_counted_as_not_detected", "detection_rate_context_only_excluded"):
+        assert session[name] == before[name]
+    assert (session["context_only_runs"], session["provisional_context_only_runs"]) == (1, 1)
+    assert session["detected_runs"] == before["detected_runs"]
+    (row,) = report["suppression_record_breakdown"]
+    assert (row["reason_code"], row["uniqueness_certified"]) == ("CONTEXT_ONLY_PROVISIONAL", False)
+    assert "provisional" in report["markdown"]
+
+
+def test_complete_file_context_only_is_not_provisional(tmp_path, case):
+    host, second, m1, m2 = case
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host), summary(1)])
+    r1, r2 = runs(report)
+    assert "provisional" not in r2
+    assert "SHARED_INCIDENT" in r1["diagnostics"]
+    session = report["detection_rates"]["session"]
+    assert "provisional_context_only_runs" not in session
+    assert session["detection_rate_context_only_excluded"]["denominator"] == 1
+
+
+# Step 1, row 8: a record whose own carried events contradict its matched_at_utc.
+@pytest.mark.parametrize(
+    "matched_at,carried",
+    [(stamp(59), "all"), (stamp(0), "all"), (stamp(0), "one")],
+    ids=["all_later_than_every_event", "all_earlier", "one_event_after_matched_at"],
+)
+def test_matched_time_contradicting_carried_events_is_malformed(tmp_path, case, matched_at, carried):
+    host, second, m1, m2 = case
+    value = with_events(record(second, host, matched_at_utc=matched_at), host)
+    if carried == "one":
+        del value["bound_events"]["bin"]["event"]
+    compare(tmp_path, [host], [m1, m2], [value, summary(1)], expected_exit=2)
+
+
+def test_matched_time_later_than_the_only_carried_event_is_not_a_contradiction(tmp_path, case):
+    """The latest bound event may be one that is not carried: decided against the incident."""
+    host, second, m1, m2 = case
+    value = with_events(record(second, host), host)
+    del value["bound_events"]["net"]["event"]
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
+    assert r2["status"] == "CONTEXT_ONLY"
+
+
+@pytest.mark.parametrize("carried", [False, True])
+def test_impossible_matched_time_earns_no_credit_and_does_not_crash(tmp_path, case, carried):
+    """It has the UTC-milliseconds shape but is no date: handled like any other bad form."""
+    host, second, m1, m2 = case
+    value = record(second, host, matched_at_utc="2026-13-45T99:00:00.000Z")
+    if carried:
+        value = with_events(value, host)
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+
+
+@pytest.mark.parametrize("raw", [b"", b"\n"], ids=["empty", "one_blank_line"])
+def test_killed_before_any_record(tmp_path, case, raw):
+    """An empty file is incomplete. A lone blank line is not a JSON object: exit 2."""
+    host, _, m1, m2 = case
+    if raw:
+        compare(tmp_path, [host], [m1, m2], raw=raw, expected_exit=2)
+        return
+    report = compare(tmp_path, [host], [m1, m2], raw=raw)
+    assert report["suppression_record_input"]["records_file_complete"] is False
+    assert runs(report)[1]["possible_context_repeat_reason"] == "RECORDS_INCOMPLETE"
+    assert "INCOMPLETE" in report["markdown"]
+
+
+def test_half_written_last_line_is_exit_2(tmp_path, case):
+    """Current behaviour, pinned: invalid JSON is malformed (rev 3 section 7), even at the
+    end of a file with no summary. The lab writer removes a half line when it can."""
+    host, second, m1, m2 = case
+    raw = (json.dumps(record(second, host)) + "\n" + '{"record_format_ver').encode()
+    compare(tmp_path, [host], [m1, m2], raw=raw, expected_exit=2)
 
 
 def test_incomplete_file_credit_is_one_switch(tmp_path, case, monkeypatch):

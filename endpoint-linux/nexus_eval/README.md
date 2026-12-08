@@ -367,34 +367,50 @@ optionally the full `event`), `disposition` (`merged`, `duplicate`, `promoted`,
 - The summary is `{"kind": "summary", "records": n, "recording_failures": k}`, optionally
   with all three of `lost`, `pending` and `write_failed`, which then sum to `k`.
 
-**Exit 2.** Invalid JSON or encoding, a line that is neither record nor summary, a
-missing or extra key, a summary that is not last or not unique, a partial or wrong
-breakdown, a malformed digest or id, one `occurrence_id` with different content (exact
-duplicate lines collapse), `bound_events` that do not match `bindings`, an
-`occurrence_id` the record's fields do not give, or a carried `event` that is not a
-`HostEvent` with its entry's id and digest.
+**Exit 2** means a malformed file or a record that contradicts itself, never a
+disagreement with the supplied incidents:
+- the file: invalid JSON or encoding (a half-written last line included), a line that is
+  neither record nor summary, a summary that is not last or not unique, a partial or wrong
+  breakdown;
+- one record: a missing or extra key, a malformed digest or id, `bound_events` that do
+  not match `bindings`, an `occurrence_id` its own fields do not give, a carried `event`
+  that is not a `HostEvent` with its entry's id and digest, or a `matched_at_utc` the
+  carried events contradict (one is later, or all are carried and the latest differs);
+- two records: one `occurrence_id` with different content (exact duplicate lines
+  collapse).
+
+A well-formed record whose digest, root, time or version disagrees with the supplied
+incidents earns no credit and gets a reason code.
 
 **Complete and trusted** are separate, and both are listed under
 `suppression_record_input` (with name, SHA-256, record lines, occurrences, failures).
 
 - `records_file_complete`: exactly one summary line, last, whose `records` equals the
-  record lines and whose `recording_failures` is 0. Records of an incomplete file are
-  still used, the absence of a record is not trusted, and a row resolved from records
-  gets `RECORD_FILE_INCOMPLETE`: a lost competing record cannot be ruled out, so C5
-  uniqueness is not certified (`uniqueness_certified: false`).
+  record lines and whose `recording_failures` is 0. A file without a summary (a killed
+  run) is incomplete.
+- Records of an incomplete file are still used, so a run can be `CONTEXT_ONLY` when they
+  support it. That result is **provisional** (`provisional: true`,
+  `RECORD_FILE_INCOMPLETE`, `reason_code: CONTEXT_ONLY_PROVISIONAL`,
+  `uniqueness_certified: false`): a lost competing record cannot be ruled out. It earns
+  no detection credit and nothing that depends on C5 uniqueness: the run does not share
+  its incident with the detected run, whose score is as without records, and it stays in
+  both detection rates' denominators. The absence of a record is not trusted.
 - `records_file_trusted`: false when any record has an unknown
   `record_format_version`, `disposition` or `evidence`, an unknown rule, a digest that
-  does not match, a root that differs, or a missing version (digests, roots and
-  versions are checked for `merged`/`duplicate` records with `complete` evidence).
-  `untrusted_because` counts them. **An untrusted file earns no `CONTEXT_ONLY` at
-  all**; the runs it would have credited get `RECORD_FILE_UNTRUSTED`.
+  does not match, or a root that differs (digests and roots are checked for
+  `merged`/`duplicate` records with `complete` evidence). `untrusted_because` counts
+  them. **An untrusted file earns no `CONTEXT_ONLY` at all**; the runs it would have
+  credited get `RECORD_FILE_UNTRUSTED`. A record naming a version or incident that was
+  not supplied earns nothing itself and does not affect other records.
 
-Both rules await the Core owner's confirmation. Each is one constant in `context.py`:
-`UNTRUSTING_FAILURES` and `CREDIT_FROM_INCOMPLETE_FILE`.
+The incomplete-file rule is agreed with Core's owner (`CREDIT_FROM_INCOMPLETE_FILE` in
+`context.py`). The list of failures that make a file untrusted
+(`UNTRUSTING_FAILURES`) is M7's reading and is not yet agreed.
 
 **Per record.** `suppression_record_breakdown` (and a table in the Markdown) shows each
 record's disposition, evidence as Core recorded it, whether it gave credit, and
-`reason_code`: `CONTEXT_ONLY_CREDIT`, one of the `RECORD_*` reasons below,
+`reason_code`: `CONTEXT_ONLY_CREDIT`, `CONTEXT_ONLY_PROVISIONAL`, one of the `RECORD_*`
+reasons below,
 `NO_MATCHING_RUN`, `CONTEXT_RECORD_TIES_MULTIPLE_RUNS`,
 `MULTIPLE_CONTEXT_REPRESENTATIONS`, `RECORD_FILE_UNTRUSTED`, `RECORD_FILE_INCOMPLETE`,
 `REPEATS_DETECTED_RUN` or `RUN_ALREADY_ANCHORED`. Unknown values are listed in
@@ -433,7 +449,8 @@ context incident: `process_recall`, `edge_precision`, `expected_edge_coverage`,
 `sharing_runs`, `edges_attributed_to_other_runs` and `edge_verdicts_differ_across_runs`
 when they apply.
 
-A `CONTEXT_ONLY` run is one of its context incident's sharing runs (design §5). The
+A `CONTEXT_ONLY` run from a complete file is one of its context incident's sharing runs
+(design §5; a provisional one is not). The
 detected run in that incident therefore gets `SHARED_INCIDENT` and `sharing_runs`. Its
 precision excludes the edges that are `UNVERIFIABLE` for it and `VERIFIED_CORRECT` for
 the context-only run, listed in `edges_attributed_to_other_runs`. The context-only
@@ -490,7 +507,8 @@ two rates side by side with their counts:
 - `detection_rate_context_only_counted_as_not_detected`, detected / supplied. This is
   the strict rate, labelled "recommended official (pending team confirmation)".
 - `detection_rate_context_only_excluded`, detected / (supplied − context-only). This is
-  informational.
+  informational. Provisional context-only runs are not subtracted; they are counted in
+  `provisional_context_only_runs`.
 
 Detected means `EVALUATED`. `status_counts` sums to the supplied runs.
 

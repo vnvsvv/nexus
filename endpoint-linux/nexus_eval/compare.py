@@ -1156,8 +1156,10 @@ def evaluate(
         evaluated=set(members_by_run),
     )
     context_only = resolution.context_only()
-    for index, key in context_only.items():
-        sharing[key] = sorted([*sharing[key], index])
+    # A provisional association (incomplete record file) never changes another run's score.
+    if not resolution.provisional:
+        for index, key in context_only.items():
+            sharing[key] = sorted([*sharing[key], index])
     parts: dict[int, dict[str, Any]] = {}
     for index, members in members_by_run.items():
         run = runs[index]
@@ -1523,9 +1525,11 @@ def evaluate(
         # Informational only (§6): M13 never reads it, and it earns no credit.
         run, part = runs[index], parts[index]
         edges, excluded, differ = part["rows"][key], [], False
-        if len(sharing[key]) > 1:
+        group = sharing.get(key, [])
+        shared = index in group and len(group) > 1  # never for a provisional run
+        if shared:
             edges, excluded, differ = shared_edges(
-                index, sharing[key], rows_by_key[key], runs,
+                index, group, rows_by_key[key], runs,
                 audit_disputes(audits[latest_identity[key]]),
             )
         edge_precision = precision(edges)
@@ -1544,8 +1548,8 @@ def evaluate(
             "relationships": edges,
             "unverified_expected_relationships": missing_edges,
         }
-        if len(sharing[key]) > 1:
-            block["sharing_runs"] = [runs[i].source["name"] for i in sharing[key]]
+        if shared:
+            block["sharing_runs"] = [runs[i].source["name"] for i in group]
         if excluded:
             block["edges_attributed_to_other_runs"] = excluded
         if differ:

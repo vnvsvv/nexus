@@ -25,7 +25,7 @@ from .compare import (
 )
 from .digest import digest_matches
 from .evidence import Evidence, canonical_rules
-from .inputs import SINGLE_PROCESS_SCENARIOS, UTC_MILLIS, Run, Version, utc
+from .inputs import SINGLE_PROCESS_SCENARIOS, Run, Version, utc
 from .records import RecordFile, SuppressionRecord
 
 SCENARIO_RULES = {"L1": "NX-LIN-001", **SINGLE_PROCESS_SCENARIOS}
@@ -36,21 +36,25 @@ CREDITED_DISPOSITIONS = {"merged", "duplicate"}
 # failures and says they "must not silently imply that the file is trustworthy"; it does not
 # define the field. Our reading: any one of them, on any record, makes the whole file
 # untrusted, and an untrusted file earns no CONTEXT_ONLY at all. Remove a name to let that
-# failure deny only its own record. PENDING ANAS.
+# failure deny only its own record. This list is not yet agreed with Core's owner. A named
+# version that was not supplied is deliberately not in it (agreed): it denies its own record.
 UNTRUSTING_FAILURES = frozenset(
     {
-        "unknown_record_format_version",
-        "unknown_disposition",
-        "unknown_evidence",
-        "unknown_rule",
-        "digest_mismatch",  # also: a claimed-complete event absent from the named version
+        "unknown_record_format_version",  # a record format other than 1.0
+        "unknown_disposition",  # not one of Core's six dispositions
+        "unknown_evidence",  # not complete, partial or none
+        "unknown_rule",  # (rule_id, rule_version) is not in contracts/rules
+        # A merged or duplicate, complete record: a bound event's published content in the
+        # named version has another digest, or the event is not in that version.
+        "digest_mismatch",
+        # Same kind of record: its root is not the root of the named version.
         "root_differs",
-        "missing_version",  # the named version or incident is not supplied, or none is named
     }
 )
-# PENDING ANAS: records of an incomplete file stay usable (rev 3 section 7), so a run is
-# still CONTEXT_ONLY, marked RECORD_FILE_INCOMPLETE; C5 uniqueness is not certified.
-# False withholds CONTEXT_ONLY from incomplete files too.
+# Agreed with Core's owner: records of an incomplete file stay usable, so a run can be
+# CONTEXT_ONLY, marked RECORD_FILE_INCOMPLETE and provisional. It earns no detection credit
+# and nothing that depends on C5 uniqueness: no sharing of the incident with the detected
+# run, and no removal from a detection rate. False withholds CONTEXT_ONLY altogether.
 CREDIT_FROM_INCOMPLETE_FILE = True
 
 # How far a record got towards tying a run. Higher is further.
@@ -128,18 +132,14 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
     if record.evidence != "complete":
         return Placement(EVIDENCE_INCOMPLETE)
     if record.incident_version is None:
-        return Placement(NOT_IN_INCIDENT, failure="missing_version")
+        return Placement(NOT_IN_INCIDENT)
     versions = groups.get(record.incident_id or "", [])
     named = [v for v in versions if v.incident.incident_version == record.incident_version]
-    if not named:
+    if not named:  # denies this record only: the file stays trusted
         if not versions:
-            return Placement(NOT_IN_INCIDENT, failure="missing_version")
+            return Placement(NOT_IN_INCIDENT)
         later = [v for v in versions if v.incident.incident_version > record.incident_version]
-        return Placement(
-            NAMED_VERSION_NOT_SUPPLIED,
-            flag_version=later[-1] if later else None,
-            failure="missing_version",
-        )
+        return Placement(NAMED_VERSION_NOT_SUPPLIED, flag_version=later[-1] if later else None)
     version = named[0]
     incident = version.incident
     if (incident.endpoint_id, incident.os) != (record.endpoint_id, record.os):
@@ -183,8 +183,7 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
     times = [items[ref][0].event.timestamp_utc for ref in record.bindings.values()]
     if (
         record.trigger_event_id not in record.bindings.values()
-        or not UTC_MILLIS.fullmatch(record.matched_at_utc)
-        or utc(record.matched_at_utc) != max(map(utc, times))
+        or record.matched_time() != max(map(utc, times))
         or not counting_process_fits(record, rule)
     ):
         return Placement(NOT_TIED, version)
@@ -363,6 +362,12 @@ class Resolution:
     own_repeats: Counter[int]
     evaluated: set[int]
 
+    @property
+    def provisional(self) -> bool:
+        """The record file is incomplete: a competing record may be lost, so C5 uniqueness
+        is not certified for anything resolved from it."""
+        return self.records is not None and not self.records.complete
+
     def context_only(self) -> dict[int, str]:
         """Run -> its single context incident (C5 compatible records only); empty when the
         file's credit is withheld."""
@@ -495,6 +500,7 @@ def apply_context_records(
         row.update(
             association="CONTEXT_ONLY",
             detection_credit=False,
+            **({"provisional": True} if resolution.provisional else {}),
             context_incident=version_ref(groups[key][-1]),
             context_records=len(context[index]),
             suppression_records=refs(context[index]),
@@ -588,9 +594,11 @@ def record_breakdown(runs: list[Run], resolution: Resolution) -> list[dict[str, 
             "disposition": record.disposition,
             "evidence": record.evidence,
             "credit": position in credited,
-            "reason_code": "CONTEXT_ONLY_CREDIT"
-            if position in credited
-            else record_reason(position, resolution),
+            "reason_code": record_reason(position, resolution)
+            if position not in credited
+            else "CONTEXT_ONLY_PROVISIONAL"
+            if resolution.provisional
+            else "CONTEXT_ONLY_CREDIT",
         }
         unknown = record.unknown_values()
         if not record.rule_known():
@@ -614,11 +622,14 @@ def detection_rates(results: list[dict[str, Any]]) -> dict[str, Any]:
         counts = Counter(row["status"] for row in rows)
         supplied, detected = len(rows), counts["EVALUATED"]
         context_only = counts["CONTEXT_ONLY"]
+        # A provisional one stays in the denominator: leaving it out would raise the rate.
+        provisional = sum(bool(row.get("provisional")) for row in rows)
         return {
             "supplied_runs": supplied,
             "status_counts": dict(sorted(counts.items())),
             "detected_runs": detected,
             "context_only_runs": context_only,
+            **({"provisional_context_only_runs": provisional} if provisional else {}),
             "possible_context_repeat_runs": sum(
                 "POSSIBLE_CONTEXT_REPEAT" in row["diagnostics"] for row in rows
             ),
@@ -627,7 +638,7 @@ def detection_rates(results: list[dict[str, Any]]) -> dict[str, Any]:
             )
             | {"label": STRICT_LABEL},
             "detection_rate_context_only_excluded": fraction(
-                detected, supplied - context_only
+                detected, supplied - (context_only - provisional)
             )
             | {"label": "informational"},
         }
