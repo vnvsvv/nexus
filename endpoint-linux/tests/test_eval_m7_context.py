@@ -271,12 +271,13 @@ def test_record_for_another_rule_or_endpoint_is_no_record(tmp_path, case):
 
 @pytest.mark.parametrize("disposition", ["promoted", "rejected", "dropped_capacity", "unsupported"])
 def test_record_core_did_not_merge_never_ties(tmp_path, case, disposition):
-    """Control 5 under rev 3: only Core's merged or duplicate records can tie."""
+    """Control 5 under rev 3 section 6: only Core's merged or duplicate records can tie, even
+    with complete evidence (promoted events became the new incident's own matched evidence)."""
     host, second, m1, m2 = case
     lines = [record(second, host, disposition=disposition), summary(1)]
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
     assert r2["status"] == "UNASSOCIATED"
-    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_IN_INCIDENT"
+    assert r2["possible_context_repeat_reason"] == "RECORD_DISPOSITION_NO_CREDIT"
 
 
 def test_record_whose_events_are_absent_from_the_incident(tmp_path, case):
@@ -546,6 +547,57 @@ def test_real_builder_kept_context_is_checked_on_the_named_version_only(
     assert row["status"] == status
     assert row.get("possible_context_repeat_reason") == reason
     assert [tie["checked_version"] for tie in row.get("context_tie", [])] == ([checked] if checked else [])
+
+
+DISPOSITIONS = Path(__file__).parent / "data/eval/a4b-dispositions"
+DISPOSITION_CASES = [
+    "merged", "duplicate", "promoted", "rejected", "dropped_capacity", "unsupported", "partial", "none",
+]
+
+
+def disposition_case(tmp_path, case):
+    """The real record of `case` and its builder's published versions, as M7 loads them."""
+    from nexus_eval.inputs import load_incidents
+    from nexus_eval.records import load_records
+
+    loaded = load_records(DISPOSITIONS / "records.jsonl")
+    entry = loaded.entries[DISPOSITION_CASES.index(case)]
+    versions = json.loads(gzip.decompress((DISPOSITIONS / f"incidents/{case}.json.gz").read_bytes()))
+    path = tmp_path / f"{case}.json"
+    path.write_text(json.dumps(versions))
+    groups = load_incidents(path)[1] if versions else {}
+    return loaded, entry.record, groups
+
+
+def test_real_disposition_file_loads_and_is_incomplete(tmp_path):
+    loaded, _, _ = disposition_case(tmp_path, "merged")
+    assert len(loaded.entries) == 8 and loaded.complete is False
+    assert [e.record.disposition for e in loaded.entries] == [
+        "merged", "duplicate", "promoted", "rejected", "dropped_capacity", "unsupported", "merged", "duplicate",
+    ]
+    assert [e.record.evidence for e in loaded.entries] == [
+        "complete", "complete", "complete", None, None, None, "partial", "none",
+    ]
+
+
+@pytest.mark.parametrize(
+    "case,level",
+    [
+        ("promoted", "DISPOSITION_NO_CREDIT"),
+        ("rejected", "DISPOSITION_NO_CREDIT"),
+        ("dropped_capacity", "DISPOSITION_NO_CREDIT"),
+        ("unsupported", "DISPOSITION_NO_CREDIT"),
+        ("partial", "EVIDENCE_INCOMPLETE"),
+        ("none", "EVIDENCE_INCOMPLETE"),
+        ("duplicate", "NOT_IN_INCIDENT"),   # every bound event already matched: no context event
+        ("merged", "TIED"),                 # M7's own digest check confirms Core's complete
+    ],
+)
+def test_real_disposition_record_earns_credit_only_as_rev_3_allows(tmp_path, case, level):
+    from nexus_eval import context
+
+    _, record, groups = disposition_case(tmp_path, case)
+    assert context.place(record, groups).level == getattr(context, level)
 
 
 def test_real_record_file_loads_in_format_1_0():
@@ -888,6 +940,57 @@ def test_inconsistent_record_earns_no_credit_and_is_not_malformed(tmp_path, case
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], [record(second, host, **change), summary(1)]))
     assert r2["status"] == "UNASSOCIATED"
     assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+
+
+@pytest.mark.parametrize("evidence", ["partial", "none", None])
+@pytest.mark.parametrize("disposition", ["merged", "duplicate"])
+def test_record_without_complete_evidence_never_ties(tmp_path, case, disposition, evidence):
+    """Rev 3 section 6: partial, none (or no evidence value) never earn credit, even when the
+    supplied version would hold every bound event."""
+    host, second, m1, m2 = case
+    lines = [record(second, host, disposition=disposition, evidence=evidence), summary(1)]
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert "context_records" not in r2
+    assert r2["possible_context_repeat_reason"] == "RECORD_EVIDENCE_INCOMPLETE"
+
+
+def test_duplicate_record_with_complete_evidence_and_context_ties(tmp_path, case):
+    """Core's duplicate is credited like merged when M7's own checks hold (here R2's events
+    are context in the incident)."""
+    host, second, m1, m2 = case
+    lines = [record(second, host, disposition="duplicate", already_represented=True), summary(1)]
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert r2["status"] == "CONTEXT_ONLY"
+
+
+@pytest.mark.parametrize(
+    "lacks,reason",
+    [(True, "RECORD_VERSION_LACKS_EVIDENCE"), (False, "RECORD_EVENT_DIGEST_MISMATCH")],
+)
+def test_complete_claim_that_m7_cannot_confirm_says_evidence_disagrees(tmp_path, case, lacks, reason):
+    """Core says complete; M7 recomputes by digest and finds an event missing or different.
+    No credit, and the row says that Core's claim and M7's check disagree."""
+    host, second, m1, m2 = case
+    lines = [record(second, host), summary(1)]
+    changed = deepcopy(host)
+    net = bound(second)["net"]["event_id"]
+    if lacks:
+        changed["evidence"] = [i for i in changed["evidence"] if i["event_id"] != net]
+    else:
+        next(i for i in changed["evidence"] if i["event_id"] == net)["event"]["attributes"] = {"x": 1}
+    _, r2 = runs(compare(tmp_path, [changed], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == reason
+    assert "RECORD_EVIDENCE_DISAGREES" in r2["diagnostics"]
+
+
+def test_failure_that_is_not_about_evidence_does_not_say_evidence_disagrees(tmp_path, case):
+    host, second, m1, m2 = case
+    root = f"{ENDPOINT}:m7-2"
+    lines = [record(second, host, root_process_instance_id=root), summary(1)]
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert "RECORD_EVIDENCE_DISAGREES" not in r2["diagnostics"]
 
 
 @pytest.mark.parametrize("change", [{"incident_version": None}, {"incident_id": None}])

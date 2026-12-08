@@ -34,6 +34,8 @@ CREDITED_DISPOSITIONS = {"merged", "duplicate"}
 (
     NO_RECORD,
     VALUE_UNKNOWN,
+    DISPOSITION_NO_CREDIT,
+    EVIDENCE_INCOMPLETE,
     NOT_IN_INCIDENT,
     NAMED_VERSION_NOT_SUPPLIED,
     VERSION_LACKS_EVIDENCE,
@@ -41,9 +43,11 @@ CREDITED_DISPOSITIONS = {"merged", "duplicate"}
     ROOT_CONTRADICTS_INCIDENT,
     NOT_TIED,
     TIED,
-) = range(9)
+) = range(11)
 REASONS = {
     VALUE_UNKNOWN: "RECORD_VALUE_UNKNOWN",
+    DISPOSITION_NO_CREDIT: "RECORD_DISPOSITION_NO_CREDIT",
+    EVIDENCE_INCOMPLETE: "RECORD_EVIDENCE_INCOMPLETE",
     NOT_IN_INCIDENT: "RECORD_NOT_IN_INCIDENT",
     NAMED_VERSION_NOT_SUPPLIED: "RECORD_NAMED_VERSION_NOT_SUPPLIED",
     VERSION_LACKS_EVIDENCE: "RECORD_VERSION_LACKS_EVIDENCE",
@@ -65,20 +69,30 @@ class Placement:
     # Named version not supplied: the latest later version of the incident, used only to
     # decide whether to flag POSSIBLE_CONTEXT_REPEAT. Never checked, never credited.
     flag_version: Version | None = None
+    # Core said `complete`, but a bound event is missing from the named version or its
+    # published content has another digest (M7 never trusts Core's evidence alone).
+    evidence_disagrees: bool = False
     context_steps: list[str] = field(default_factory=list)
     reused_steps: list[str] = field(default_factory=list)
     view: tuple[Evidence, RuleMatch, bool] | None = None
 
 
 def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placement:
-    """C1 disposition and C2 on the exact named version (rev 3 section 5).
+    """C1 disposition and C2 on the exact named version (rev 3 sections 5-6).
+
+    Only Core's merged or duplicate records with `evidence: complete` go on to M7's own
+    checks; every other disposition or evidence value earns nothing.
 
     A later version is never checked in its place: A4b-B re-ranks the context pool, so a
     later version is not assumed to keep the context. When the named version is not
     supplied the record earns nothing and the row says NAMED_VERSION_NOT_SUPPLIED."""
     if record.unknown_values():
         return Placement(VALUE_UNKNOWN)
-    if record.disposition not in CREDITED_DISPOSITIONS or record.incident_version is None:
+    if record.disposition not in CREDITED_DISPOSITIONS:
+        return Placement(DISPOSITION_NO_CREDIT)
+    if record.evidence != "complete":
+        return Placement(EVIDENCE_INCOMPLETE)
+    if record.incident_version is None:
         return Placement(NOT_IN_INCIDENT)
     versions = groups.get(record.incident_id or "", [])
     named = [v for v in versions if v.incident.incident_version == record.incident_version]
@@ -100,10 +114,10 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
         # Rev 3 sections 4-5: the event published under this id must hash to the record's
         # digest; membership by event id never counts.
         if not items[ref]:
-            return Placement(VERSION_LACKS_EVIDENCE, version)
+            return Placement(VERSION_LACKS_EVIDENCE, version, evidence_disagrees=True)
         digest = record.bound_events[step].event_sha256
         if not all(digest_matches(item.event, digest) for item in items[ref]):
-            return Placement(EVENT_DIGEST_MISMATCH, version)
+            return Placement(EVENT_DIGEST_MISMATCH, version, evidence_disagrees=True)
         roles = {item.role for item in items[ref]}
         if len(roles) != 1:
             return Placement(VERSION_LACKS_EVIDENCE, version)
@@ -432,6 +446,11 @@ def apply_context_records(
             row["possible_context_repeat_reason"] = possible_repeat_reason(
                 records, [row_levels[index] for row_levels in levels]
             )
+        if any(
+            row_levels[index] > NO_RECORD and placements[p].evidence_disagrees
+            for p, row_levels in enumerate(levels)
+        ):
+            row["diagnostics"].append("RECORD_EVIDENCE_DISAGREES")
 
 
 def detection_rates(results: list[dict[str, Any]]) -> dict[str, Any]:
