@@ -87,6 +87,11 @@ def _rules(directory: Path) -> dict[tuple[str, str], Rule]:
     return {(rule.id, rule.version): rule for rule in rules}
 
 
+def canonical_rules() -> dict[tuple[str, str], Rule]:
+    """(rule_id, rule_version) -> the canonical rule of contracts/rules."""
+    return _rules(RULE_DIRECTORY)
+
+
 def rule_steps() -> dict[tuple[str, str], dict[str, Step]]:
     return {
         key: {step.name: step for step in rule.steps}

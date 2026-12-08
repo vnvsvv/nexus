@@ -21,6 +21,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .digest import SHA256_HEX
+from .evidence import canonical_rules
 from .inputs import (
     InputError,
     InputIO,
@@ -91,6 +92,10 @@ class SuppressionRecord(Open):
             raise ValueError("bound_events must match bindings step for step")
         return self
 
+    def rule_known(self) -> bool:
+        """(rule_id, rule_version) is a canonical rule of contracts/rules (rev 3 section 6)."""
+        return (self.rule_id, self.rule_version) in canonical_rules()
+
     def unknown_values(self) -> list[str]:
         """Well-formed values this reader does not know (rev 3 section 6): no credit."""
         unknown = []
@@ -120,7 +125,11 @@ class RecordFile:
 
     @property
     def unknown_value_records(self) -> int:
-        return sum(bool(entry.record.unknown_values()) for entry in self.entries)
+        """Records with an unknown value or an unknown (rule_id, rule_version)."""
+        return sum(
+            bool(entry.record.unknown_values()) or not entry.record.rule_known()
+            for entry in self.entries
+        )
 
     @property
     def vouches_for_absence(self) -> bool:

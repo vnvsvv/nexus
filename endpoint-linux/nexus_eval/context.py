@@ -11,6 +11,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
+from nexus_endpoint_core.rules import Rule
+
 from nexus_contracts.models import RuleMatch
 
 from .compare import (
@@ -22,7 +24,7 @@ from .compare import (
     version_ref,
 )
 from .digest import digest_matches
-from .evidence import Evidence
+from .evidence import Evidence, canonical_rules
 from .inputs import SINGLE_PROCESS_SCENARIOS, UTC_MILLIS, Run, Version, utc
 from .records import RecordFile, SuppressionRecord
 
@@ -34,6 +36,7 @@ CREDITED_DISPOSITIONS = {"merged", "duplicate"}
 (
     NO_RECORD,
     VALUE_UNKNOWN,
+    RULE_UNKNOWN,
     DISPOSITION_NO_CREDIT,
     EVIDENCE_INCOMPLETE,
     NOT_IN_INCIDENT,
@@ -43,9 +46,10 @@ CREDITED_DISPOSITIONS = {"merged", "duplicate"}
     ROOT_CONTRADICTS_INCIDENT,
     NOT_TIED,
     TIED,
-) = range(11)
+) = range(12)
 REASONS = {
     VALUE_UNKNOWN: "RECORD_VALUE_UNKNOWN",
+    RULE_UNKNOWN: "RECORD_RULE_UNKNOWN",
     DISPOSITION_NO_CREDIT: "RECORD_DISPOSITION_NO_CREDIT",
     EVIDENCE_INCOMPLETE: "RECORD_EVIDENCE_INCOMPLETE",
     NOT_IN_INCIDENT: "RECORD_NOT_IN_INCIDENT",
@@ -77,6 +81,12 @@ class Placement:
     view: tuple[Evidence, RuleMatch, bool] | None = None
 
 
+def counting_process_fits(record: SuppressionRecord, rule: Rule) -> bool:
+    """Rev 3 section 2: a threshold rule's record names its counting process; a single or
+    sequence rule's record has none. Decided by the canonical rule's kind."""
+    return (record.counting_process_instance_id is not None) == (rule.kind == "threshold")
+
+
 def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placement:
     """C1 disposition and C2 on the exact named version (rev 3 sections 5-6).
 
@@ -88,6 +98,9 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
     supplied the record earns nothing and the row says NAMED_VERSION_NOT_SUPPLIED."""
     if record.unknown_values():
         return Placement(VALUE_UNKNOWN)
+    rule = canonical_rules().get((record.rule_id, record.rule_version))
+    if rule is None:  # never substituted by another version
+        return Placement(RULE_UNKNOWN)
     if record.disposition not in CREDITED_DISPOSITIONS:
         return Placement(DISPOSITION_NO_CREDIT)
     if record.evidence != "complete":
@@ -135,17 +148,14 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
     if record.root_process_instance_id != incident.root_process_instance_id:
         return Placement(ROOT_CONTRADICTS_INCIDENT, version)
     # Checks the reader cannot make without the events (rev 3 section 2): the trigger is
-    # bound, matched_at_utc is the latest bound event's time, a threshold record names
-    # its counting process. Failing any of them, the record cannot tie.
+    # bound, matched_at_utc is the latest bound event's time, the counting process fits
+    # the rule's kind. Failing any of them, the record cannot tie.
     times = [items[ref][0].event.timestamp_utc for ref in record.bindings.values()]
     if (
         record.trigger_event_id not in record.bindings.values()
         or not UTC_MILLIS.fullmatch(record.matched_at_utc)
         or utc(record.matched_at_utc) != max(map(utc, times))
-        or (
-            record.rule_id == SINGLE_PROCESS_SCENARIOS["L3"]
-            and record.counting_process_instance_id is None
-        )
+        or not counting_process_fits(record, rule)
     ):
         return Placement(NOT_TIED, version)
     placement.view = record_view(record, version, placement.context_steps)

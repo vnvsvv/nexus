@@ -442,7 +442,7 @@ def evicted_chain(host):
     "change,reason",
     [
         ({"root_process_instance_id": f"{ENDPOINT}:m7-2"}, "RECORD_ROOT_CONTRADICTS_INCIDENT"),
-        ({"rule_version": "9.9"}, "RECORD_NOT_TIED"),  # C3: not today's rule version
+        ({"rule_version": "9.9"}, "RECORD_RULE_UNKNOWN"),  # not in contracts/rules
     ],
 )
 def test_failed_record_is_flagged_when_only_an_earlier_version_holds_the_context(
@@ -479,7 +479,7 @@ def test_run_with_no_repeat_is_not_flagged_by_an_earlier_version(tmp_path, case)
     assert rows["2.json"]["status"] == "MISSING_INCIDENT"
     assert "POSSIBLE_CONTEXT_REPEAT" not in rows["2.json"]["diagnostics"]
     assert rows["2.json"] == plain["2.json"]
-    assert rows["1.json"]["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
+    assert rows["1.json"]["possible_context_repeat_reason"] == "RECORD_RULE_UNKNOWN"
 
 
 EVICTION = Path(__file__).parent / "data/eval/a4b-context-eviction"
@@ -991,6 +991,55 @@ def test_failure_that_is_not_about_evidence_does_not_say_evidence_disagrees(tmp_
     lines = [record(second, host, root_process_instance_id=root), summary(1)]
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
     assert "RECORD_EVIDENCE_DISAGREES" not in r2["diagnostics"]
+
+
+def test_record_with_an_unknown_rule_version_earns_no_credit(tmp_path, case):
+    """Rev 3 section 6: (rule_id, rule_version) is checked against contracts/rules; M7 never
+    substitutes another version. No credit, the reason, and the file stops vouching."""
+    host, second, m1, m2 = case
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host, rule_version="2.0"), summary(1)])
+    _, r2 = runs(report)
+    assert r2["status"] == "UNASSOCIATED"
+    assert "context_records" not in r2
+    assert r2["possible_context_repeat_reason"] == "RECORD_RULE_UNKNOWN"
+    assert report["suppression_record_input"]["records_with_unknown_values"] == 1
+
+
+def test_record_of_an_unknown_rule_stops_the_file_vouching_for_absence(tmp_path, case):
+    host, second, m1, m2 = case
+    lines = [record(second, host, rule_id="NX-LIN-999"), summary(1)]
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert r2["possible_context_repeat_reason"] == "RECORDS_INCOMPLETE"
+
+
+def canonical_rules():
+    from nexus_endpoint_core.rules import load_rules
+    from nexus_eval.evidence import RULE_DIRECTORY
+
+    return sorted(((r.id, r.version), r) for r in load_rules(RULE_DIRECTORY, strict=True))
+
+
+@pytest.mark.parametrize("key,rule", canonical_rules(), ids=lambda v: "-".join(v) if isinstance(v, tuple) else "")
+def test_counting_process_follows_the_rule_kind(case, key, rule):
+    """Rev 3 section 2: a threshold rule's record names its counting process; a single or
+    sequence rule's record has null. Decided by the canonical rule's kind, for every rule."""
+    from nexus_eval.context import counting_process_fits
+    from nexus_eval.records import SuppressionRecord
+
+    host, second, _, _ = case
+    value = record(second, host, rule_id=key[0], rule_version=key[1])
+    named = SuppressionRecord.model_validate(value | {"counting_process_instance_id": f"{ENDPOINT}:p"})
+    null = SuppressionRecord.model_validate(value | {"counting_process_instance_id": None})
+    threshold = rule.kind == "threshold"
+    assert (counting_process_fits(named, rule), counting_process_fits(null, rule)) == (threshold, not threshold)
+
+
+def test_sequence_record_naming_a_counting_process_does_not_tie(tmp_path, case):
+    host, second, m1, m2 = case
+    lines = [record(second, host, counting_process_instance_id=f"{ENDPOINT}:m7-2"), summary(1)]
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["possible_context_repeat_reason"] == "RECORD_NOT_TIED"
 
 
 @pytest.mark.parametrize("change", [{"incident_version": None}, {"incident_id": None}])
