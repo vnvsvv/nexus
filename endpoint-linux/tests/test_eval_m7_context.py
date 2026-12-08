@@ -1116,6 +1116,69 @@ def test_report_without_records_has_no_breakdown(tmp_path, case):
     assert "suppression_record_breakdown" not in compare(tmp_path, [host], [m1, m2])
 
 
+def with_events(value, source):
+    """`value` carrying the full published event of every bound step (rev 3 section 2)."""
+    published = {item["event_id"]: item["event"] for item in source["evidence"]}
+    value = deepcopy(value)
+    for entry in value["bound_events"].values():
+        entry["event"] = deepcopy(published[entry["event_id"]])
+    return value
+
+
+@pytest.mark.parametrize("carried", ["all", "one", "null"])
+def test_full_bound_events_that_hash_to_their_digest_change_nothing(tmp_path, case, carried):
+    host, second, m1, m2 = case
+    plain = compare(tmp_path / "a", [host], [m1, m2], [record(second, host), summary(1)])
+    value = with_events(record(second, host), host)
+    if carried == "one":
+        del value["bound_events"]["bin"]["event"]
+    if carried == "null":
+        for entry in value["bound_events"].values():
+            entry["event"] = None
+    report = compare(tmp_path / "b", [host], [m1, m2], [value, summary(1)])
+
+    def without_file_hash(rows):  # the record file's own bytes differ
+        for row in rows:
+            for ref in row.get("suppression_records", []):
+                del ref["sha256"]
+        return rows
+
+    assert without_file_hash(report["runs"]) == without_file_hash(plain["runs"])
+    assert report["suppression_record_breakdown"] == plain["suppression_record_breakdown"]
+
+
+@pytest.mark.parametrize("broken", ["changed_content", "another_event", "not_a_host_event", "unknown_key"])
+def test_full_bound_event_that_contradicts_its_line_is_malformed(tmp_path, case, broken):
+    host, second, m1, m2 = case
+    value = with_events(record(second, host), host)
+    entry = value["bound_events"]["net"]
+    if broken == "changed_content":
+        entry["event"]["attributes"] = {"changed": True}
+    if broken == "another_event":  # right digest for itself, but not the entry's event id
+        entry["event"] = deepcopy(value["bound_events"]["bin"]["event"])
+        entry["event_sha256"] = digests({"net": entry["event"]})["net"]["event_sha256"]
+    if broken == "not_a_host_event":
+        entry["event"] = {"event_id": entry["event_id"]}
+        text = json.dumps(entry["event"], separators=(",", ":"))  # its own digest is right
+        entry["event_sha256"] = sha256(text.encode()).hexdigest()
+    if broken == "unknown_key":
+        entry["event"]["not_in_the_contract"] = 1
+    compare(tmp_path, [host], [m1, m2], [value, summary(1)], expected_exit=2)
+
+
+def test_record_event_never_replaces_the_incident_event(tmp_path, case):
+    """A self-consistent record whose event differs from the published one still fails
+    M7's digest check against the incident: no credit."""
+    host, second, m1, m2 = case
+    value = with_events(record(second, host), host)
+    entry = value["bound_events"]["net"]
+    entry["event"]["attributes"] = {"changed": True}
+    entry["event_sha256"] = digests({"net": entry["event"]})["net"]["event_sha256"]
+    _, r2 = runs(compare(tmp_path, [host], [m1, m2], [value, summary(1)]))
+    assert r2["status"] == "UNASSOCIATED"
+    assert "RECORD_EVIDENCE_DISAGREES" in r2["diagnostics"]
+
+
 def test_summary_breakdown_that_sums_is_loaded_and_reported(tmp_path, case):
     host, second, m1, m2 = case
     tail = summary(1, failures=3) | {"lost": 1, "pending": 2, "write_failed": 0}

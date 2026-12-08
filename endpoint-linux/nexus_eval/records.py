@@ -7,7 +7,8 @@ invalid JSON or encoding, a line that is neither record nor summary, a missing k
 summary that is not last or not unique, a partial or wrong breakdown, a malformed digest or
 id, one `occurrence_id` with different content (exact duplicate lines collapse), and,
 not in section 7's list but our reading of sections 2-3: `bound_events` that do not match
-`bindings`, and an `occurrence_id` that the record's own fields do not give. A
+`bindings`, an `occurrence_id` that the record's own fields do not give, and a carried
+`event` that does not match its entry. A
 value that is well-formed but unknown (`record_format_version`, `disposition`, `evidence`)
 is not malformed: the record earns no credit (context.py) and the file no longer vouches
 for absence. Whether a record ties a run, including its event digests, matched time and
@@ -22,7 +23,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from .digest import SHA256_HEX, occurrence_identity
+from nexus_contracts.models import HostEvent
+
+from .digest import SHA256_HEX, digest_matches, occurrence_identity
 from .evidence import canonical_rules
 from .inputs import (
     InputError,
@@ -56,9 +59,20 @@ class Producer(Open):
 class BoundEvent(Open):
     event_id: str = Field(min_length=1)
     event_sha256: str = Field(pattern=SHA256_PATTERN)
-    # Optional in the format; Core never writes it. Not read: M7 uses the incident's event.
-    # TODO(plan C8): require it to hash to event_sha256.
+    # Optional in the format; Core never writes it. Only checked against this entry
+    # (event_fits): M7 places and ties runs with the incident's event, never this one.
     event: dict[str, Any] | None = None
+
+    def event_fits(self) -> bool:
+        """Rev 3 section 2: a carried event is a HostEvent with this entry's event_id and
+        digest. An absent event is not checked and is not an error."""
+        if self.event is None:
+            return True
+        try:
+            event = HostEvent.model_validate(self.event)
+        except ValidationError:
+            return False
+        return event.event_id == self.event_id and digest_matches(event, self.event_sha256)
 
 
 class SuppressionRecord(Open):
@@ -277,6 +291,10 @@ def load_records(path: Path) -> RecordFile:
             and record.occurrence_id != record.identity()
         ):
             raise malformed(f"line {number}, occurrence_id does not match the record's fields")
+        if record.record_format_version in RECORD_FORMAT_VERSIONS and not all(
+            entry.event_fits() for entry in record.bound_events.values()
+        ):
+            raise malformed(f"line {number}, a bound event does not match its entry")
         content = canonical_line(value)
         prior = by_occurrence.get(record.occurrence_id)
         if prior is None:
