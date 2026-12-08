@@ -299,6 +299,17 @@ def test_replaying_the_same_pcap_stores_each_flow_once(engine, tmp_path):
 
 
 @requires_db
+def test_flow_id_does_not_depend_on_the_registry(engine, tmp_path):
+    """Seen first unlinked (NFStream direction), then again once conntrack knows the
+    connection (flipped): the same captured flow, so the same id and one row."""
+    pcap = write_pcap(tmp_path / "mid.pcap", MID_FLOW, client_port=40001)
+    assert run(engine, pcap)["unlinked"] == 1
+    add_connection(engine, 40001)
+    assert run(engine, pcap) == Counter(seen=1, duplicate=1)
+    assert len(stored(engine)) == 1
+
+
+@requires_db
 def test_an_invalid_flow_is_counted_and_the_loop_continues(
     engine, tmp_path, monkeypatch
 ):

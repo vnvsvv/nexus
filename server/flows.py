@@ -18,6 +18,17 @@ For each expired flow (step V5a):
 5. Insert gateway_flows. flow_id comes from interface + oriented tuple + first-seen, with
    ON CONFLICT DO NOTHING, so replaying the same pcap never duplicates a row.
 A flow whose features or record are invalid is counted and logged; the loop continues.
+
+Limits (Anas's review of #30, to respect in V5b and later):
+- Unlinked = direction not confirmed. A flow processed before its conntrack row exists, or
+  for a connection the registry never saw, keeps NFStream's direction, is not re-linked
+  later, and its scope can be wrong both ways (a gateway-originated connection seen
+  host-first comes out routed; a host connection to a non-service gateway port seen
+  gateway-first comes out gateway-internal). Alerts must not present it as established.
+- A link is a heuristic candidate, not ground truth: nearest first_seen wins and a row left
+  open after a lost DESTROY overlaps every later flow on that tuple. No response action may
+  rest on the link alone.
+- A flow whose lookup or insert fails (database down) is counted as failed and lost.
 A failed model bundle stops the process at start-up (no fallback to DummyClassifier).
 
 TODO (V5b): interface dedupe (duplicate_of), section 5.4 network_alerts, SSE.
@@ -187,9 +198,15 @@ def scope_of(flow: Any, s: RegistrySettings) -> str:
 
 
 def flow_id(interface: str, flow: Any) -> str:
+    """Stable id from what was captured, whatever the orientation.
+
+    The two endpoints are sorted, so the same captured flow gets the same id whether it was
+    stored as NFStream saw it (no conntrack row yet) or flipped to the initiator's view.
+    """
+    a, b = sorted([(flow.src_ip, flow.src_port), (flow.dst_ip, flow.dst_port)])
     key = (
-        f"{interface}|{flow.protocol}|{flow.src_ip}|{flow.src_port}|"
-        f"{flow.dst_ip}|{flow.dst_port}|{flow.bidirectional_first_seen_ms}"
+        f"{interface}|{flow.protocol}|{a[0]}|{a[1]}|{b[0]}|{b[1]}|"
+        f"{flow.bidirectional_first_seen_ms}"
     )
     return "gw:flow-" + hashlib.sha256(key.encode()).hexdigest()[:16]
 
@@ -279,11 +296,11 @@ def process_flows(
             record = build_record(engine, nflow, interface, classifier, s)
             if not insert_flow(engine, record):
                 stats["duplicate"] += 1
-                continue
-            stats["stored"] += 1
-            stats["linked" if record.gateway_connection_id else "unlinked"] += 1
-            if record.ml is not None:
-                stats[record.ml.label] += 1
+            else:
+                stats["stored"] += 1
+                stats["linked" if record.gateway_connection_id else "unlinked"] += 1
+                if record.ml is not None:
+                    stats[record.ml.label] += 1
         except ValueError:
             stats["invalid"] += 1
             log.warning(
