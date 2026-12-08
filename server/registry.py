@@ -236,12 +236,14 @@ def handle(engine: Engine, ev: ConntrackEvent, s: RegistrySettings) -> str | Non
         conn = new_connection(ev, s)
         row = _to_row(conn.model_dump(exclude_none=True))
         with engine.begin() as c:
-            res = c.execute(
+            # RETURNING, not rowcount: with psycopg, rowcount is -1 for ON CONFLICT DO NOTHING.
+            inserted = c.execute(
                 insert(t)
                 .values(**row)
                 .on_conflict_do_nothing(index_elements=["gateway_connection_id"])
-            )
-            if res.rowcount:
+                .returning(t.c.gateway_connection_id)
+            ).scalar_one_or_none()
+            if inserted is not None:
                 c.execute(
                     select(
                         func.pg_notify(NOTIFY_CONNECTION, conn.gateway_connection_id)
