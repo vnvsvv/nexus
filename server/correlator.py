@@ -500,6 +500,13 @@ def process_item(
             pending_s=pending_s,
         )
         changed = write_correlation(conn, item, corr, applied)
+        linked = 0
+        if changed and corr.state == "matched" and corr.gateway_connection_id:
+            # 02-CORRELATION section 5.4 step 2: a network alert raised before this match
+            # gets the incident now. Same lock as nexus-flows, so an alert committed by
+            # either side in the meantime is never missed.
+            db.lock_connection(conn, corr.gateway_connection_id)
+            linked = db.link_alerts(conn, corr.gateway_connection_id, item.incident_id)
     if changed:
         log.info(
             "correlation %s",
@@ -513,6 +520,7 @@ def process_item(
                     "state": corr.state,
                     "gateway_connection_id": corr.gateway_connection_id,
                     "score": corr.score,
+                    "alerts_linked": linked,
                 }
             },
         )
