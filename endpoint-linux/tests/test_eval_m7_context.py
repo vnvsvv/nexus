@@ -197,7 +197,7 @@ def test_record_makes_the_repeat_context_only_and_leaves_the_detected_run_unchan
     assert report["status"] == "COMPLETED_WITH_CONTEXT_ONLY_RUNS"
     assert report["suppression_record_input"] | {"sha256": "-"} == {
         "name": "records.jsonl", "sha256": "-", "record_lines": 1, "occurrences": 1,
-        "records_file_complete": True, "recording_failures": 0, "records_file_trusted": True,
+        "records_file_complete": True, "recording_failures": 0,
     }
     rates = report["detection_rates"]["session"]
     strict = rates["detection_rate_context_only_counted_as_not_detected"]
@@ -1045,28 +1045,31 @@ def test_every_record_has_a_breakdown_row(tmp_path, case):
     ]
     report = compare(tmp_path, [host], [m1, m2], [*lines, summary(6)])
     assert breakdown(report) == [
-        ("merged", "complete", True, "CONTEXT_ONLY_CREDIT"),
+        # Line 5 (wrong matched time) is unverifiable: the credit of line 1 is provisional.
+        ("merged", "complete", True, "CONTEXT_ONLY_PROVISIONAL"),
         ("rejected", None, False, "RECORD_DISPOSITION_NO_CREDIT"),
         ("merged", "partial", False, "RECORD_EVIDENCE_INCOMPLETE"),
-        ("merged", "complete", False, "NO_MATCHING_RUN"),
+        # Rule 001's binding checks refuse L2's events.
+        ("merged", "complete", False, "RECORD_NOT_TIED"),
         ("merged", "complete", False, "RECORD_NOT_TIED"),
         ("merged", "complete", False, "RECORD_NOT_IN_INCIDENT"),
     ]
     rows = report["suppression_record_breakdown"]
     assert [r["line"] for r in rows] == [1, 2, 3, 4, 5, 6]
     assert [r["occurrence_id"] for r in rows] == [line["occurrence_id"] for line in lines]
-    assert (rows[0]["run"], rows[0]["uniqueness_certified"]) == ("1.json", True)
+    assert (rows[0]["run"], rows[0]["uniqueness_certified"]) == ("1.json", False)
+    assert [r.get("uniqueness_effect") for r in rows] == [None] * 3 + ["COULD_HAVE_CLAIMED_CREDIT"] * 2 + [None]
     assert "run" not in rows[1] and "uniqueness_certified" not in rows[1]
     assert "| 2 |" in report["markdown"] and "RECORD_DISPOSITION_NO_CREDIT" in report["markdown"].replace("\\_", "_")
     assert "| not recorded |" in report["markdown"]
 
 
-def test_breakdown_of_an_untrusted_file(tmp_path, case):
+def test_breakdown_beside_an_unknown_value(tmp_path, case):
     host, second, m1, m2 = case
     lines = [record(second, host), record(second, host, trigger="bin", disposition="archived"), summary(2)]
     report = compare(tmp_path, [host], [m1, m2], lines)
     assert breakdown(report) == [
-        ("merged", "complete", False, "RECORD_FILE_UNTRUSTED"),
+        ("merged", "complete", True, "CONTEXT_ONLY_PROVISIONAL"),
         ("archived", "complete", False, "RECORD_VALUE_UNKNOWN"),
     ]
     assert report["suppression_record_breakdown"][1]["unknown_values"] == ["disposition"]
@@ -1186,7 +1189,7 @@ def test_summary_breakdown_that_sums_is_loaded_and_reported(tmp_path, case):
     assert report["suppression_record_input"] | {"sha256": "-"} == {
         "name": "records.jsonl", "sha256": "-", "record_lines": 1, "occurrences": 1,
         "records_file_complete": False, "recording_failures": 3,
-        "lost": 1, "pending": 2, "write_failed": 0, "records_file_trusted": True,
+        "lost": 1, "pending": 2, "write_failed": 0,
     }
     assert "1 lost, 2 pending, 0 write_failed" in report["markdown"]
 
@@ -1261,7 +1264,7 @@ def test_failure_that_is_not_about_evidence_does_not_say_evidence_disagrees(tmp_
 
 def test_record_with_an_unknown_rule_version_earns_no_credit(tmp_path, case):
     """Rev 3 section 6: (rule_id, rule_version) is checked against contracts/rules; M7 never
-    substitutes another version. No credit, the reason, and the file stops vouching."""
+    substitutes another version. No credit, and the reason."""
     host, second, m1, m2 = case
     report = compare(tmp_path, [host], [m1, m2], [record(second, host, rule_version="2.0"), summary(1)])
     _, r2 = runs(report)
@@ -1271,11 +1274,12 @@ def test_record_with_an_unknown_rule_version_earns_no_credit(tmp_path, case):
     assert report["suppression_record_input"]["records_with_unknown_values"] == 1
 
 
-def test_record_of_an_unknown_rule_stops_the_file_vouching_for_absence(tmp_path, case):
+def test_record_of_an_unknown_rule_does_not_change_another_rules_run(tmp_path, case):
+    """Policy D: NX-LIN-999 is no row's rule, so the L2 run still has no record."""
     host, second, m1, m2 = case
     lines = [record(second, host, rule_id="NX-LIN-999"), summary(1)]
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
-    assert r2["possible_context_repeat_reason"] == "RECORDS_UNTRUSTED"
+    assert r2["possible_context_repeat_reason"] == "NO_SUPPRESSION_RECORD"
 
 
 def canonical_rules():
@@ -1327,8 +1331,7 @@ def test_merged_record_without_a_named_version_earns_no_credit(tmp_path, case, c
     ],
 )
 def test_unknown_record_value_earns_no_credit_and_is_not_malformed(tmp_path, case, change):
-    """Rev 3 section 6: an unknown value earns no credit, is reported, and the file no longer
-    vouches for absence. Never exit 2."""
+    """Rev 3 section 6: an unknown value earns no credit and is reported. Never exit 2."""
     host, second, m1, m2 = case
     report = compare(tmp_path, [host], [m1, m2], [record(second, host, **change), summary(1)])
     _, r2 = runs(report)
@@ -1339,13 +1342,12 @@ def test_unknown_record_value_earns_no_credit_and_is_not_malformed(tmp_path, cas
     assert "1 record(s) with unknown values" in report["markdown"]
 
 
-def test_unknown_value_stops_the_file_vouching_for_absence(tmp_path, case):
-    """A record for another rule with an unknown value: the run has no record, but the file
-    cannot say so with confidence (RECORDS_INCOMPLETE, not NO_SUPPRESSION_RECORD)."""
+def test_unknown_value_record_of_another_rule_does_not_change_this_run(tmp_path, case):
+    """Policy D: the run has no record of its own rule."""
     host, second, m1, m2 = case
     other = record(second, host, rule_id="NX-LIN-001", disposition="archived")
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], [other, summary(1)]))
-    assert r2["possible_context_repeat_reason"] == "RECORDS_UNTRUSTED"
+    assert r2["possible_context_repeat_reason"] == "NO_SUPPRESSION_RECORD"
 
 
 def bad_record(second, host, condition):
@@ -1373,56 +1375,20 @@ def bad_record(second, host, condition):
 
 
 @pytest.mark.parametrize(
-    "condition,counted",
-    [
-        ("record_format_version", "unknown_record_format_version"),
-        ("disposition", "unknown_disposition"),
-        ("evidence", "unknown_evidence"),
-        ("rule", "unknown_rule"),
-        ("digest", "digest_mismatch"),
-        ("event_absent", "digest_mismatch"),
-        ("root", "root_differs"),
-    ],
+    "change", [{"disposition": "rejected"}, {"evidence": "partial"}], ids=["rejected", "partial"]
 )
-def test_untrusted_file_earns_no_credit(tmp_path, case, condition, counted):
-    """A good record that would tie R2 earns nothing once the file holds a section 6
-    failure; R1 is scored as without records, and the file says why."""
-    host, second, m1, m2 = case
-    plain = runs(compare(tmp_path / "a", [host], [m1, m2]))
-    lines = [record(second, host), bad_record(second, host, condition), summary(2)]
-    report = compare(tmp_path / "b", [host], [m1, m2], lines)
-    r1, r2 = runs(report)
-    assert r1 == plain[0]
-    assert r2["status"] == "UNASSOCIATED"
-    assert "context_records" not in r2 and "context_incident" not in r2
-    assert "RECORD_FILE_UNTRUSTED" in r2["diagnostics"]
-    assert r2["possible_context_repeat_reason"] == "RECORDS_UNTRUSTED"
-    assert report["suppression_record_input"]["records_file_trusted"] is False
-    assert report["suppression_record_input"]["untrusted_because"] == {counted: 1}
-    assert "NOT TRUSTED" in report["markdown"]
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"disposition": "rejected"},
-        {"evidence": "partial"},
-        {"matched_at_utc": stamp(59)},
-    ],
-)
-def test_expected_record_failures_keep_the_file_trusted(tmp_path, case, change):
-    """A rejected or partial record, or one that cannot tie, denies only itself."""
+def test_record_that_could_never_qualify_changes_nothing(tmp_path, case, change):
     host, second, m1, m2 = case
     lines = [record(second, host), record(second, host, trigger="bin", **change), summary(2)]
-    report = compare(tmp_path, [host], [m1, m2], lines)
-    assert runs(report)[1]["status"] == "CONTEXT_ONLY"
-    assert report["suppression_record_input"]["records_file_trusted"] is True
-    assert "untrusted_because" not in report["suppression_record_input"]
+    r2 = runs(compare(tmp_path, [host], [m1, m2], lines))[1]
+    assert r2["status"] == "CONTEXT_ONLY"
+    assert "provisional" not in r2
 
 
 @pytest.mark.parametrize("condition", ["version_not_supplied", "incident_not_supplied", "no_version_named"])
-def test_unsupplied_version_denies_only_its_own_record(tmp_path, case, condition):
-    """Agreed rule: the record naming it earns nothing; the other record keeps its credit."""
+def test_unsupplied_version_denies_its_record_and_makes_the_scope_provisional(tmp_path, case, condition):
+    """Policy A and B: the record naming it earns nothing; the other record's run stays
+    CONTEXT_ONLY but provisional."""
     host, second, m1, m2 = case
     if condition == "no_version_named":
         other = record(second, host, trigger="bin", incident_version=None)
@@ -1430,23 +1396,13 @@ def test_unsupplied_version_denies_only_its_own_record(tmp_path, case, condition
         other = bad_record(second, host, condition)
     report = compare(tmp_path, [host], [m1, m2], [record(second, host), other, summary(2)])
     r2 = runs(report)[1]
-    assert (r2["status"], r2["context_records"]) == ("CONTEXT_ONLY", 1)
-    assert report["suppression_record_input"]["records_file_trusted"] is True
+    assert (r2["status"], r2["context_records"], r2["provisional"]) == ("CONTEXT_ONLY", 1, True)
     # A supplied incident without the named version; otherwise there is no incident to name.
     reason = "RECORD_NAMED_VERSION_NOT_SUPPLIED" if condition == "version_not_supplied" else "RECORD_NOT_IN_INCIDENT"
     assert breakdown(report) == [
-        ("merged", "complete", True, "CONTEXT_ONLY_CREDIT"),
+        ("merged", "complete", True, "CONTEXT_ONLY_PROVISIONAL"),
         ("merged", "complete", False, reason),
     ]
-
-
-def test_untrusting_failures_list():
-    from nexus_eval.context import UNTRUSTING_FAILURES
-
-    assert UNTRUSTING_FAILURES == {
-        "unknown_record_format_version", "unknown_disposition", "unknown_evidence",
-        "unknown_rule", "digest_mismatch", "root_differs",
-    }
 
 
 # Step 2: an incomplete file gives a provisional CONTEXT_ONLY and nothing that depends on C5.
@@ -1466,12 +1422,18 @@ def test_incomplete_file_gives_provisional_context_only_without_any_credit(tmp_p
     assert (r2["status"], r2["provisional"], r2["detection_credit"]) == ("CONTEXT_ONLY", True, False)
     assert "RECORD_FILE_INCOMPLETE" in r2["diagnostics"]
     # The detected run is scored exactly as without records: no sharing, no edge exclusion.
+    # Its precision is only labelled provisional.
+    assert r1["edge_precision"].pop("provisional") is True
     assert r1 == runs(without)[0]
     # Neither detection rate moves.
     session = report["detection_rates"]["session"]
     before = without["detection_rates"]["session"]
-    for name in ("detection_rate_context_only_counted_as_not_detected", "detection_rate_context_only_excluded"):
-        assert session[name] == before[name]
+    strict = "detection_rate_context_only_counted_as_not_detected"
+    assert session[strict] == before[strict]
+    excluded = dict(session["detection_rate_context_only_excluded"])
+    assert excluded.pop("provisional") is True
+    assert excluded == before["detection_rate_context_only_excluded"]
+    assert report["provisional_rows"] == 1
     assert (session["context_only_runs"], session["provisional_context_only_runs"]) == (1, 1)
     assert session["detected_runs"] == before["detected_runs"]
     (row,) = report["suppression_record_breakdown"]
@@ -1848,3 +1810,197 @@ def test_l3_second_process_whose_detection_is_not_supplied_is_a_miss(tmp_path):
     assert r2["status"] != "CONTEXT_ONLY"
     strict = report["detection_rates"]["session"]["detection_rate_context_only_counted_as_not_detected"]
     assert (strict["numerator"], strict["denominator"]) == (1, 2)
+
+
+# --- Final trust policy: an unverifiable record makes its endpoint and rule provisional ---
+
+COULD, ASSUMED = "COULD_HAVE_CLAIMED_CREDIT", "ASSUMED_POSSIBLY_CREDITING"
+STRICT = "detection_rate_context_only_counted_as_not_detected"
+EXCLUDED = "detection_rate_context_only_excluded"
+
+
+def unverifiable(second, host, condition):
+    """A second record (other trigger) that M7 cannot verify."""
+    if condition == "matched_time":
+        return record(second, host, trigger="bin", matched_at_utc=stamp(59))
+    if condition == "trigger_unbound":
+        return record(second, host, trigger_event_id=f"{ENDPOINT}:evt-unknown")
+    if condition == "counting_process":
+        return record(second, host, trigger="bin", counting_process_instance_id=f"{ENDPOINT}:m7-2")
+    if condition == "binding_check":  # the two steps name each other's events
+        value = record(second, host, trigger="bin")
+        for name in ("bindings", "bound_events"):
+            value[name] = {"bin": value[name]["net"], "net": value[name]["bin"]}
+        return identify(value)
+    if condition == "no_version_named":
+        return record(second, host, trigger="bin", incident_version=None)
+    if condition == "other_format_rejected":  # its disposition cannot be relied on
+        return record(second, host, trigger="bin", record_format_version="2.0", disposition="rejected")
+    return bad_record(second, host, condition)
+
+
+UNVERIFIABLE_CASES = [
+    ("record_format_version", "RECORD_VALUE_UNKNOWN", ASSUMED),
+    ("other_format_rejected", "RECORD_VALUE_UNKNOWN", ASSUMED),
+    ("disposition", "RECORD_VALUE_UNKNOWN", ASSUMED),
+    ("evidence", "RECORD_VALUE_UNKNOWN", ASSUMED),
+    ("rule", "RECORD_RULE_UNKNOWN", COULD),
+    ("digest", "RECORD_EVENT_DIGEST_MISMATCH", COULD),
+    ("event_absent", "RECORD_VERSION_LACKS_EVIDENCE", COULD),
+    ("root", "RECORD_ROOT_CONTRADICTS_INCIDENT", COULD),
+    ("version_not_supplied", "RECORD_NAMED_VERSION_NOT_SUPPLIED", COULD),
+    ("incident_not_supplied", "RECORD_NOT_IN_INCIDENT", COULD),
+    ("no_version_named", "RECORD_NOT_IN_INCIDENT", COULD),
+    ("matched_time", "RECORD_NOT_TIED", COULD),
+    ("trigger_unbound", "RECORD_NOT_TIED", COULD),
+    ("counting_process", "RECORD_NOT_TIED", COULD),
+    ("binding_check", "RECORD_NOT_TIED", COULD),
+]
+
+
+@pytest.mark.parametrize("condition,reason,effect", UNVERIFIABLE_CASES, ids=[c[0] for c in UNVERIFIABLE_CASES])
+def test_unverifiable_record_earns_nothing_and_makes_its_scope_provisional(tmp_path, case, condition, reason, effect):
+    host, second, m1, m2 = case
+    plain = compare(tmp_path / "plain", [host], [m1, m2])
+    alone = compare(tmp_path / "alone", [host], [m1, m2], [record(second, host), summary(1)])
+    lines = [record(second, host), unverifiable(second, host, condition), summary(2)]
+    report = compare(tmp_path / "both", [host], [m1, m2], lines)
+    # (a) no credit, an explicit reason; (f) says so when it had to assume.
+    good, bad = report["suppression_record_breakdown"]
+    assert (bad["credit"], bad["reason_code"], bad["uniqueness_effect"]) == (False, reason, effect)
+    assert ("treated as possibly crediting" in bad.get("reason_detail", "")) is (effect == ASSUMED)
+    # (b) the other record's run stays CONTEXT_ONLY, provisional, and says why.
+    r1, r2 = runs(report)
+    assert (r2["status"], r2["provisional"], r2["detection_credit"]) == ("CONTEXT_ONLY", True, False)
+    assert r2["diagnostics"] == ["RUN_REPRESENTED_AS_CONTEXT", "UNVERIFIABLE_RECORD_IN_SCOPE"]
+    assert r2["unverifiable_records_in_scope"] == [
+        {"line": 2, "occurrence_id": bad["occurrence_id"], "reason_code": reason, "uniqueness_effect": effect}
+    ]
+    assert (good["credit"], good["reason_code"], good["uniqueness_certified"]) == (True, "CONTEXT_ONLY_PROVISIONAL", False)
+    # The detected run is scored as without records; only the label is added.
+    assert r1["edge_precision"].pop("provisional") is True
+    assert r1 == runs(plain)[0]
+    # (g) the headline rate is identical with and without the unverifiable record.
+    session, before = report["detection_rates"]["session"], alone["detection_rates"]["session"]
+    assert session[STRICT] == before[STRICT] == plain["detection_rates"]["session"][STRICT]
+    assert report["suppression_record_input"]["unverifiable_records"] == 1
+    assert "records_file_trusted" not in report["suppression_record_input"]
+
+
+NO_EFFECT = {
+    "rejected": {"disposition": "rejected"},
+    "promoted": {"disposition": "promoted"},
+    "dropped_capacity": {"disposition": "dropped_capacity"},
+    "unsupported": {"disposition": "unsupported"},
+    "partial": {"evidence": "partial"},
+    "none": {"evidence": "none"},
+    "no_evidence_value": {"evidence": None},
+    "rejected_unknown_rule": {"disposition": "rejected", "rule_version": "9.9"},
+    "rejected_unknown_evidence": {"disposition": "rejected", "evidence": "most"},
+    "partial_unknown_disposition": {"disposition": "archived", "evidence": "partial"},
+    "partial_other_root": {"evidence": "partial", "root_process_instance_id": f"{ENDPOINT}:m7-2"},
+    "partial_version_not_supplied": {"evidence": "partial", "version": 7},
+}
+
+
+@pytest.mark.parametrize("change", NO_EFFECT.values(), ids=NO_EFFECT)
+def test_record_that_could_never_place_context_changes_no_other_row(tmp_path, case, change):
+    """(e) Policy C."""
+    host, second, m1, m2 = case
+    alone = compare(tmp_path / "alone", [host], [m1, m2], [record(second, host), summary(1)])
+    lines = [record(second, host), record(second, host, trigger="bin", **change), summary(2)]
+    report = compare(tmp_path / "both", [host], [m1, m2], lines)
+    assert report["runs"] == [
+        row | ({"suppression_records": new["suppression_records"]} if "suppression_records" in row else {})
+        for row, new in zip(alone["runs"], report["runs"], strict=True)
+    ]
+    assert report["detection_rates"] == alone["detection_rates"]
+    assert report["provisional_rows"] == 0
+    assert "uniqueness_effect" not in report["suppression_record_breakdown"][1]
+
+
+def on_endpoint(value, name):
+    return json.loads(json.dumps(value).replace(ENDPOINT, name))
+
+
+def test_other_endpoint_with_the_same_rule_stays_certified(tmp_path, case):
+    """(d) Policy D."""
+    host, second, m1, m2 = case
+    far_host, far_second, far_m1, far_m2 = (on_endpoint(v, "linux-vm-02") for v in case)
+    lines = [
+        record(second, host),
+        record(far_second, far_host, endpoint_id="linux-vm-02"),
+        unverifiable(second, host, "digest"),
+        summary(3),
+    ]
+    report = compare(tmp_path, [host, far_host], [m1, m2, far_m1, far_m2], lines)
+    rows = by_manifest(report)
+    assert [rows[f"{i}.json"]["status"] for i in (1, 3)] == ["CONTEXT_ONLY"] * 2
+    assert rows["1.json"]["provisional"] is True
+    assert "provisional" not in rows["3.json"]
+    assert rows["0.json"]["edge_precision"]["provisional"] is True
+    assert "provisional" not in rows["2.json"]["edge_precision"]
+    assert rows["2.json"]["sharing_runs"] == ["2.json", "3.json"]
+    assert report["provisional_rows"] == 1
+
+
+def test_other_rule_on_the_same_endpoint_stays_certified(tmp_path, case):
+    """(c) Policy D: the L2 (NX-LIN-003) record is bad; the L3 (NX-LIN-002) row is not."""
+    host, second, m1, m2 = case
+    l3_host, l3_m1, l3_m2, l3_record = l3_second_run()
+    lines = [record(second, host), l3_record, unverifiable(second, host, "digest"), summary(3)]
+    report = compare(tmp_path, [host, l3_host], [m1, m2, l3_m1, l3_m2], lines)
+    rows = by_manifest(report)
+    assert [rows[f"{i}.json"]["status"] for i in (1, 3)] == ["CONTEXT_ONLY"] * 2
+    assert rows["1.json"]["provisional"] is True
+    assert "provisional" not in rows["3.json"]
+    assert "provisional" not in rows["2.json"]["edge_precision"]
+    scenarios = report["detection_rates"]["per_scenario"]
+    assert scenarios["L2"][EXCLUDED]["provisional"] is True
+    assert "provisional" not in scenarios["L3"][EXCLUDED]
+    assert report["provisional_rows"] == 1
+
+
+def test_provisional_rows_label_the_dependent_figures(tmp_path, case):
+    """(h) One calculation: the provisional run stays in the denominator and does not share
+    the incident; the figures that depend on it are labelled."""
+    host, second, m1, m2 = case
+    alone = compare(tmp_path / "alone", [host], [m1, m2], [record(second, host), summary(1)])
+    lines = [record(second, host), unverifiable(second, host, "digest"), summary(2)]
+    report = compare(tmp_path / "both", [host], [m1, m2], lines)
+    certified, session = alone["detection_rates"]["session"], report["detection_rates"]["session"]
+    assert (certified[EXCLUDED]["numerator"], certified[EXCLUDED]["denominator"]) == (1, 1)
+    assert (session[EXCLUDED]["numerator"], session[EXCLUDED]["denominator"]) == (1, 2)
+    assert session[EXCLUDED]["provisional"] is True
+    assert "provisional" not in session[STRICT] and "provisional" not in certified[EXCLUDED]
+    assert (session["provisional_context_only_runs"], report["provisional_rows"], alone["provisional_rows"]) == (1, 1, 0)
+    r1, r2 = runs(report)
+    assert r1["edge_precision"]["provisional"] is True
+    assert "sharing_runs" not in r1 and "sharing_runs" not in r2["context_reconstruction"]
+    assert "provisional" not in runs(alone)[0]["edge_precision"]
+    text = report["markdown"]
+    assert "Provisional rows: 1." in text
+    assert "with context-only runs excluded (informational, provisional)" in text
+    assert "N/A (1/2) (provisional)" in text  # R1's precision cell
+    plain_text = text.replace("\\_", "_")  # undo the Markdown escaping
+    assert "UNVERIFIABLE_RECORD_IN_SCOPE" in plain_text and "COULD_HAVE_CLAIMED_CREDIT" in plain_text
+    assert "Provisional rows: 0." in alone["markdown"]
+    assert "(provisional)" not in alone["markdown"]
+
+
+def test_unverifiable_record_without_a_context_row_labels_nothing(tmp_path, case):
+    host, second, m1, m2 = case
+    plain = compare(tmp_path / "plain", [host], [m1, m2])
+    report = compare(tmp_path / "bad", [host], [m1, m2], [unverifiable(second, host, "digest"), summary(1)])
+    assert runs(report)[0] == runs(plain)[0]
+    assert report["detection_rates"]["session"][EXCLUDED] == plain["detection_rates"]["session"][EXCLUDED]
+    assert report["provisional_rows"] == 0
+
+
+def test_later_version_is_never_used_instead_of_the_named_one(tmp_path, case):
+    """(i) Version 2 holds every bound event, but the record names version 1."""
+    host, second, m1, m2 = case
+    later = deepcopy(host) | {"incident_version": 2}
+    report = compare(tmp_path, [later], [m1, m2], [record(second, host, version=1), summary(1)])
+    assert runs(report)[1]["status"] != "CONTEXT_ONLY"
+    assert breakdown(report) == [("merged", "complete", False, "RECORD_NAMED_VERSION_NOT_SUPPLIED")]

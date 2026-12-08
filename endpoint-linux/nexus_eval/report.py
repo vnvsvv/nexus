@@ -61,7 +61,7 @@ def render_summary(report: dict[str, Any]) -> str:
             inline(run["endpoint_id"]),
             run["status"],
             metric(run["process_recall"]),
-            metric(precision),
+            metric(precision) + (" (provisional)" if precision.get("provisional") else ""),
             metric(run["expected_edge_coverage"]),
             (
                 str(run["verified_correct_with_passing_edge_audit"])
@@ -134,6 +134,13 @@ def render_summary(report: dict[str, Any]) -> str:
                 f"Represented only as context in **{inline(context['incident_id'])}** version {context['version']}, "
                 f"tied by {run['context_records']} suppression record(s); no detection credit.",
             ]
+            if run.get("provisional"):
+                lines.append("Provisional: uniqueness is not certified.")
+            for found in run.get("unverifiable_records_in_scope", []):
+                lines.append(
+                    f"- Unverifiable record of this endpoint and rule, line {found['line']}: "
+                    f"{inline(found['reason_code'])}, {inline(found['uniqueness_effect'])}."
+                )
             if "context_reconstruction" in run:
                 block = run["context_reconstruction"]
                 excluded = block["edge_precision"].get("excluded_edges")
@@ -338,14 +345,19 @@ def record_breakdown_lines(report: dict[str, Any]) -> list[str]:
         if row["credit"]:
             credit = f"yes, {inline(row['run'])}"
             if not row["uniqueness_certified"]:
-                credit += " (provisional; file incomplete: uniqueness not certified)"
+                credit += " (provisional: uniqueness not certified)"
         reason = row["reason_code"]
         if row.get("evidence_disagrees"):
             reason += ", RECORD_EVIDENCE_DISAGREES"
+        reason = inline(reason)
+        if "uniqueness_effect" in row:
+            reason += f", {inline(row['uniqueness_effect'])}"
+        if "reason_detail" in row:
+            reason += f". {inline(row['reason_detail'])}"
         lines.append(
             f"| {row['line']} | {inline(row['occurrence_id'][:12])} | {rule} | "
             f"{recorded_value(row, 'disposition')} | {recorded_value(row, 'evidence')} | "
-            f"{credit} | {inline(reason)} |"
+            f"{credit} | {reason} |"
         )
     return [*lines, ""]
 
@@ -367,17 +379,19 @@ def record_input_lines(report: dict[str, Any]) -> list[str]:
     if "records_with_unknown_values" in records:
         failures += (
             f", {records['records_with_unknown_values']} record(s) with unknown values "
-            "(no credit; absence not trusted)"
+            "(no credit)"
         )
     state = "complete" if records["records_file_complete"] else "INCOMPLETE"
-    if records.get("records_file_trusted") is False:
-        why = ", ".join(f"{count} {name}" for name, count in records["untrusted_because"].items())
-        state += f"; NOT TRUSTED ({inline(why)}): no record earns credit"
-    elif "records_file_trusted" in records:
-        state += "; trusted"
+    if "unverifiable_records" in records:
+        state += (
+            f"; {records['unverifiable_records']} unverifiable record(s) affect uniqueness "
+            "for their endpoint and rule"
+        )
     return [
         f"Suppression records **{inline(records['name'])}** (SHA-256 `{records['sha256']}`) — "
         f"{records['record_lines']} record lines, {records['occurrences']} occurrences{failures}; {state}.",
+        "",
+        f"Provisional rows: {report['provisional_rows']}.",
         "",
     ]
 
@@ -391,10 +405,11 @@ def rate_lines(rates: dict[str, Any]) -> list[str]:
         strict = block["detection_rate_context_only_counted_as_not_detected"]
         excluded = block["detection_rate_context_only_excluded"]
         provisional = block.get("provisional_context_only_runs")
-        note = f" ({provisional} provisional: record file incomplete, not excluded)" if provisional else ""
+        note = f" ({provisional} provisional, not excluded)" if provisional else ""
+        label_note = ", provisional" if excluded.get("provisional") else ""
         lines.append(
             f"- {label}: detected {metric(strict)}, context-only counted as not detected "
-            f"({strict['label']}); {metric(excluded)} with context-only runs excluded ({excluded['label']}). "
+            f"({strict['label']}); {metric(excluded)} with context-only runs excluded ({excluded['label']}{label_note}). "
             f"Context-only runs {block['context_only_runs']}{note}, possible context repeats "
             f"{block['possible_context_repeat_runs']}, supplied runs {block['supplied_runs']}."
         )

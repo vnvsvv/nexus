@@ -382,41 +382,59 @@ disagreement with the supplied incidents:
 A well-formed record whose digest, root, time or version disagrees with the supplied
 incidents earns no credit and gets a reason code.
 
-**Complete and trusted** are separate, and both are listed under
-`suppression_record_input` (with name, SHA-256, record lines, occurrences, failures).
+**Complete.** `suppression_record_input` lists name, SHA-256, record lines, occurrences,
+failures and `records_file_complete`: exactly one summary line, last, whose `records`
+equals the record lines and whose `recording_failures` is 0. A file without a summary (a
+killed run) is incomplete, and the absence of a record in it is not trusted.
 
-- `records_file_complete`: exactly one summary line, last, whose `records` equals the
-  record lines and whose `recording_failures` is 0. A file without a summary (a killed
-  run) is incomplete.
-- Records of an incomplete file are still used, so a run can be `CONTEXT_ONLY` when they
-  support it. That result is **provisional** (`provisional: true`,
-  `RECORD_FILE_INCOMPLETE`, `reason_code: CONTEXT_ONLY_PROVISIONAL`,
-  `uniqueness_certified: false`): a lost competing record cannot be ruled out. It earns
-  no detection credit and nothing that depends on C5 uniqueness: the run does not share
-  its incident with the detected run, whose score is as without records, and it stays in
-  both detection rates' denominators. The absence of a record is not trusted.
-- `records_file_trusted`: false when any record has an unknown
-  `record_format_version`, `disposition` or `evidence`, an unknown rule, a digest that
-  does not match, or a root that differs (digests and roots are checked for
-  `merged`/`duplicate` records with `complete` evidence). `untrusted_because` counts
-  them. **An untrusted file earns no `CONTEXT_ONLY` at all**; the runs it would have
-  credited get `RECORD_FILE_UNTRUSTED`. A record naming a version or incident that was
-  not supplied earns nothing itself and does not affect other records.
+**Unverifiable records** (policy decided by Core's owner). A record M7 cannot verify earns
+no credit and gets a reason code; a later incident version is never used instead of the
+named one. It affects other rows only if it could have claimed credit, and then only the
+`CONTEXT_ONLY` rows of its own `endpoint_id` and `rule_id`, which become provisional. There
+is no whole-file distrust.
 
-The incomplete-file rule is agreed with Core's owner (`CREDIT_FROM_INCOMPLETE_FILE` in
-`context.py`). The list of failures that make a file untrusted
-(`UNTRUSTING_FAILURES`) is M7's reading and is not yet agreed.
+- Unverifiable: an unknown record format, disposition, evidence value or rule; a digest or
+  root that does not match; an event, version or incident that is not supplied, or no
+  version named; and, as M7 reads "cannot verify", another endpoint or OS, unusable event
+  roles, a wrong trigger, matched time or counting process, or failed binding checks. A
+  record that verifies but ties no run, or holds no context event, is not unverifiable.
+- It affects nothing when its disposition is `promoted`, `rejected`, `dropped_capacity` or
+  `unsupported`, or its evidence is `partial`, `none` or null.
+- `uniqueness_effect`: `COULD_HAVE_CLAIMED_CREDIT` (`merged` or `duplicate`, `complete`) or
+  `ASSUMED_POSSIBLY_CREDITING` (unknown values, so M7 cannot tell and fails closed;
+  `reason_detail` says so). An unknown record format is always assumed: its disposition
+  and evidence cannot be relied on.
+- `suppression_record_input.unverifiable_records` counts the records with an effect.
+
+**Provisional rows.** A `CONTEXT_ONLY` row is provisional (`provisional: true`) when the
+file is incomplete (`RECORD_FILE_INCOMPLETE`), or when an unverifiable record of its
+endpoint and rule has an effect (`UNVERIFIABLE_RECORD_IN_SCOPE`, listed in
+`unverifiable_records_in_scope`). Its record's `reason_code` is `CONTEXT_ONLY_PROVISIONAL`
+with `uniqueness_certified: false`. A provisional run earns nothing that depends on C5
+uniqueness: it does not share its incident with the detected run, and it stays in both
+detection rates' denominators. The incomplete-file rule is `CREDIT_FROM_INCOMPLETE_FILE`
+in `context.py`.
+
+**Metric annotations.** Each figure is calculated once; these add a label, no second value.
+- `provisional_rows`: the number of provisional rows (present with a record file).
+- `detection_rate_context_only_excluded.provisional`: a provisional run stayed in this
+  denominator. `provisional_context_only_runs` gives how many, per session and scenario.
+- `edge_precision.provisional` (and `shared_incident_precision.provisional`) of a detected
+  run: its incident holds a provisional context-only run, which was not allowed to share
+  it. The label is set whether or not sharing would have changed the figure.
+- The headline rate, `detection_rate_context_only_counted_as_not_detected`, is never
+  affected or labelled.
 
 **Per record.** `suppression_record_breakdown` (and a table in the Markdown) shows each
 record's disposition, evidence as Core recorded it, whether it gave credit, and
 `reason_code`: `CONTEXT_ONLY_CREDIT`, `CONTEXT_ONLY_PROVISIONAL`, one of the `RECORD_*`
 reasons below,
 `NO_MATCHING_RUN`, `CONTEXT_RECORD_TIES_MULTIPLE_RUNS`,
-`MULTIPLE_CONTEXT_REPRESENTATIONS`, `RECORD_FILE_UNTRUSTED`, `RECORD_FILE_INCOMPLETE`,
+`MULTIPLE_CONTEXT_REPRESENTATIONS`, `RECORD_FILE_INCOMPLETE`,
 `REPEATS_DETECTED_RUN` or `RUN_ALREADY_ANCHORED`. Unknown values are listed in
 `unknown_values`.
 
-**C1-C5.** A run is `CONTEXT_ONLY` only if a record of a trusted file:
+**C1-C5.** A run is `CONTEXT_ONLY` only if a record:
 1. names its endpoint, OS and scenario rule, with a canonical rule version,
    disposition `merged` or `duplicate` and `evidence: complete` (C1);
 2. names a supplied incident version in which every bound event is published with the
@@ -449,8 +467,8 @@ context incident: `process_recall`, `edge_precision`, `expected_edge_coverage`,
 `sharing_runs`, `edges_attributed_to_other_runs` and `edge_verdicts_differ_across_runs`
 when they apply.
 
-A `CONTEXT_ONLY` run from a complete file is one of its context incident's sharing runs
-(design §5; a provisional one is not). The
+A `CONTEXT_ONLY` run that is not provisional is one of its context incident's sharing runs
+(design §5). The
 detected run in that incident therefore gets `SHARED_INCIDENT` and `sharing_runs`. Its
 precision excludes the edges that are `UNVERIFIABLE` for it and `VERIFIED_CORRECT` for
 the context-only run, listed in `edges_attributed_to_other_runs`. The context-only
@@ -465,10 +483,8 @@ this diagnostic, with `possible_context_repeat_reason`. So does such a run when 
 names an unsupplied version and a later supplied version still holds the run's process
 (used for the flag only). The reasons:
 - `RECORDS_NOT_SUPPLIED`;
-- `NO_SUPPRESSION_RECORD` (a complete, trusted file with no record for that rule and
-  endpoint);
-- `RECORDS_INCOMPLETE` or `RECORDS_UNTRUSTED` (the file cannot vouch for absence, or its
-  credit is withheld);
+- `NO_SUPPRESSION_RECORD` (a complete file with no record for that rule and endpoint);
+- `RECORDS_INCOMPLETE` (the file cannot vouch for absence, or its credit is withheld);
 - otherwise the furthest condition any such record reached, in this order:
   `RECORD_VALUE_UNKNOWN`, `RECORD_RULE_UNKNOWN`, `RECORD_DISPOSITION_NO_CREDIT`,
   `RECORD_EVIDENCE_INCOMPLETE`, `RECORD_NOT_IN_INCIDENT`,

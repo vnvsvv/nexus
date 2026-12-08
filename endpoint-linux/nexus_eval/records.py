@@ -13,8 +13,8 @@ not in section 7's list but our reading of sections 2-3: `bound_events` that do 
 `event` that does not match its entry, and a `matched_at_utc` that the carried events
 contradict. A
 value that is well-formed but unknown (`record_format_version`, `disposition`, `evidence`)
-is not malformed: the record earns no credit, and the file is not trusted, so it gives no
-credit at all and does not vouch for absence (context.py). Whether a record ties a run,
+is not malformed: the record earns no credit, and it can make the runs of its endpoint and
+rule provisional (context.py). Whether a record ties a run,
 including its event digests, matched time and trigger, is decided against the incident
 versions in context.py.
 """
@@ -184,12 +184,9 @@ class RecordFile:
     summary_line: dict[str, int] | None
     complete: bool
     entries: list[Entry] = field(default_factory=list)
-    # Filled by context.resolve_context, which needs the incidents: failure -> record count.
-    distrust: dict[str, int] | None = None
-
-    @property
-    def trusted(self) -> bool:
-        return not self.distrust
+    # Filled by context.resolve_context, which needs the incidents: records M7 could not
+    # verify that cast doubt on uniqueness for their endpoint and rule.
+    unverifiable: int = 0
 
     @property
     def unknown_value_records(self) -> int:
@@ -198,11 +195,6 @@ class RecordFile:
             bool(entry.record.unknown_values()) or not entry.record.rule_known()
             for entry in self.entries
         )
-
-    @property
-    def vouches_for_absence(self) -> bool:
-        """A missing record means no record only in a complete, trusted file."""
-        return self.complete and self.trusted
 
     def summary(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -218,10 +210,8 @@ class RecordFile:
             )
         if self.unknown_value_records:
             result["records_with_unknown_values"] = self.unknown_value_records
-        if self.distrust is not None:
-            result["records_file_trusted"] = self.trusted
-            if self.distrust:
-                result["untrusted_because"] = dict(self.distrust)
+        if self.unverifiable:
+            result["unverifiable_records"] = self.unverifiable
         return result
 
     def ref(self, entry: Entry) -> dict[str, Any]:

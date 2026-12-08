@@ -1156,9 +1156,13 @@ def evaluate(
         evaluated=set(members_by_run),
     )
     context_only = resolution.context_only()
-    # A provisional association (incomplete record file) never changes another run's score.
-    if not resolution.provisional:
-        for index, key in context_only.items():
+    # A provisional association never changes another run's score. The figures it would
+    # have changed are labelled provisional below; nothing is calculated twice.
+    provisional_keys = set()
+    for index, key in context_only.items():
+        if resolution.provisional(index):
+            provisional_keys.add(key)
+        else:
             sharing[key] = sorted([*sharing[key], index])
     parts: dict[int, dict[str, Any]] = {}
     for index, members in members_by_run.items():
@@ -1520,6 +1524,17 @@ def evaluate(
             ),
         )
         results.append(row)
+    for index, members in members_by_run.items():
+        if provisional_keys.isdisjoint(members):
+            continue
+        row = results[index]
+        for figures in (
+            row["edge_precision"],
+            row.get("shared_incident_precision"),
+            *(entry.get("shared_incident_precision") for entry in row.get("member_incidents", [])),
+        ):
+            if figures:
+                figures["provisional"] = True
     reconstruction = {}
     for index, key in context_only.items():
         # Informational only (§6): M13 never reads it, and it earns no credit.
@@ -1598,6 +1613,7 @@ def evaluate(
     if records is not None:
         report["suppression_record_input"] = records.summary()
         report["suppression_record_breakdown"] = record_breakdown(runs, resolution)
+        report["provisional_rows"] = sum(bool(row.get("provisional")) for row in results)
     if incident_links is not None:
         report["incident_links"] = incident_links
     return report
