@@ -3,7 +3,8 @@
 The 11 tables of docs/02-CORRELATION.md section 6, plus the server-only columns needed
 by the contract models (marked "ADD" below), the two composite indexes on
 gateway_connections, the two server-only session tables (analysts, analyst_sessions;
-R3c), get_engine() and create_all().
+R3c), the three server-only TI tables (incident_enrichment, ti_enriched, ti_state; R7),
+get_engine() and create_all().
 """
 
 from __future__ import annotations
@@ -225,6 +226,10 @@ ti_indicators = Table(
     Column("first_seen", TS),
     Column("tags", ARRAY(Text)),
     Column("raw", JSONB),
+    # ADD (R7): last feed load that still listed this row; drives retention of the
+    # accumulating "recent" exports. Added to existing databases by create_all().
+    Column("last_seen", TS, nullable=True),
+    Index("ix_ti_indicators_source_seen", "source", "last_seen"),
 )
 
 ti_lookups = Table(
@@ -236,6 +241,68 @@ ti_lookups = Table(
     Column("provider", Text),
     Column("result", JSONB),
     Column("fetched_utc", TS),
+)
+
+# Server-only TI tables (R7). Section 6 has no table that links an Enrichment to an
+# incident; these hold the contract `Enrichment` objects per incident version.
+incident_enrichment = Table(
+    "incident_enrichment",
+    metadata,
+    Column("id", BigInteger, Identity(), primary_key=True),
+    Column("endpoint_id", Text, nullable=False),
+    Column("incident_id", Text, nullable=False),
+    Column("incident_version", Integer, nullable=False),
+    Column("indicator_type", Text, nullable=False),
+    Column("value", Text, nullable=False),
+    Column("source", Text, nullable=False),
+    Column("verdict", Text, nullable=False),
+    Column("tags", ARRAY(Text), nullable=False, server_default=text("'{}'")),
+    Column("detail", JSONB, nullable=False, server_default=text("'{}'::jsonb")),
+    Column("fetched_utc", TS, nullable=False),
+    ForeignKeyConstraint(
+        ["endpoint_id", "incident_id"],
+        ["incidents.endpoint_id", "incidents.incident_id"],
+        ondelete="CASCADE",
+    ),
+    UniqueConstraint(
+        "endpoint_id",
+        "incident_id",
+        "incident_version",
+        "indicator_type",
+        "value",
+        "source",
+        name="uq_incenr_item",
+    ),
+    CheckConstraint(
+        "verdict IN ('malicious','suspicious','unknown','clean','lab-test')",
+        name="ck_incenr_verdict",
+    ),
+    Index("ix_incenr_value", "indicator_type", "value"),
+)
+
+# One row per enriched incident version, so a version with no indicators is not swept again.
+ti_enriched = Table(
+    "ti_enriched",
+    metadata,
+    Column("endpoint_id", Text, primary_key=True),
+    Column("incident_id", Text, primary_key=True),
+    Column("incident_version", Integer, primary_key=True),
+    Column("enriched_utc", TS, nullable=False),
+    ForeignKeyConstraint(
+        ["endpoint_id", "incident_id"],
+        ["incidents.endpoint_id", "incidents.incident_id"],
+        ondelete="CASCADE",
+    ),
+)
+
+# Small key/value store: one row per feed (last load, counts, error) and "hashlist"
+# (the version of GET /ti/hashes).
+ti_state = Table(
+    "ti_state",
+    metadata,
+    Column("key", Text, primary_key=True),
+    Column("value", JSONB, nullable=False),
+    Column("updated_utc", TS, nullable=False),
 )
 
 response_commands = Table(
@@ -311,9 +378,21 @@ def get_engine(url: str | None = None) -> Engine:
     return create_engine(url, pool_pre_ping=True, hide_parameters=True)
 
 
+# Columns added to tables that may already exist in a deployed database. Each statement
+# is idempotent (IF NOT EXISTS), so create_all() stays safe to run repeatedly.
+_UPGRADES = (
+    "ALTER TABLE ti_indicators ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ",
+    "CREATE INDEX IF NOT EXISTS ix_ti_indicators_source_seen"
+    " ON ti_indicators (source, last_seen)",
+)
+
+
 def create_all(engine: Engine) -> None:
-    """Create missing tables and indexes. Safe to run repeatedly."""
+    """Create missing tables and indexes, add missing columns. Safe to run repeatedly."""
     metadata.create_all(engine, checkfirst=True)
+    with engine.begin() as conn:
+        for stmt in _UPGRADES:
+            conn.execute(text(stmt))
 
 
 def parse_utc(value: str) -> datetime:

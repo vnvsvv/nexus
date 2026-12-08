@@ -1,2 +1,41 @@
-# nexus-ti: TI feeds and enrichment worker. Roadmap: R9. Not written yet.
-# Least privilege: no capabilities; outbound internet only.
+# nexus-ti: threat intel feeds and incident enrichment (server/ti.py, R7).
+# Least privilege: no capabilities, no new privileges, read-only system; outbound HTTPS
+# to abuse.ch and VirusTotal only (enforce at the gateway firewall if you can).
+# Install: copy to /etc/systemd/system/, then
+#   systemctl daemon-reload && systemctl enable --now nexus-ti
+# The environment file holds NEXUS_DB_URL, NEXUS_ABUSECH_AUTH_KEY and NEXUS_VT_API_KEY:
+# chmod 600, owned by root (systemd reads it before dropping to the nexus user).
+[Unit]
+Description=NEXUS threat intel enrichment (nexus-ti)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nexus
+Group=nexus
+WorkingDirectory=/opt/nexus/app
+EnvironmentFile=/etc/nexus/nexus.env
+ExecStart=/opt/nexus/venv/bin/python -m server.ti
+Restart=on-failure
+RestartSec=5
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
