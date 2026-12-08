@@ -42,3 +42,17 @@ unset exit code in the normalized event.
 
 `synthetic_lifecycle_and_file.jsonl` is a hand-written fixture for process
 exec, file permission checks, and exit parsing.
+
+## Recorder digest golden vectors (copy)
+
+`recorder_golden_vectors.json` is a byte-identical copy of
+`endpoint-core/tests/data/recorder_golden_vectors.json` from PR #25, commit
+`c24e435213bb6cf67d80d69eefbcb48a8061ee49` (Core's suppression-record producer, interface
+revision 3). SHA-256 of the file:
+`5ae085ffe398b9863c8b9522ab4abc51f86bf83effc90a2ff1ea01eb61cdc6be`.
+
+Only the data is copied, no Core code. It holds 12 positive vectors (event, canonical
+JSON, digest), 5 negative ones (3 non-finite numbers, 2 lone surrogates) and 4 mismatch
+ones. `test_eval_m7_digest.py` checks M7's own `nexus_eval.digest` against all 21 and
+fails if the copy's SHA-256 changes. If Core changes the vectors, copy the file again and
+update both hashes.
