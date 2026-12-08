@@ -137,6 +137,12 @@ class RecordFile:
     summary_line: dict[str, int] | None
     complete: bool
     entries: list[Entry] = field(default_factory=list)
+    # Filled by context.resolve_context, which needs the incidents: failure -> record count.
+    distrust: dict[str, int] | None = None
+
+    @property
+    def trusted(self) -> bool:
+        return not self.distrust
 
     @property
     def unknown_value_records(self) -> int:
@@ -148,8 +154,8 @@ class RecordFile:
 
     @property
     def vouches_for_absence(self) -> bool:
-        """A missing record means no record only in a complete file without unknown values."""
-        return self.complete and not self.unknown_value_records
+        """A missing record means no record only in a complete, trusted file."""
+        return self.complete and self.trusted
 
     def summary(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -165,6 +171,10 @@ class RecordFile:
             )
         if self.unknown_value_records:
             result["records_with_unknown_values"] = self.unknown_value_records
+        if self.distrust is not None:
+            result["records_file_trusted"] = self.trusted
+            if self.distrust:
+                result["untrusted_because"] = dict(self.distrust)
         return result
 
     def ref(self, entry: Entry) -> dict[str, Any]:

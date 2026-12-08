@@ -197,7 +197,7 @@ def test_record_makes_the_repeat_context_only_and_leaves_the_detected_run_unchan
     assert report["status"] == "COMPLETED_WITH_CONTEXT_ONLY_RUNS"
     assert report["suppression_record_input"] | {"sha256": "-"} == {
         "name": "records.jsonl", "sha256": "-", "record_lines": 1, "occurrences": 1,
-        "records_file_complete": True, "recording_failures": 0,
+        "records_file_complete": True, "recording_failures": 0, "records_file_trusted": True,
     }
     rates = report["detection_rates"]["session"]
     strict = rates["detection_rate_context_only_counted_as_not_detected"]
@@ -1028,7 +1028,7 @@ def test_summary_breakdown_that_sums_is_loaded_and_reported(tmp_path, case):
     assert report["suppression_record_input"] | {"sha256": "-"} == {
         "name": "records.jsonl", "sha256": "-", "record_lines": 1, "occurrences": 1,
         "records_file_complete": False, "recording_failures": 3,
-        "lost": 1, "pending": 2, "write_failed": 0,
+        "lost": 1, "pending": 2, "write_failed": 0, "records_file_trusted": True,
     }
     assert "1 lost, 2 pending, 0 write_failed" in report["markdown"]
 
@@ -1117,7 +1117,7 @@ def test_record_of_an_unknown_rule_stops_the_file_vouching_for_absence(tmp_path,
     host, second, m1, m2 = case
     lines = [record(second, host, rule_id="NX-LIN-999"), summary(1)]
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
-    assert r2["possible_context_repeat_reason"] == "RECORDS_INCOMPLETE"
+    assert r2["possible_context_repeat_reason"] == "RECORDS_UNTRUSTED"
 
 
 def canonical_rules():
@@ -1187,15 +1187,96 @@ def test_unknown_value_stops_the_file_vouching_for_absence(tmp_path, case):
     host, second, m1, m2 = case
     other = record(second, host, rule_id="NX-LIN-001", disposition="archived")
     _, r2 = runs(compare(tmp_path, [host], [m1, m2], [other, summary(1)]))
-    assert r2["possible_context_repeat_reason"] == "RECORDS_INCOMPLETE"
+    assert r2["possible_context_repeat_reason"] == "RECORDS_UNTRUSTED"
 
 
-def test_context_only_row_says_when_its_file_has_unknown_values(tmp_path, case):
+def bad_record(second, host, condition):
+    """A second record (other trigger) that fails exactly one rev 3 section 6 condition."""
+    other = f"{ENDPOINT}:m7-2"
+    changes = {
+        "record_format_version": {"record_format_version": "2.0"},
+        "disposition": {"disposition": "archived"},
+        "evidence": {"evidence": "most"},
+        "rule": {"rule_version": "9.9"},
+        "digest": {},
+        "event_absent": {},
+        "root": {"root_process_instance_id": other},
+        "version_not_supplied": {"version": 7},
+        "incident_not_supplied": {"incident_id": f"{ENDPOINT}:INC-nowhere"},
+    }[condition]
+    value = record(second, host, trigger="bin", **changes)
+    if condition == "digest":
+        value["bound_events"]["net"]["event_sha256"] = occ("other content")
+    if condition == "event_absent":
+        value["bindings"]["net"] = f"{ENDPOINT}:evt-absent"
+        value["bound_events"]["net"]["event_id"] = f"{ENDPOINT}:evt-absent"
+        identify(value)
+    return value
+
+
+@pytest.mark.parametrize(
+    "condition,counted",
+    [
+        ("record_format_version", "unknown_record_format_version"),
+        ("disposition", "unknown_disposition"),
+        ("evidence", "unknown_evidence"),
+        ("rule", "unknown_rule"),
+        ("digest", "digest_mismatch"),
+        ("event_absent", "digest_mismatch"),
+        ("root", "root_differs"),
+        ("version_not_supplied", "missing_version"),
+        ("incident_not_supplied", "missing_version"),
+    ],
+)
+def test_untrusted_file_earns_no_credit(tmp_path, case, condition, counted):
+    """A good record that would tie R2 earns nothing once the file holds a section 6
+    failure; R1 is scored as without records, and the file says why."""
     host, second, m1, m2 = case
-    lines = [record(second, host), record(second, host, trigger="bin", disposition="archived"), summary(2)]
-    _, r2 = runs(compare(tmp_path, [host], [m1, m2], lines))
-    assert r2["status"] == "CONTEXT_ONLY"
-    assert r2["diagnostics"] == ["RUN_REPRESENTED_AS_CONTEXT", "RECORD_FILE_HAS_UNKNOWN_VALUES"]
+    plain = runs(compare(tmp_path / "a", [host], [m1, m2]))
+    lines = [record(second, host), bad_record(second, host, condition), summary(2)]
+    report = compare(tmp_path / "b", [host], [m1, m2], lines)
+    r1, r2 = runs(report)
+    assert r1 == plain[0]
+    assert r2["status"] == "UNASSOCIATED"
+    assert "context_records" not in r2 and "context_incident" not in r2
+    assert "RECORD_FILE_UNTRUSTED" in r2["diagnostics"]
+    assert r2["possible_context_repeat_reason"] == "RECORDS_UNTRUSTED"
+    assert report["suppression_record_input"]["records_file_trusted"] is False
+    assert report["suppression_record_input"]["untrusted_because"] == {counted: 1}
+    assert "NOT TRUSTED" in report["markdown"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"disposition": "rejected"},
+        {"evidence": "partial"},
+        {"matched_at_utc": stamp(59)},
+    ],
+)
+def test_expected_record_failures_keep_the_file_trusted(tmp_path, case, change):
+    """A rejected or partial record, or one that cannot tie, denies only itself."""
+    host, second, m1, m2 = case
+    lines = [record(second, host), record(second, host, trigger="bin", **change), summary(2)]
+    report = compare(tmp_path, [host], [m1, m2], lines)
+    assert runs(report)[1]["status"] == "CONTEXT_ONLY"
+    assert report["suppression_record_input"]["records_file_trusted"] is True
+    assert "untrusted_because" not in report["suppression_record_input"]
+
+
+def test_incomplete_file_credit_is_one_switch(tmp_path, case, monkeypatch):
+    """Pending Anas: today an incomplete file's records stay usable (CONTEXT_ONLY plus
+    RECORD_FILE_INCOMPLETE). The switch withholds the credit."""
+    from nexus_eval import context
+
+    host, second, m1, m2 = case
+    lines = [record(second, host)]
+    assert runs(compare(tmp_path / "a", [host], [m1, m2], lines))[1]["status"] == "CONTEXT_ONLY"
+    monkeypatch.setattr(context, "CREDIT_FROM_INCOMPLETE_FILE", False)
+    r2 = runs(compare(tmp_path / "b", [host], [m1, m2], lines))[1]
+    assert r2["status"] == "UNASSOCIATED"
+    assert r2["diagnostics"][-1] == "RECORD_FILE_INCOMPLETE"
+    assert r2["possible_context_repeat_reason"] == "RECORDS_INCOMPLETE"
 
 
 def test_record_whose_digest_differs_from_the_published_event_does_not_tie(tmp_path, case):

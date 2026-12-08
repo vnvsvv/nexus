@@ -333,6 +333,11 @@ def record_input_lines(report: dict[str, Any]) -> list[str]:
             "(no credit; absence not trusted)"
         )
     state = "complete" if records["records_file_complete"] else "INCOMPLETE"
+    if records.get("records_file_trusted") is False:
+        why = ", ".join(f"{count} {name}" for name, count in records["untrusted_because"].items())
+        state += f"; NOT TRUSTED ({inline(why)}): no record earns credit"
+    elif "records_file_trusted" in records:
+        state += "; trusted"
     return [
         f"Suppression records **{inline(records['name'])}** (SHA-256 `{records['sha256']}`) — "
         f"{records['record_lines']} record lines, {records['occurrences']} occurrences{failures}; {state}.",

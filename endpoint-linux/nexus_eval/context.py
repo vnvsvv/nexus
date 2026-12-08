@@ -32,6 +32,27 @@ SCENARIO_RULES = {"L1": "NX-LIN-001", **SINGLE_PROCESS_SCENARIOS}
 
 CREDITED_DISPOSITIONS = {"merged", "duplicate"}
 
+# `records_file_trusted` (reported in suppression_record_input). Rev 3 section 6 names these
+# failures and says they "must not silently imply that the file is trustworthy"; it does not
+# define the field. Our reading: any one of them, on any record, makes the whole file
+# untrusted, and an untrusted file earns no CONTEXT_ONLY at all. Remove a name to let that
+# failure deny only its own record. PENDING ANAS.
+UNTRUSTING_FAILURES = frozenset(
+    {
+        "unknown_record_format_version",
+        "unknown_disposition",
+        "unknown_evidence",
+        "unknown_rule",
+        "digest_mismatch",  # also: a claimed-complete event absent from the named version
+        "root_differs",
+        "missing_version",  # the named version or incident is not supplied, or none is named
+    }
+)
+# PENDING ANAS: records of an incomplete file stay usable (rev 3 section 7), so a run is
+# still CONTEXT_ONLY, marked RECORD_FILE_INCOMPLETE; C5 uniqueness is not certified.
+# False withholds CONTEXT_ONLY from incomplete files too.
+CREDIT_FROM_INCOMPLETE_FILE = True
+
 # How far a record got towards tying a run. Higher is further.
 (
     NO_RECORD,
@@ -76,6 +97,7 @@ class Placement:
     # Core said `complete`, but a bound event is missing from the named version or its
     # published content has another digest (M7 never trusts Core's evidence alone).
     evidence_disagrees: bool = False
+    failure: str | None = None  # a name in UNTRUSTING_FAILURES found while placing
     context_steps: list[str] = field(default_factory=list)
     reused_steps: list[str] = field(default_factory=list)
     view: tuple[Evidence, RuleMatch, bool] | None = None
@@ -106,14 +128,18 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
     if record.evidence != "complete":
         return Placement(EVIDENCE_INCOMPLETE)
     if record.incident_version is None:
-        return Placement(NOT_IN_INCIDENT)
+        return Placement(NOT_IN_INCIDENT, failure="missing_version")
     versions = groups.get(record.incident_id or "", [])
     named = [v for v in versions if v.incident.incident_version == record.incident_version]
     if not named:
         if not versions:
-            return Placement(NOT_IN_INCIDENT)
+            return Placement(NOT_IN_INCIDENT, failure="missing_version")
         later = [v for v in versions if v.incident.incident_version > record.incident_version]
-        return Placement(NAMED_VERSION_NOT_SUPPLIED, flag_version=later[-1] if later else None)
+        return Placement(
+            NAMED_VERSION_NOT_SUPPLIED,
+            flag_version=later[-1] if later else None,
+            failure="missing_version",
+        )
     version = named[0]
     incident = version.incident
     if (incident.endpoint_id, incident.os) != (record.endpoint_id, record.os):
@@ -127,10 +153,14 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
         # Rev 3 sections 4-5: the event published under this id must hash to the record's
         # digest; membership by event id never counts.
         if not items[ref]:
-            return Placement(VERSION_LACKS_EVIDENCE, version, evidence_disagrees=True)
+            return Placement(
+                VERSION_LACKS_EVIDENCE, version, evidence_disagrees=True, failure="digest_mismatch"
+            )
         digest = record.bound_events[step].event_sha256
         if not all(digest_matches(item.event, digest) for item in items[ref]):
-            return Placement(EVENT_DIGEST_MISMATCH, version, evidence_disagrees=True)
+            return Placement(
+                EVENT_DIGEST_MISMATCH, version, evidence_disagrees=True, failure="digest_mismatch"
+            )
         roles = {item.role for item in items[ref]}
         if len(roles) != 1:
             return Placement(VERSION_LACKS_EVIDENCE, version)
@@ -146,7 +176,7 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
     # The record's suppression key belongs to the incident that holds the context, and a
     # rolled-over successor keeps that root: another root contradicts the placement.
     if record.root_process_instance_id != incident.root_process_instance_id:
-        return Placement(ROOT_CONTRADICTS_INCIDENT, version)
+        return Placement(ROOT_CONTRADICTS_INCIDENT, version, failure="root_differs")
     # Checks the reader cannot make without the events (rev 3 section 2): the trigger is
     # bound, matched_at_utc is the latest bound event's time, the counting process fits
     # the rule's kind. Failing any of them, the record cannot tie.
@@ -160,6 +190,27 @@ def place(record: SuppressionRecord, groups: dict[str, list[Version]]) -> Placem
         return Placement(NOT_TIED, version)
     placement.view = record_view(record, version, placement.context_steps)
     return placement
+
+
+def untrusting_failures(record: SuppressionRecord, placement: Placement) -> set[str]:
+    """This record's failures that make the file untrusted. Digests, roots and versions are
+    checked only for records that could earn credit (merged or duplicate, complete)."""
+    found = {f"unknown_{name}" for name in record.unknown_values()}
+    if not record.rule_known():
+        found.add("unknown_rule")
+    if placement.failure:
+        found.add(placement.failure)
+    return found & UNTRUSTING_FAILURES
+
+
+def credit_withheld(records: RecordFile | None) -> list[str]:
+    """Why no record of this file may earn CONTEXT_ONLY (empty: they may)."""
+    if records is None:
+        return []
+    reasons = [] if records.trusted else ["RECORD_FILE_UNTRUSTED"]
+    if not records.complete and not CREDIT_FROM_INCOMPLETE_FILE:
+        reasons.append("RECORD_FILE_INCOMPLETE")
+    return reasons
 
 
 def record_view(
@@ -275,8 +326,12 @@ def possible_repeat_reason(records: RecordFile | None, levels: list[int]) -> str
     if records is None:
         return "RECORDS_NOT_SUPPLIED"
     furthest = max(levels, default=NO_RECORD)
+    if furthest == TIED:  # a record ties the run, but the file's credit is withheld
+        return "RECORDS_UNTRUSTED" if not records.trusted else "RECORDS_INCOMPLETE"
     if furthest == NO_RECORD:
-        return "NO_SUPPRESSION_RECORD" if records.vouches_for_absence else "RECORDS_INCOMPLETE"
+        if records.vouches_for_absence:
+            return "NO_SUPPRESSION_RECORD"
+        return "RECORDS_INCOMPLETE" if not records.complete else "RECORDS_UNTRUSTED"
     return REASONS[furthest]
 
 
@@ -308,8 +363,11 @@ class Resolution:
     own_repeats: Counter[int]
 
     def context_only(self) -> dict[int, str]:
-        """Run -> its single context incident (C5 compatible records only)."""
+        """Run -> its single context incident (C5 compatible records only); empty when the
+        file's credit is withheld."""
         assert self.records is not None or not self.context
+        if credit_withheld(self.records):
+            return {}
         result = {}
         for index, positions in self.context.items():
             incidents = {self.records.entries[p].record.incident_id for p in positions}  # type: ignore[union-attr]
@@ -331,6 +389,13 @@ def resolve_context(
     fails); `evaluated` the runs that are EVALUATED."""
     entries = records.entries if records else []
     placements = [place(entry.record, groups) for entry in entries]
+    if records is not None:
+        found = Counter(
+            name
+            for entry, placement in zip(entries, placements, strict=True)
+            for name in untrusting_failures(entry.record, placement)
+        )
+        records.distrust = dict(sorted(found.items()))
     levels = [
         [tie(entry.record, placement, run) for run in runs]
         for entry, placement in zip(entries, placements, strict=True)
@@ -376,14 +441,16 @@ def apply_context_records(
     def from_records(row: dict[str, Any], status: str, diagnostic: str) -> None:
         """A row resolved from records. From an incomplete file a competing record may
         be lost, so C5 uniqueness cannot be certified: the row says so (review item 3). A
-        record with an unknown value could be such a competitor too (rev 3 section 6)."""
+        record of an untrusted file could be such a competitor too (rev 3 section 6)."""
         assert records is not None
         unresolved_row(row, status, diagnostic)
         if not records.complete:
             row["diagnostics"].append("RECORD_FILE_INCOMPLETE")
-        if records.unknown_value_records:
-            row["diagnostics"].append("RECORD_FILE_HAS_UNKNOWN_VALUES")
+        if not records.trusted:
+            row["diagnostics"].append("RECORD_FILE_UNTRUSTED")
 
+    withheld = credit_withheld(records)
+    uncredited: list[int] = []  # runs a record ties but the file may not credit
     for index in sorted(unresolved):
         row = results[index]
         if competing.get(index):
@@ -413,6 +480,9 @@ def apply_context_records(
             continue
         (key,) = incidents
         assert key is not None
+        if withheld:
+            uncredited.append(index)
+            continue
         from_records(row, "CONTEXT_ONLY", "RUN_REPRESENTED_AS_CONTEXT")
         row.update(
             association="CONTEXT_ONLY",
@@ -461,6 +531,8 @@ def apply_context_records(
             for p, row_levels in enumerate(levels)
         ):
             row["diagnostics"].append("RECORD_EVIDENCE_DISAGREES")
+    for index in uncredited:
+        results[index]["diagnostics"] += withheld
 
 
 def detection_rates(results: list[dict[str, Any]]) -> dict[str, Any]:
