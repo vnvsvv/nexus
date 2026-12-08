@@ -17,7 +17,7 @@ This is the skeleton only. Every module states its job and its roadmap step; non
 | `registry.py` | conntrack parser + `conntrack -E` loop | `nexus-registry` | R4 |
 | `correlator.py` | `correlate()`, pending retry, `pin()` | `nexus-correlator` | R5 (Gate G1) |
 | `model.py` | SHA-256-pinned model bundle loading (`NEXUS_MODEL_DIR`, `NEXUS_MODEL_SHA256`) | `nexus-flows` | R6 |
-| `flows.py` | NFStream, ML, flow linking, network alerts | `nexus-flows` | R6 |
+| `flows.py` | NFStream capture, flow ↔ connection link, direction from conntrack, scope, scoring, insert (network alerts + dedupe: V5b) | `nexus-flows` | R6 |
 | `ti.py` | TI feeds, incident enrichment, VirusTotal cache, `/ti/hashes` version | `nexus-ti` | R7 |
 | `response.py` | gateway command worker, `nft` argv builder | `nexus-response` | R8 |
 | `systemd/` | one unit per process (6) | | R9 |
@@ -159,6 +159,8 @@ Bashar's dashboard dev server (`dashboard/`, Vite) proxies `/api/v1/incidents*` 
 
 ## Run in the lab
 TODO (R9). Registry only, on the gateway: `NEXUS_DB_URL=... python -m server.registry` (needs `CAP_NET_ADMIN` for `conntrack -E`; runs `conntrack` with a fixed argument list and restarts it when it exits).
+
+Flows (R6), one process per internal interface: `NEXUS_DB_URL=... python -m server.flows --interface ens-lin` (needs `CAP_NET_RAW`). Replay a capture instead: `--pcap file.pcap`. Turn GRO/LRO/GSO/TSO off on the capture interfaces first and check with `ethtool -k`, or packet sizes and bins are wrong.
 
 Threat intel (R7) on the gateway: put `NEXUS_ABUSECH_AUTH_KEY` and `NEXUS_VT_API_KEY` in `/etc/nexus/nexus-ti.env` (root, mode 600), which only `systemd/nexus-ti.service` loads, never in the shared `/etc/nexus/nexus.env`, so `nexus-api` never holds them. Run `init-db` before restarting `nexus-api`, then `systemctl enable --now nexus-ti` (no capabilities, outbound HTTPS only) and check `python -m server.manage ti-status` (for that command, export the two keys in your shell only if you want to test the downloads by hand). If the lab has no internet, download the feed files on another machine and load them with `ti-import`. Demo: run L1 and open the incident; the destination `192.168.20.10:8443` shows `lab-test`. For a hash hit, drop the EICAR test file into `/lab/bin/` and run it: its sha256 is in the lab file (`lab-test`), and with a VirusTotal key a `virustotal` row (malicious) appears beside it within about a minute.
 

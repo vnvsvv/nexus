@@ -322,6 +322,26 @@ def test_db_new_sends_notify(engine: Engine) -> None:
 
 
 @requires_db
+def test_db_replayed_new_does_not_notify_again(engine: Engine) -> None:
+    """rowcount is -1 for INSERT ... ON CONFLICT DO NOTHING with psycopg, so the insert
+    must report itself via RETURNING; a replayed NEW line sends no second NOTIFY."""
+    with engine.connect() as listener:
+        raw = listener.connection.driver_connection
+        raw.autocommit = True
+        raw.execute(f"LISTEN {registry.NOTIFY_CONNECTION}")
+        try:
+            registry.process_lines(engine, [L1_NEW, L1_NEW], S)
+            payloads = [
+                n.payload
+                for n in raw.notifies(timeout=2)
+                if n.channel == registry.NOTIFY_CONNECTION
+            ]
+        finally:
+            raw.execute("UNLISTEN *")
+    assert len(payloads) == 1
+
+
+@requires_db
 def test_db_replay_is_idempotent(engine: Engine) -> None:
     lines = [L1_NEW, L1_DESTROY, UDP_NEW]
     registry.process_lines(engine, lines, S)
