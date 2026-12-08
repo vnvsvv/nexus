@@ -17,7 +17,7 @@ This is the skeleton only. Every module states its job and its roadmap step; non
 | `registry.py` | conntrack parser + `conntrack -E` loop | `nexus-registry` | R4 |
 | `correlator.py` | `correlate()`, pending retry, `pin()` | `nexus-correlator` | R5 (Gate G1) |
 | `model.py` | SHA-256-pinned model bundle loading (`NEXUS_MODEL_DIR`, `NEXUS_MODEL_SHA256`) | `nexus-flows` | R6 |
-| `flows.py` | NFStream, ML, flow linking, network alerts | `nexus-flows` | R6 |
+| `flows.py` | NFStream capture, flow ↔ connection link, direction from conntrack, scope, scoring, insert (network alerts + dedupe: V5b) | `nexus-flows` | R6 |
 | `ti.py` | TI feeds, `enrich()`, VirusTotal cache | `nexus-ti` | R7 |
 | `response.py` | gateway command worker, `nft` argv builder | `nexus-response` | R8 |
 | `systemd/` | one unit per process (6) | | R9 |
@@ -139,5 +139,7 @@ Bashar's dashboard dev server (`dashboard/`, Vite) proxies `/api/v1/incidents*` 
 
 ## Run in the lab
 TODO (R9). Registry only, on the gateway: `NEXUS_DB_URL=... python -m server.registry` (needs `CAP_NET_ADMIN` for `conntrack -E`; runs `conntrack` with a fixed argument list and restarts it when it exits).
+
+Flows (R6), one process per internal interface: `NEXUS_DB_URL=... python -m server.flows --interface ens-lin` (needs `CAP_NET_RAW`). Replay a capture instead: `--pcap file.pcap`. Turn GRO/LRO/GSO/TSO off on the capture interfaces first and check with `ethtool -k`, or packet sizes and bins are wrong.
 
 Model bundle (R6): extract the reviewed `ids-rf-001` release into `/opt/nexus/models/ids-rf-001`, owned by root and read-only to the `nexus` user, then set `NEXUS_MODEL_DIR` and `NEXUS_MODEL_SHA256` (the digest published in `ml/reports/ids-rf-001.json`). The hash check cannot stop a file being swapped between hashing and loading, so the directory permissions are part of the protection.

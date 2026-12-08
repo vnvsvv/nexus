@@ -1,23 +1,34 @@
-"""Tests for server/flows.py, step V2: NFStream -> nf-lite-1 parity on a synthetic pcap.
+"""Tests for server/flows.py: NFStream -> nf-lite-1 parity (V2) and the flows process (V5a).
 
 scapy writes a pcap with a known initiator and IP sizes on every packet-size bin edge, NFStream
 reads it offline with the contract settings, and the features must equal a hand-computed
 vector, and the dataset path (from_dataset_row) on the same flow written as a UQ NetFlow row.
+The V5a tests run the process loop on such pcaps against PostgreSQL (skipped without a test DB).
 """
 
 from __future__ import annotations
 
 import math
+from collections import Counter
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+from conftest import requires_db
 from nexus_ml.features import FEATURE_ORDER, from_dataset_row
 from scapy.all import IP, TCP, Ether, Raw, wrpcap
 
-from nexus_contracts import NfLite1
-from server.flows import flow_features, make_streamer
+from nexus_contracts import MLPrediction, NfLite1, utc_now_iso
+from server import db
+from server import flows as flows_mod
+from server.flows import flow_features, make_streamer, process_flows
+from server.model import ModelBundleError
+from server.registry import load_registry_settings
 
 CLIENT, SERVER = "10.0.0.1", "10.0.0.2"
 T0 = 1_700_000_000
+
+MID_FLOW = [("s", "PA", 1514), ("c", "A", 52), ("s", "PA", 600), ("c", "FA", 52)]
 
 # (sender, TCP flags, IP size). Packet i is sent at T0 + 10 ms * i.
 EXCHANGE = [
@@ -63,13 +74,20 @@ EXPECTED_ROW = {
 }
 
 
-def write_pcap(path: Path, exchange, *, client_port: int = 40000) -> Path:
+def write_pcap(
+    path: Path,
+    exchange,
+    *,
+    client_port: int = 40000,
+    server: str = SERVER,
+    server_port: int = 80,
+) -> Path:
     packets = []
     for i, (sender, flags, ip_size) in enumerate(exchange):
         src, dst, sport, dport = (
-            (CLIENT, SERVER, client_port, 80)
+            (CLIENT, server, client_port, server_port)
             if sender == "c"
-            else (SERVER, CLIENT, 80, client_port)
+            else (server, CLIENT, server_port, client_port)
         )
         pkt = IP(src=src, dst=dst) / TCP(sport=sport, dport=dport, flags=flags)
         pkt = Ether() / (pkt / Raw(b"x" * (ip_size - len(pkt))))
@@ -122,9 +140,193 @@ def test_capture_started_mid_flow_reverses_direction(tmp_path):
     If nexus-flows starts while a connection is already open and the server speaks first,
     the flow comes out reversed (server as src, client port as l4_dst_port).
     """
-    mid_flow = [("s", "PA", 1514), ("c", "A", 52), ("s", "PA", 600), ("c", "FA", 52)]
-    flow = only_flow(write_pcap(tmp_path / "mid.pcap", mid_flow, client_port=40001))
+    flow = only_flow(write_pcap(tmp_path / "mid.pcap", MID_FLOW, client_port=40001))
     assert (flow.src_ip, flow.dst_ip) == (SERVER, CLIENT)
     features = flow_features(flow)
     assert features.l4_dst_port == 40001
     assert (features.in_bytes, features.out_bytes) == (2114, 104)
+
+
+# ---------- V5a: the process loop, against PostgreSQL ----------
+SETTINGS = load_registry_settings(
+    {}
+)  # lab defaults: gateway IPs 192.168.10.1, 192.168.20.1
+T0_UTC = datetime.fromtimestamp(T0, tz=UTC)
+
+
+class StubClassifier:
+    """Records what it scored; every flow is suspicious."""
+
+    def __init__(self) -> None:
+        self.seen: list[NfLite1] = []
+
+    def predict(self, features: NfLite1) -> MLPrediction:
+        self.seen.append(features)
+        return MLPrediction(
+            label="suspicious",
+            score=0.9,
+            threshold=0.06,
+            model_version="ids-stub-001",
+            predicted_at_utc=utc_now_iso(),
+        )
+
+
+def add_connection(engine, client_port: int, *, first=T0_UTC, last=None) -> str:
+    """A conntrack row with the client as initiator (orig direction)."""
+    gid = f"gw:conn-test{client_port}"
+    with engine.begin() as c:
+        c.execute(
+            db.gateway_connections.insert().values(
+                gateway_connection_id=gid,
+                protocol="TCP",
+                orig_src_ip=CLIENT,
+                orig_src_port=client_port,
+                orig_dst_ip=SERVER,
+                orig_dst_port=80,
+                first_seen_utc=first,
+                last_seen_utc=last,
+                state="new" if last is None else "closed",
+            )
+        )
+    return gid
+
+
+def stored(engine) -> list:
+    with engine.connect() as c:
+        return c.execute(db.gateway_flows.select()).all()
+
+
+def run(engine, pcap: Path, classifier=None) -> Counter:
+    classifier = classifier or StubClassifier()
+    return process_flows(
+        engine, make_streamer(str(pcap)), "ens-lin", classifier, SETTINGS
+    )
+
+
+@requires_db
+def test_linked_flow_is_stored_scored_and_schema_valid(engine, tmp_path):
+    gid = add_connection(engine, 40000)
+    stats = run(engine, write_pcap(tmp_path / "known.pcap", EXCHANGE))
+    assert stats == Counter(seen=1, stored=1, linked=1, suspicious=1)
+    [row] = stored(engine)
+    assert row.gateway_connection_id == gid
+    assert (str(row.src_ip), row.src_port, str(row.dst_ip), row.dst_port) == (
+        CLIENT,
+        40000,
+        SERVER,
+        80,
+    )
+    assert row.scope == "routed" and row.capture_interface == "ens-lin"
+    assert (row.ml_label, row.ml_score, row.model_version) == (
+        "suspicious",
+        0.9,
+        "ids-stub-001",
+    )
+    assert row.features["in_bytes"] == 881 and row.features["out_bytes"] == 6289
+    assert row.first_seen_utc == T0_UTC
+    assert row.flow_id.startswith("gw:flow-")
+
+
+@requires_db
+def test_reversed_flow_is_oriented_by_conntrack(engine, tmp_path):
+    """Server spoke first (capture started mid-connection, or a timeout split the flow)."""
+    pcap = write_pcap(tmp_path / "mid.pcap", MID_FLOW, client_port=40001)
+    as_seen = flow_features(only_flow(pcap))
+    add_connection(engine, 40001)
+    clf = StubClassifier()
+    stats = run(engine, pcap, clf)
+    assert stats["linked"] == 1
+    [row] = stored(engine)
+    assert (str(row.src_ip), row.src_port, row.dst_port) == (CLIENT, 40001, 80)
+    [scored] = clf.seen
+    assert scored.model_dump() == row.features
+    assert scored.l4_dst_port == 80
+    # Directional features swap; whole-flow ones do not change.
+    pairs = [
+        ("in_bytes", "out_bytes"),
+        ("in_pkts", "out_pkts"),
+        ("duration_in_ms", "duration_out_ms"),
+        ("client_tcp_flags", "server_tcp_flags"),
+        ("src_to_dst_second_bytes", "dst_to_src_second_bytes"),
+        ("src_to_dst_avg_throughput", "dst_to_src_avg_throughput"),
+    ]
+    for a, b in pairs:
+        assert getattr(scored, a) == getattr(as_seen, b), a
+        assert getattr(scored, b) == getattr(as_seen, a), b
+    swapped = {name for pair in pairs for name in pair} | {"l4_dst_port"}
+    for name in FEATURE_ORDER:
+        if name not in swapped:
+            assert getattr(scored, name) == getattr(as_seen, name), name
+
+
+@requires_db
+def test_reversed_flow_without_conntrack_row_is_not_guessed(engine, tmp_path):
+    stats = run(engine, write_pcap(tmp_path / "mid.pcap", MID_FLOW, client_port=40001))
+    assert stats["unlinked"] == 1
+    [row] = stored(engine)
+    assert row.gateway_connection_id is None
+    assert (str(row.src_ip), row.dst_port) == (SERVER, 40001)  # as NFStream saw it
+
+
+@requires_db
+def test_connection_outside_the_time_window_is_not_linked(engine, tmp_path):
+    hour_ago = T0_UTC - timedelta(hours=1)
+    add_connection(engine, 40000, first=hour_ago, last=hour_ago + timedelta(seconds=30))
+    stats = run(engine, write_pcap(tmp_path / "known.pcap", EXCHANGE))
+    assert stats["unlinked"] == 1
+    assert stored(engine)[0].gateway_connection_id is None
+
+
+@requires_db
+def test_gateway_internal_flow_is_stored_but_not_scored(engine, tmp_path):
+    clf = StubClassifier()
+    pcap = write_pcap(
+        tmp_path / "dns.pcap", EXCHANGE[:4], server="192.168.10.1", server_port=53
+    )
+    stats = run(engine, pcap, clf)
+    assert stats["stored"] == 1 and clf.seen == []
+    [row] = stored(engine)
+    assert row.scope == "gateway-internal"
+    assert row.ml_label is None and row.ml_score is None
+
+
+@requires_db
+def test_replaying_the_same_pcap_stores_each_flow_once(engine, tmp_path):
+    pcap = write_pcap(tmp_path / "known.pcap", EXCHANGE)
+    assert run(engine, pcap)["stored"] == 1
+    assert run(engine, pcap) == Counter(seen=1, duplicate=1)
+    assert len(stored(engine)) == 1
+
+
+@requires_db
+def test_an_invalid_flow_is_counted_and_the_loop_continues(
+    engine, tmp_path, monkeypatch
+):
+    first = only_flow(write_pcap(tmp_path / "a.pcap", EXCHANGE, client_port=40000))
+    second = only_flow(write_pcap(tmp_path / "b.pcap", EXCHANGE, client_port=40002))
+    real = flows_mod.flow_features
+    calls = iter([ValueError("bad flow"), None])
+
+    def flaky(flow):
+        error = next(calls)
+        if error:
+            raise error
+        return real(flow)
+
+    monkeypatch.setattr(flows_mod, "flow_features", flaky)
+    stats = process_flows(
+        engine, [first, second], "ens-lin", StubClassifier(), SETTINGS
+    )
+    assert (stats["invalid"], stats["stored"]) == (1, 1)
+    assert stored(engine)[0].src_port == 40002
+
+
+def test_bad_model_bundle_stops_the_process_before_any_capture(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEXUS_MODEL_DIR", str(tmp_path / "missing"))
+    monkeypatch.setenv("NEXUS_MODEL_SHA256", "0" * 64)
+    monkeypatch.setattr(db, "get_engine", lambda *a: pytest.fail("engine created"))
+    monkeypatch.setattr(
+        flows_mod, "make_streamer", lambda *a: pytest.fail("capture started")
+    )
+    with pytest.raises(ModelBundleError):
+        flows_mod.main(["--interface", "ens-lin"])
