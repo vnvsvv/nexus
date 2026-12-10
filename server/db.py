@@ -9,6 +9,7 @@ R3c), get_engine() and create_all().
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -27,7 +28,10 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    func,
+    select,
     text,
+    update,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB, TIMESTAMP
 
@@ -327,3 +331,38 @@ def iso_utc(value: datetime) -> str:
     """Aware datetime -> contract timestamp: UTC, milliseconds, trailing Z."""
     v = value.astimezone(timezone.utc)
     return v.strftime("%Y-%m-%dT%H:%M:%S.") + f"{v.microsecond // 1000:03d}Z"
+
+
+# Advisory lock namespace for one gateway connection (first key of the two-int form, so it
+# never collides with a single-key lock taken elsewhere). Taken by nexus-flows while it dedupes
+# copies and raises the connection's alert, and by the correlator before it links that alert
+# to an incident: whichever commits second sees the other's row.
+CONNECTION_LOCK_NS = 0x4E58_0005  # "NX" + 5
+
+
+def lock_connection(conn: Any, gateway_connection_id: str) -> None:
+    """Serialize work on one gateway connection until the transaction ends."""
+    conn.execute(
+        select(
+            func.pg_advisory_xact_lock(
+                CONNECTION_LOCK_NS, func.hashtext(gateway_connection_id)
+            )
+        )
+    )
+
+
+def link_alerts(conn: Any, gateway_connection_id: str, incident_id: str) -> int:
+    """Set incident_id on this connection's alerts that have none yet. Returns the count.
+    Call after lock_connection, in the transaction that wrote the matched correlation.
+    """
+    return len(
+        conn.execute(
+            update(network_alerts)
+            .where(
+                (network_alerts.c.gateway_connection_id == gateway_connection_id)
+                & network_alerts.c.incident_id.is_(None)
+            )
+            .values(incident_id=incident_id)
+            .returning(network_alerts.c.alert_id)
+        ).all()
+    )

@@ -316,3 +316,60 @@ def test_unmatched_weak_candidates_stored_and_returned_by_api(client, engine) ->
     corr = view["server"]["correlations"][0]
     assert (corr["state"], corr["note"]) == ("unmatched", c.NOTE_NO_QUALIFYING)
     assert view["server"]["network_evidence"] == []
+
+
+# ---------- V5b: network alerts linked by the correlator's decision ----------
+def add_alert(engine, incident_id: str | None = None) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            db.gateway_flows.insert().values(
+                flow_id="gw:flow-a", gateway_connection_id="gw:conn-00500"
+            )
+        )
+        conn.execute(
+            db.network_alerts.insert().values(
+                alert_id="gw:alert-a",
+                flow_id="gw:flow-a",
+                gateway_connection_id="gw:conn-00500",
+                ml_label="suspicious",
+                incident_id=incident_id,
+            )
+        )
+
+
+def alert_incident(engine) -> str | None:
+    with engine.connect() as conn:
+        return conn.execute(select(db.network_alerts.c.incident_id)).scalar_one()
+
+
+def test_alert_raised_before_the_match_gets_the_incident(client, engine) -> None:
+    insert_gw(engine)
+    add_alert(engine)
+    post_l1(client)
+    assert run_sweep(engine, at(1)) == {"matched": 1}
+    assert alert_incident(engine) == "linux-vm-01:INC-20261115T103007-0001"
+
+
+def test_pending_correlation_does_not_link_the_alert(client, engine) -> None:
+    insert_gw(engine, orig_dst_port=9999)  # not this incident's tuple
+    add_alert(engine)
+    post_l1(client)
+    run_sweep(engine, at(1))
+    assert alert_incident(engine) is None
+
+
+def test_alert_already_linked_keeps_its_incident(client, engine) -> None:
+    insert_gw(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            db.incidents.insert().values(
+                endpoint_id="linux-vm-01",
+                incident_id="linux-vm-01:INC-OTHER",
+                incident_version=1,
+                document={},
+            )
+        )
+    add_alert(engine, incident_id="linux-vm-01:INC-OTHER")
+    post_l1(client)
+    assert run_sweep(engine, at(1)) == {"matched": 1}
+    assert alert_incident(engine) == "linux-vm-01:INC-OTHER"
