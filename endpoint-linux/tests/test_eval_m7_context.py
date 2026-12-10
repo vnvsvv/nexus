@@ -1111,7 +1111,7 @@ def test_breakdown_escapes_untrusted_text(tmp_path, case):
     value = record(second, host, disposition="x|y\nz")
     report = compare(tmp_path, [host], [m1, m2], [value, summary(1)])
     row = next(line for line in report["markdown"].splitlines() if "unknown value" in line and line.startswith("| 1 |"))
-    assert "x\\|y z" in row
+    assert "x\\|y\\\\nz" in row  # the newline is shown as the two characters \n, not swallowed
 
 
 def test_report_without_records_has_no_breakdown(tmp_path, case):
@@ -2004,3 +2004,148 @@ def test_later_version_is_never_used_instead_of_the_named_one(tmp_path, case):
     report = compare(tmp_path, [later], [m1, m2], [record(second, host, version=1), summary(1)])
     assert runs(report)[1]["status"] != "CONTEXT_ONLY"
     assert breakdown(report) == [("merged", "complete", False, "RECORD_NAMED_VERSION_NOT_SUPPLIED")]
+
+
+# Revision 3, section 6a, class 5: optional diagnostic fields. A wrong JSON TYPE is class 1
+# (exit 2). A wrong VALUE is not an error, earns no credit, and never makes anything provisional.
+@pytest.mark.parametrize(
+    "path,new",
+    [
+        (("reason",), 5),
+        (("reason",), ["text"]),
+        (("reason",), True),
+        (("producer", "package"), 1),
+        (("producer", "package"), None),
+        (("producer", "git_sha"), 1),
+        (("producer", "git_sha"), None),
+        (("producer", "git_sha"), ["a"]),
+        (("already_represented",), 1),
+        (("already_represented",), 0),
+        (("already_represented",), "false"),
+    ],
+    ids=lambda value: str(value),
+)
+def test_wrong_json_type_of_a_diagnostic_field_is_exit_2(tmp_path, case, path, new):
+    host, second, m1, m2 = case
+    value = edit(record(second, host), path, new)
+    compare(tmp_path, [host], [m1, m2], [value, summary(1)], expected_exit=2)
+
+
+def without_file_hash(value):
+    """`value` without any record-file SHA-256 (it differs when any byte of the file does)."""
+    if isinstance(value, dict):
+        return {k: without_file_hash(v) for k, v in value.items() if k != "sha256"}
+    if isinstance(value, list):
+        return [without_file_hash(v) for v in value]
+    return value
+
+
+WRONG_VALUES = {
+    "reason_501_chars": {"reason": "r" * 501},
+    "reason_5000_chars": {"reason": "r" * 5000},
+    "reason_on_merged": {"reason": "merged records carry no reason"},
+    "empty_reason": {"reason": ""},
+    "git_sha_not_hex": {"producer": PRODUCER | {"git_sha": "not-a-sha"}},
+    "git_sha_uppercase_40": {"producer": PRODUCER | {"git_sha": "A" * 40}},
+    "git_sha_39": {"producer": PRODUCER | {"git_sha": "a" * 39}},
+    "package_empty": {"producer": PRODUCER | {"package": ""}},
+    "already_represented_true": {"already_represented": True},
+    "already_represented_null": {"already_represented": None},
+}
+
+
+@pytest.mark.parametrize("change", WRONG_VALUES.values(), ids=WRONG_VALUES)
+def test_wrong_value_of_a_diagnostic_field_is_no_error_and_changes_nothing(tmp_path, case, change):
+    host, second, m1, m2 = case
+    plain = compare(tmp_path / "plain", [host], [m1, m2], [record(second, host), summary(1)])
+    report = compare(tmp_path / "odd", [host], [m1, m2], [record(second, host, **change), summary(1)])
+    assert without_file_hash(report["runs"]) == without_file_hash(plain["runs"])
+    assert report["detection_rates"] == plain["detection_rates"]
+    assert report["provisional_rows"] == 0
+    assert breakdown(report) == breakdown(plain) == [("merged", "complete", True, "CONTEXT_ONLY_CREDIT")]
+
+
+@pytest.mark.parametrize("disposition,evidence", [("rejected", "none"), ("promoted", "none")])
+def test_wrong_values_earn_no_credit_and_make_nothing_provisional(tmp_path, case, disposition, evidence):
+    """A record that earns nothing anyway stays harmless with odd diagnostics, and does not
+    turn the other record's run provisional."""
+    host, second, m1, m2 = case
+    odd = {"reason": "r" * 5000, "producer": PRODUCER | {"git_sha": "zz"}, "already_represented": True}
+    other = record(second, host, trigger="bin", disposition=disposition, evidence=evidence, **odd)
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host), other, summary(2)])
+    assert [row[2] for row in breakdown(report)] == [True, False]
+    assert runs(report)[1]["status"] == "CONTEXT_ONLY"
+    assert "provisional" not in runs(report)[1]
+    assert report["provisional_rows"] == 0
+
+
+NASTY = "line1\nline2\r\x1b[31mred\x1b]0;title\x07\x00" + chr(0x2028) + chr(0x202E) + "| `x` <b>" + "A" * 5000
+
+
+def control_free(text):
+    return all(ch == "\n" or ch.isprintable() for ch in text)
+
+
+def test_reason_is_shown_as_escaped_length_limited_untrusted_text(tmp_path, case):
+    host, second, m1, m2 = case
+    value = record(second, host, trigger="bin", disposition="rejected", evidence="none", reason=NASTY)
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host), value, summary(2)])
+    shown = report["suppression_record_breakdown"][1]["core_reason"]
+    assert control_free(shown) and "\n" not in shown
+    assert "\\n" in shown and "\\x1b" in shown and "\\x00" in shown and "\\u2028" in shown
+    assert len(shown) <= 300 and shown.endswith(f"... [{len(NASTY)} chars]")  # limited, says the true length
+    # The Markdown report: one table row, no raw control characters, no raw markup.
+    assert control_free(report["markdown"])
+    (row,) = [line for line in report["markdown"].splitlines() if line.startswith("| 2 |")]
+    assert len(row) < 800 and "<b>" not in row and "AAAAAAAAAA" in row
+    assert " " not in report["markdown"] and "\x1b" not in report["markdown"]
+
+
+def test_producer_fields_are_shown_as_escaped_length_limited_untrusted_text(tmp_path, case):
+    host, second, m1, m2 = case
+    producer = {"package": "p\nq\x1b[0m" + "B" * 5000, "version": "0", "git_sha": "g\x07" + "C" * 5000}
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host, producer=producer), summary(1)])
+    shown = report["suppression_record_breakdown"][0]["core_producer"]
+    assert set(shown) == {"package", "git_sha"}
+    for text in shown.values():
+        assert control_free(text) and len(text) <= 300
+    assert control_free(report["markdown"])
+
+
+def test_absent_reason_shows_nothing(tmp_path, case):
+    host, second, m1, m2 = case
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host), summary(1)])
+    assert "core_reason" not in report["suppression_record_breakdown"][0]
+
+
+def test_other_untrusted_record_text_is_escaped_and_limited_too(tmp_path, case):
+    host, second, m1, m2 = case
+    value = record(second, host, disposition="x\x1b[2J" + "D" * 5000, rule_id="NX " + "E" * 5000)
+    report = compare(tmp_path, [host], [m1, m2], [value, summary(1)])
+    assert control_free(report["markdown"])
+    (row,) = [line for line in report["markdown"].splitlines() if line.startswith("| 1 |")]
+    assert len(row) < 1200
+
+
+# Step 3: a non-fatal count of diagnostic-field oddities. It is only a count: never credit,
+# never provisional, never part of the file's completeness.
+def test_diagnostic_field_oddities_are_counted_not_acted_on(tmp_path, case):
+    host, second, m1, m2 = case
+    plain = compare(tmp_path / "plain", [host], [m1, m2], [record(second, host), summary(1)])
+    assert "diagnostic_field_oddities" not in plain["suppression_record_input"]
+    assert "oddities" not in plain["markdown"]
+    lines = [
+        # too long and not for a merged record; git_sha neither 40 hex nor "unknown"
+        record(second, host, reason="r" * 501, producer=PRODUCER | {"git_sha": "x"}),
+        # promoted: already_represented is null when expected
+        record(second, host, trigger="bin", disposition="promoted", incident_id=None, incident_version=None,
+               evidence="none", already_represented=True),
+        summary(2),
+    ]
+    report = compare(tmp_path / "odd", [host], [m1, m2], lines)
+    seen = report["suppression_record_input"]
+    assert seen["diagnostic_field_oddities"] == {"records": 2, "reason": 1, "git_sha": 1, "already_represented": 1}
+    assert seen["records_file_complete"] is True
+    assert report["provisional_rows"] == 0
+    assert runs(report)[1]["status"] == "CONTEXT_ONLY"
+    assert "diagnostic field oddities" in report["markdown"]

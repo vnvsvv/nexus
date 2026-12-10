@@ -27,6 +27,7 @@ from .digest import digest_matches
 from .evidence import Evidence, canonical_rules
 from .inputs import SINGLE_PROCESS_SCENARIOS, Run, Version, utc
 from .records import DISPOSITIONS, RecordFile, SuppressionRecord
+from .report import untrusted
 
 SCENARIO_RULES = {"L1": "NX-LIN-001", **SINGLE_PROCESS_SCENARIOS}
 
@@ -610,6 +611,13 @@ def record_breakdown(runs: list[Run], resolution: Resolution) -> list[dict[str, 
             else "CONTEXT_ONLY_PROVISIONAL"
             if resolution.provisional(credited[position])
             else "CONTEXT_ONLY_CREDIT",
+        }
+        # Core's diagnostic text, shown as untrusted text and never read by any decision.
+        if record.reason is not None:
+            row["core_reason"] = untrusted(record.reason)
+        row["core_producer"] = {
+            "package": untrusted(record.producer.package, 80),
+            "git_sha": untrusted(record.producer.git_sha, 80),
         }
         unknown = record.unknown_values()
         if not record.rule_known():

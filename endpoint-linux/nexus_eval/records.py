@@ -20,6 +20,8 @@ versions in context.py.
 """
 
 import json
+import re
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
@@ -158,6 +160,26 @@ class SuppressionRecord(Open):
         """(rule_id, rule_version) is a canonical rule of contracts/rules (rev 3 section 6)."""
         return (self.rule_id, self.rule_version) in canonical_rules()
 
+    def diagnostic_oddities(self) -> list[str]:
+        """Diagnostic fields whose VALUE is not what rev 3 section 2 describes. Counted for
+        the report only: never validated, never credit, never provisional (section 6a,
+        class 5). `producer.package` is not judged: other lab writers may name themselves."""
+        if self.record_format_version not in RECORD_FORMAT_VERSIONS:
+            return []
+        found = []
+        has_reason = self.disposition in {"rejected", "unsupported"}
+        if self.reason is not None and (len(self.reason) > 500 or (
+            self.disposition in DISPOSITIONS and not has_reason
+        )):
+            found.append("reason")
+        if self.producer.git_sha != "unknown" and not re.fullmatch(r"[0-9a-f]{40}", self.producer.git_sha):
+            found.append("git_sha")
+        if self.already_represented is not None and (
+            self.disposition == "promoted" or self.incident_id is None
+        ):
+            found.append("already_represented")
+        return found
+
     def unknown_values(self) -> list[str]:
         """Well-formed values this reader does not know (rev 3 section 6): no credit."""
         unknown = []
@@ -212,6 +234,12 @@ class RecordFile:
             result["records_with_unknown_values"] = self.unknown_value_records
         if self.unverifiable:
             result["unverifiable_records"] = self.unverifiable
+        oddities = Counter(name for entry in self.entries for name in entry.record.diagnostic_oddities())
+        if oddities:
+            result["diagnostic_field_oddities"] = {
+                "records": sum(bool(entry.record.diagnostic_oddities()) for entry in self.entries),
+                **dict(sorted(oddities.items())),
+            }
         return result
 
     def ref(self, entry: Entry) -> dict[str, Any]:

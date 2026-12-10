@@ -434,6 +434,16 @@ reasons below,
 `REPEATS_DETECTED_RUN` or `RUN_ALREADY_ANCHORED`. Unknown values are listed in
 `unknown_values`.
 
+**Diagnostic fields (rev 3 section 6a, class 5).** `reason` and `producer.package` /
+`git_sha` are shown as `core_reason` and `core_producer`, as untrusted text: backslashes and
+every non-printable character (newline, escape sequences, NUL, line and bidi controls) are
+shown as visible escapes, and the text is cut to 200 characters (80 for `producer`) with its
+true length. They are never read by any decision. A wrong JSON type is exit 2; a wrong value
+(a `reason` over 500 characters, a `git_sha` that is not 40 hex or `unknown`,
+`already_represented` on a promoted record) is no error, earns no credit and never makes a
+row provisional. `suppression_record_input.diagnostic_field_oddities` only counts such
+records and says which field.
+
 **C1-C5.** A run is `CONTEXT_ONLY` only if a record:
 1. names its endpoint, OS and scenario rule, with a canonical rule version,
    disposition `merged` or `duplicate` and `evidence: complete` (C1);

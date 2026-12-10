@@ -15,6 +15,28 @@ PROVENANCE = {
 }
 
 
+def untrusted(value: object, limit: int = 200) -> str:
+    """Text taken from an input file, made safe to show: every backslash and every
+    character that is not printable (newline, escape sequences, NUL, line and bidi
+    controls) becomes a visible escape, and the result is at most `limit` characters long
+    plus a note of the original length. Never trusted, never parsed."""
+    text = str(value)
+    shown: list[str] = []
+    size = 0
+    for char in text:
+        piece = (
+            char
+            if char.isprintable() and char != "\\"
+            else char.encode("unicode_escape").decode("ascii")
+        )
+        if size + len(piece) > limit:
+            shown.append(f"... [{len(text)} chars]")
+            break
+        shown.append(piece)
+        size += len(piece)
+    return "".join(shown)
+
+
 def inline(value: object) -> str:
     escaped = escape(str(value).replace("\r", " ").replace("\n", " "), quote=False)
     return re.sub(r"([\\`*_\[\]|])", lambda match: "\\" + match[0], escaped)
@@ -325,7 +347,7 @@ def recorded_value(row: dict[str, Any], name: str) -> str:
     if row[name] is None:
         return "not recorded"
     unknown = " (unknown value)" if name in row.get("unknown_values", []) else ""
-    return inline(row[name]) + unknown
+    return inline(untrusted(row[name])) + unknown
 
 
 def record_breakdown_lines(report: dict[str, Any]) -> list[str]:
@@ -338,7 +360,7 @@ def record_breakdown_lines(report: dict[str, Any]) -> list[str]:
     ]
     for row in rows:
         unknown = row.get("unknown_values", [])
-        rule = f"{inline(row['rule_id'])} {inline(row['rule_version'])}"
+        rule = f"{inline(untrusted(row['rule_id']))} {inline(untrusted(row['rule_version']))}"
         if "rule_id/rule_version" in unknown:
             rule += " (unknown value)"
         credit = "no"
@@ -354,6 +376,8 @@ def record_breakdown_lines(report: dict[str, Any]) -> list[str]:
             reason += f", {inline(row['uniqueness_effect'])}"
         if "reason_detail" in row:
             reason += f". {inline(row['reason_detail'])}"
+        if "core_reason" in row:  # Core's own free text: shown, never trusted or acted on
+            reason += f". Core's reason (untrusted text): {inline(row['core_reason'])}"
         lines.append(
             f"| {row['line']} | {inline(row['occurrence_id'][:12])} | {rule} | "
             f"{recorded_value(row, 'disposition')} | {recorded_value(row, 'evidence')} | "
@@ -380,6 +404,13 @@ def record_input_lines(report: dict[str, Any]) -> list[str]:
         failures += (
             f", {records['records_with_unknown_values']} record(s) with unknown values "
             "(no credit)"
+        )
+    if "diagnostic_field_oddities" in records:
+        found = dict(records["diagnostic_field_oddities"])
+        failures += (
+            f", {found.pop('records')} record(s) with diagnostic field oddities "
+            f"({', '.join(f'{name} {count}' for name, count in found.items())}; "
+            "informational, no effect on credit or provisional labels)"
         )
     state = "complete" if records["records_file_complete"] else "INCOMPLETE"
     if "unverifiable_records" in records:
