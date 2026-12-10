@@ -306,6 +306,21 @@ class _Unserializable(_Unrepresentable):
     """A match whose incident cannot be published faithfully as canonical UTF-8 JSON."""
 
 
+def _why(exc: BaseException) -> str:
+    """Safe description of an error for reasons, messages and logs: the type and, for a Unicode error, the reason,
+    position and code point. Never ``repr(exc)``: the repr of a ``UnicodeEncodeError`` carries the WHOLE text that was
+    being encoded, here the serialized incident (command lines, paths, secrets)."""
+    name = type(exc).__name__
+    if isinstance(exc, UnicodeEncodeError):
+        char = exc.object[exc.start] if 0 <= exc.start < len(exc.object) else None
+        point = f" U+{ord(char):04X}" if char is not None else ""
+        return f"{name}: {exc.reason} (code point{point} at position {exc.start})"
+    problems = getattr(exc, "problems", None)
+    if isinstance(problems, list) and problems:
+        return f"{name}: {len(problems)} problem(s), the first at {str(problems[0]).split(':', 1)[0][:80]}"
+    return name
+
+
 class _SchemaViolation(IncidentBuilderError):
     """A built document violates incident.schema.json; ``problems`` lists them as 'path: message'."""
 
@@ -516,8 +531,9 @@ class SuppressionOccurrence:
     ``partial`` (some are: the rest were truncated by the evidence cap, refused a place, or differ), ``none`` (none is),
     and ``None`` while that version is not frozen and for dispositions without an incident. A later version is never
     assumed to keep the context. ``already_represented``: at handling time every bound event was already in the
-    incident's retained snapshot (before this occurrence's merge); it says nothing about any published version, and is
-    ``None`` when not applicable. Recording never changes what is detected or published; a full buffer discards the
+    incident's retained snapshot, including what earlier items of the same ``process()`` call staged (before this
+    occurrence's own merge); it says nothing about any published version, and is ``None`` when not applicable: no
+    incident, or ``promoted`` (this occurrence created or joined the incident). Recording never changes what is detected or published; a full buffer discards the
     oldest record and counts ``suppression_records_lost``. A refused call (strict mode) is outside recording scope."""
 
     occurrence_id: str
@@ -1130,7 +1146,7 @@ class IncidentBuilder:
                     try:
                         exact = json.loads(_canonical(published)) == published
                     except ValueError as exc:          # a lone surrogate: a later rebuild could never publish this node
-                        raise _Unserializable(f"process {pid} cannot be published: {type(exc).__name__}: {exc!r}") from exc
+                        raise _Unserializable(f"process {pid} cannot be published: {_why(exc)}") from exc
                     if not exact:
                         raise _Unserializable(f"process {pid} would not be published as observed")
 
@@ -1305,10 +1321,15 @@ class IncidentBuilder:
 
     def drain_suppression_records(self) -> tuple[SuppressionOccurrence, ...]:
         """Remove and return the records that are final: those whose incident version is frozen, and those without an
-        incident. Records waiting for their version stay. Empty unless ``max_suppression_records`` is set."""
+        incident. Records waiting for their version stay. Empty unless ``max_suppression_records`` is set.
+
+        The buffer is replaced in one assignment, so an exception or interrupt before it loses nothing. One that
+        arrives after it but before the caller holds the result loses those records WITHOUT counting them: a caller
+        whose drain raised must treat the number of lost records as unknown (revision 3, section 7)."""
         out = tuple(r for r in self._occ.values() if r.incident_id is None or r.incident_version is not None)
-        for record in out:
-            del self._occ[record.occurrence_id]
+        if out:                                       # one assignment: an interrupt before it leaves the buffer whole
+            gone = {r.occurrence_id for r in out}
+            self._occ = OrderedDict((k, v) for k, v in self._occ.items() if k not in gone)
         return out
 
     def response_candidates(self, incident_id: str) -> tuple[ResponseCandidate, ...]:
@@ -1354,7 +1375,7 @@ class IncidentBuilder:
             except Exception as exc:  # noqa: BLE001 - isolate one incident; counted and retried
                 failures.append((state.incident_id, exc))
                 self._counters["build_errors"] += 1
-                self._log(logging.ERROR, "build_errors", "incident %s could not be frozen: %r", state.incident_id, exc)
+                self._log(logging.ERROR, "build_errors", "incident %s could not be frozen: %s", state.incident_id, _why(exc))
                 continue
             state.dirty = False
             if pending is None:                            # content equals the acknowledged version
@@ -1656,7 +1677,7 @@ class IncidentBuilder:
         except _Unrepresentable:
             raise
         except Exception as exc:  # noqa: BLE001 - an event that cannot be copied cannot be retained faithfully
-            raise _Unserializable(f"an evidence event cannot be copied: {type(exc).__name__}: {exc!r}") from exc
+            raise _Unserializable(f"an evidence event cannot be copied: {_why(exc)}") from exc
         if context_only:
             matches: tuple[EngineMatch, ...] = ()       # a repeat is not a rule match: only its events and processes join
         else:
@@ -1678,7 +1699,7 @@ class IncidentBuilder:
         try:
             dumped = event.model_dump(mode="json", exclude_none=True)
         except ValueError as exc:
-            raise _Unserializable(f"event {event.event_id!r} cannot be serialized: {type(exc).__name__}: {exc!r}") from exc
+            raise _Unserializable(f"event {event.event_id!r} cannot be serialized: {_why(exc)}") from exc
         canonical = _canonical(dumped)
         digest = hashlib.sha256(canonical).digest()
         if digest in self._schema_ok:               # this exact content passed before: a repeat storm re-presents events
@@ -1714,7 +1735,7 @@ class IncidentBuilder:
             evidence = [{"event_id": e.event_id, "role": "matched" if e.event_id in matched_ids else "context",
                          "event": e.model_dump(mode="json", exclude_none=True)} for e in chosen]
         except ValueError as exc:       # UnicodeError and PydanticSerializationError are ValueErrors
-            raise _Unserializable(f"an evidence event cannot be serialized: {type(exc).__name__}: {exc!r}") from exc
+            raise _Unserializable(f"an evidence event cannot be serialized: {_why(exc)}") from exc
         by_process: dict[str, list[HostEvent]] = {}
         for event in chosen:
             by_process.setdefault(event.process_instance_id, []).append(event)
@@ -1815,7 +1836,7 @@ class IncidentBuilder:
         try:
             same = json.loads(_canonical(dumped)) == dumped
         except (TypeError, ValueError) as exc:
-            raise _Unserializable(f"event {event.event_id!r} cannot be published: {type(exc).__name__}: {exc!r}") from exc
+            raise _Unserializable(f"event {event.event_id!r} cannot be published: {_why(exc)}") from exc
         if not same:
             raise _Unserializable(f"event {event.event_id!r} would not be published as observed")
 
@@ -1883,7 +1904,7 @@ class IncidentBuilder:
         try:
             published = json.loads(_canonical(document))
         except ValueError as exc:       # UnicodeEncodeError for a lone surrogate
-            raise _Unserializable(f"the incident cannot be encoded as UTF-8 JSON: {type(exc).__name__}: {exc!r}") from exc
+            raise _Unserializable(f"the incident cannot be encoded as UTF-8 JSON: {_why(exc)}") from exc
         for item, event in zip(published["evidence"], chosen, strict=True):
             if item["event"] != event.model_dump(mode="python", exclude_none=True):
                 raise _Unserializable(f"event {event.event_id!r} would not be published as observed: a value has no "

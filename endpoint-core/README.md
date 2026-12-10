@@ -1047,7 +1047,12 @@ single and sequence rules, `(rule, counting process)` for threshold rules; `engi
   compared by content: `complete` only when every bound event is in it with the recorded digest, otherwise `partial` or
   `none`; it stays `None` until a version is frozen. A later version is never assumed to keep the context, an existing
   frozen version is used when nothing new has to be published, and no version is ever created or changed for the recorder.
-  `already_represented` refers to the incident snapshot at handling time, not to any publication. `drain_suppression_records()`
+  `already_represented` refers to the incident snapshot at handling time (including what earlier items of the same
+  `process()` call staged), not to any publication; it is `null` without an incident and for `promoted`.
+  Size `max_suppression_records` to the repeats expected between two `flush()` + `ack()` rounds: a record waiting for its
+  version cannot be drained, so a small buffer loses (and counts) the oldest. A `drain_suppression_records()` that raises
+  has lost an unknown number of records (the writer must mark the file incomplete). Rejection reasons and ERROR logs name
+  the error type and code point, never incident content. `drain_suppression_records()`
   returns the final records; `pending_suppression_records()` counts those still waiting for a version (counted, never
   emitted, at shutdown); `occurrence.to_record(recorder.producer_metadata())` is the JSON-ready dictionary (the lab writer owns
   the file, the summary line and all I/O). Limits: the buffer (`max_suppression_records`), at most the engine's binding limit

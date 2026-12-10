@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from nexus_contracts import HostEvent
 from nexus_endpoint_core import EngineResult, SuppressedMatch, recorder as rec
 from nexus_endpoint_core.incident import BuilderStats, IncidentBuilder, IncidentBuilderError, IncidentLimits, MAX_EVIDENCE, _canonical
-from test_incident_a4a import LIN, Pipe, l1, lin, scan
+from test_incident_a4a import LIN, NOW, Pipe, l1, lin, scan
 from test_incident_a4b_b import (_repeat_with_a_foreign_event, fam, orphan_pipe, sh_start, shipped,  # noqa: F401 (fixture)
                                  threshold_pipe)
 
@@ -421,6 +423,103 @@ def test_a_refused_strict_call_is_outside_recording_scope(shipped):  # noqa: F81
     pipe.builder.process(pipe.graph, event, EngineResult((), (real,)))       # the caller's retry is what gets recorded
     pipe.builder.flush()
     assert len(pipe.builder.drain_suppression_records()) == 1
+
+
+# ================================================================== PR #25 review (Omar): coverage and confidentiality
+def test_acking_the_closed_version_resolves_a_record_that_waited_for_it(shipped):  # noqa: F811
+    """A repeat handled after the closed version was frozen, but before it was acknowledged, waits; the acknowledgement
+    that releases the incident must resolve it (without it the record would wait forever)."""
+    now = [NOW]
+    pipe = Pipe(shipped, strict=False, clock=lambda: now[0], limits=IncidentLimits(max_suppression_records=1000))
+    pipe.feed(sh_start(), lin("process_start", "scan", 0.5, parent="sh", binary="/usr/bin/python3"), *scan(1, 15))
+    for r in range(8):                                                        # fill the incident to its evidence cap
+        pipe.feed(*scan(2 + r, 30, step=0.03))
+    for pending in pipe.builder.flush():
+        pipe.builder.ack(pending)
+    pipe.builder.drain_suppression_records()
+    now[0] = NOW + timedelta(days=1)                                          # idle: the clock closes the incident
+    (closed,) = pipe.builder.flush()
+    assert closed.status == "closed"                                          # frozen, not acknowledged
+    pipe.feed(*scan(9.9, 1))                                                  # one more repeat in the window: it waits
+    assert pipe.builder.pending_suppression_records() == 1
+    pipe.builder.ack(closed)
+    assert pipe.builder.pending_suppression_records() == 0                    # resolved by the ack, not stuck
+    (record,) = pipe.builder.drain_suppression_records()
+    assert record.incident_version == closed.version and record.evidence is not None
+    assert pipe.builder.stats().suppression_records_lost == 0
+
+
+def test_a_diagnostic_reason_is_at_most_500_characters(shipped, monkeypatch):  # noqa: F811
+    from nexus_endpoint_core import incident as inc
+    pipe = recording(shipped, 10, strict=False)
+    event = scan(2, 1)[0]
+    pipe.graph.apply(event)
+    (real,) = pipe.engine.evaluate(pipe.graph, event).suppressed
+
+    def refuse(*args, **kwargs):
+        raise inc._Unrepresentable("x" * 5000)
+
+    monkeypatch.setattr(IncidentBuilder, "_admit_repeat", refuse)
+    pipe.builder.process(pipe.graph, event, EngineResult((), (real,)))
+    (record,) = pipe.builder.drain_suppression_records()
+    assert record.disposition == "rejected" and record.reason == "x" * 500
+
+
+SECRET = "--token=SECRET123"
+
+
+@pytest.mark.parametrize("where", ["new process node", "whole incident"])
+def test_a_rejection_never_puts_incident_content_in_a_reason_or_a_log_record(shipped, caplog, where):  # noqa: F811
+    """The repr of a UnicodeEncodeError carries the whole text that was being encoded (published incident content,
+    here a secret on a command line): neither a record's reason nor any log record may hold it."""
+    pipe = Pipe(shipped, strict=False, limits=IncidentLimits(max_suppression_records=10))
+    if where == "new process node":
+        pipe.feed(sh_start(), fam(1, "f1", 1))
+        event = fam(1, "f1b", 2)
+        pipe.graph.apply(event)
+        pipe.graph.get(f"{LIN}:f1b").command_line = f"{SECRET} bad\ud800"
+        result = pipe.engine.evaluate(pipe.graph, event)
+    else:                                  # a lone surrogate in the shell's path: the whole incident cannot be encoded
+        pipe.feed(lin("process_start", "sh", 0.0, binary=f"/bin/sh{SECRET}\ud800"),
+                  lin("process_start", "scan", 0.5, parent="sh", binary="/usr/bin/python3"), *scan(1, 15))
+        event = scan(2, 1)[0]
+        pipe.graph.apply(event)
+        result = pipe.engine.evaluate(pipe.graph, event)
+    assert result.suppressed
+    with caplog.at_level(logging.DEBUG):
+        pipe.builder.process(pipe.graph, event, result)
+        pipe.builder.flush()
+    records = pipe.builder.drain_suppression_records()
+    rejected = [r for r in records if r.disposition == "rejected"]
+    assert rejected, where
+    assert all("UnicodeEncodeError" in r.reason and "U+D800" in r.reason for r in rejected)
+    texts = [r.reason or "" for r in records] + [m.getMessage() for m in caplog.records]
+    assert any("rejected" in t for t in texts)                                # the log record exists and is checked
+    for text in texts:
+        assert SECRET not in text and '"confidence"' not in text and "dst_ip" not in text, text
+
+
+def test_a_drain_interrupted_before_it_replaces_the_buffer_loses_nothing(shipped, monkeypatch):  # noqa: F811
+    pipe = recording(shipped, 100, strict=False)
+    for r in range(3):
+        pipe.feed(*scan(2 + r, 4))
+    pipe.builder.flush()
+    n = len(pipe.builder._occ)
+    lost = pipe.builder.stats().suppression_records_lost
+    assert n >= 3
+
+    class Boom(BaseException):
+        pass
+
+    def interrupted(*args, **kwargs):                                          # the single replacement is interrupted
+        raise Boom
+
+    monkeypatch.setattr("nexus_endpoint_core.incident.OrderedDict", interrupted)
+    with pytest.raises(Boom):
+        pipe.builder.drain_suppression_records()
+    monkeypatch.undo()
+    assert len(pipe.builder._occ) == n and pipe.builder.stats().suppression_records_lost == lost
+    assert len(pipe.builder.drain_suppression_records()) == n
 
 
 # ================================================================== recording changes nothing else
