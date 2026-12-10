@@ -18,7 +18,7 @@ This is the skeleton only. Every module states its job and its roadmap step; non
 | `correlator.py` | `correlate()`, pending retry, `pin()` | `nexus-correlator` | R5 (Gate G1) |
 | `model.py` | SHA-256-pinned model bundle loading (`NEXUS_MODEL_DIR`, `NEXUS_MODEL_SHA256`) | `nexus-flows` | R6 |
 | `flows.py` | NFStream capture, flow ↔ connection link, direction from conntrack, scope, scoring, insert (network alerts + dedupe: V5b) | `nexus-flows` | R6 |
-| `ti.py` | TI feeds, `enrich()`, VirusTotal cache | `nexus-ti` | R7 |
+| `ti.py` | TI feeds, incident enrichment, VirusTotal cache, `/ti/hashes` version | `nexus-ti` | R7 |
 | `response.py` | gateway command worker, `nft` argv builder | `nexus-response` | R8 |
 | `systemd/` | one unit per process (6) | | R9 |
 | `tests/` | one test file per module | | each step |
@@ -67,6 +67,24 @@ Final `unmatched` rows say why in `note`: `NO_QUALIFYING_GATEWAY_RECORD` (only w
 
 Endpoints so far: `POST /api/v1/incidents`, `POST /api/v1/endpoints/{id}/heartbeat`, `GET /api/v1/incidents` (list, filters `status`/`endpoint_id`/`severity`, `limit` 1-500, `offset`) and `GET /api/v1/incidents/{id}` (both dashboard token). The rest of `openapi.yaml` is TODO (R3b).
 
+Threat intel (R7), third terminal with the same `NEXUS_DB_URL` (keys optional, see `.env.example`):
+```bash
+python -m server.ti                       # loads lab/ti/lab-indicators.csv, then feeds + enrichment loop
+python -m server.manage ti-status         # feed health, VirusTotal budget, hash list version
+python -m server.manage ti-refresh        # download the abuse.ch feeds now
+python -m server.manage ti-import malwarebazaar ./recent.csv   # offline: a file you copied in
+```
+How it works:
+- **Feeds** go into `ti_indicators`: MalwareBazaar sha256 (the 48 h "recent" export, kept 30 days after it was last listed, so the list grows slowly and stays small), Feodo Tracker C2 IPs (the current blocklist replaces the old one), URLhaus malware hosts (domain or IP, URLs folded in, 30 days) and the lab file (tagged `lab-test`, never overwritten by a feed). Each download goes to a temp file and loads in one transaction; a failed download, an oversized file or an empty/HTML answer keeps the old rows and is shown as `failing` in `ti-status`. Refresh every `NEXUS_TI_REFRESH_HOURS` (6), retry a failed feed after 15 min. The schedule lives in `ti_state`, so a restart does not re-download.
+- **abuse.ch needs a free Auth-Key** since 30 June 2025 (`NEXUS_ABUSECH_AUTH_KEY`, sent as the `Auth-Key` header and put in the URL where the template says `{auth_key}`). Without it, MalwareBazaar is skipped; everything else keeps working. The key never reaches logs or `ti_state`: our messages redact it, the `httpx`/`httpcore` loggers (which print request URLs at INFO) are set to WARNING, and redirects are followed by hand so the `Auth-Key` header is sent only to the configured host.
+- **Enrichment:** for every stored incident version that has no `ti_enriched` row, nexus-ti extracts process/event `sha256`, the remote `ip:port` and `ip` of each connection (outbound: destination; inbound: source IP only) and DNS query names, looks them up in one query, and writes contract `Enrichment` rows to `incident_enrichment`. A hash nobody knows gets one honest `unknown` row (`source: local-ti`, `detail.virustotal: queued|disabled`); an IP or domain nobody knows gets no row. Then `NOTIFY nexus_event` with `{type: incident.updated, id, payload_summary}` for the SSE stream (R3b).
+- **VirusTotal** (`NEXUS_VT_API_KEY`, optional): hashes nobody knows (`local-ti unknown`) and hashes only the lab file knows (EICAR) are looked up once ever; MalwareBazaar hits are already malicious and do not spend the budget. Limits: 4/min and 500/UTC day. Every request is counted in `ti_state` before it is sent (timeouts and 429 included), and the last minute's requests are restored into the bucket at start-up, so a restart does not reset either limit. The answer (compact summary, not the full JSON) is cached in `ti_lookups` and shown in every incident with the hash: it replaces a `local-ti unknown` row and sits beside a `lab-test` row. Verdicts: >= 3 engines malicious = `malicious`, 1-2 or any suspicious = `suspicious`, 0 = `clean`, not found = `unknown`. 429 backs off 60 s; 401/403 turns VirusTotal off until restart; a timeout, 5xx or malformed answer is not cached and that hash waits 10 min while the rest of the queue goes on. With the daily cap used up, the loop sleeps its normal 60 s.
+- **API:** `GET /api/v1/ti/hashes` streams the sorted sha256 list (MalwareBazaar + lab, EICAR included) with an `ETag`; `If-None-Match` gives 304. The heartbeat answer's `ti_hashes_version` is the same version, so an agent knows when to refetch. `GET /incidents/{id}` shows the enrichment, most important verdict first. TI never blocks anything.
+
+Known limits (by design for v1): `ti_indicators` has one row per `(type, value)` (§6 key), so when two feeds list the same IP or domain the last one loaded owns its source and tags, and a Feodo replace can drop an IP that URLhaus still lists until URLhaus reloads. Each incident version is enriched once; a feed loaded later does not update older incidents (a new incident version does). An empty but real feed file (only header comments) is accepted; an answer with data lines but no valid row is refused.
+
+**Existing database created before R7:** run `python -m server.manage init-db` once, **before restarting `nexus-api`** on the new code: the API reads `ti_state` in the heartbeat and `incident_enrichment` in the incident view, and both fail until the tables exist. It creates the three new tables and adds `ti_indicators.last_seen` (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, safe to repeat). nexus-ti refuses to start until this is done. Rollback: `DROP TABLE incident_enrichment, ti_enriched, ti_state; ALTER TABLE ti_indicators DROP COLUMN last_seen;`
+
 ## Test with fixtures
 ```bash
 pip install -e . && pip install -r server/requirements.txt
@@ -80,6 +98,8 @@ The DB tests run only if the database name in `NEXUS_TEST_DB_URL` contains `test
 `test_correlator.py` checks the pure decision core with the fixtures (no DB). `test_correlator_db.py` posts the L1 incident through the API, inserts `gateway_connection_example.json`, sweeps, and checks `matched` with score >= 1.5, pending then matched, unmatched after W, ambiguous on port reuse, one row per item, and NOTIFY wake-up.
 
 `test_api.py` posts `incident_linux_l1.json` and `heartbeat_example.json`, and rebuilds `server_incident_view_linux_l1.json` from table rows, then checks the result equals the fixture (except `enrichment`, TODO R7) and validates against `server_incident_view.schema.json` and the Pydantic model.
+
+`test_ti.py` parses abuse.ch-shaped samples (commented headers, quoted fields, bad rows, zip), extracts indicators from `incident_linux_l1.json`, checks VirusTotal verdicts, the 4/min bucket, 429/401 handling with `httpx.MockTransport` (no network), and, with a test DB: the L1 acceptance row (`192.168.20.10:8443`, `lab-test`, as in `server_incident_view_linux_l1.json`) in a schema-valid view, idempotent re-runs, new incident versions, replace vs 30-day retention, failed/empty/oversized downloads keeping old rows, the Auth-Key never stored or logged and not sent to a redirect on another host, the VirusTotal queue (lab hashes included), attempt counting and daily cap across a restart, failed lookups not blocking the queue, `NOTIFY nexus_event`, and `/ti/hashes` ETag/304 matching the heartbeat version.
 
 `test_registry.py` feeds synthetic `conntrack -E -o timestamp,extended` lines (TCP NEW/DESTROY of scenario L1, UDP, ICMP, IPv6, garbage) through the parser, checks each row validates as `GatewayConnection`, that NEW + DESTROY of L1 rebuild `gateway_connection_example.json` (except the id and `flow_ids`), and, with a test DB, the insert, NOTIFY, close, replay idempotency and port reuse.
 
@@ -141,5 +161,7 @@ Bashar's dashboard dev server (`dashboard/`, Vite) proxies `/api/v1/incidents*` 
 TODO (R9). Registry only, on the gateway: `NEXUS_DB_URL=... python -m server.registry` (needs `CAP_NET_ADMIN` for `conntrack -E`; runs `conntrack` with a fixed argument list and restarts it when it exits).
 
 Flows (R6), one process per internal interface: `NEXUS_DB_URL=... python -m server.flows --interface ens-lin` (needs `CAP_NET_RAW`). Replay a capture instead: `--pcap file.pcap`. Turn GRO/LRO/GSO/TSO off on the capture interfaces first and check with `ethtool -k`, or packet sizes and bins are wrong.
+
+Threat intel (R7) on the gateway: put `NEXUS_ABUSECH_AUTH_KEY` and `NEXUS_VT_API_KEY` in `/etc/nexus/nexus-ti.env` (root, mode 600), which only `systemd/nexus-ti.service` loads, never in the shared `/etc/nexus/nexus.env`, so `nexus-api` never holds them. Run `init-db` before restarting `nexus-api`, then `systemctl enable --now nexus-ti` (no capabilities, outbound HTTPS only) and check `python -m server.manage ti-status` (for that command, export the two keys in your shell only if you want to test the downloads by hand). If the lab has no internet, download the feed files on another machine and load them with `ti-import`. Demo: run L1 and open the incident; the destination `192.168.20.10:8443` shows `lab-test`. For a hash hit, drop the EICAR test file into `/lab/bin/` and run it: its sha256 is in the lab file (`lab-test`), and with a VirusTotal key a `virustotal` row (malicious) appears beside it within about a minute.
 
 Model bundle (R6): extract the reviewed `ids-rf-001` release into `/opt/nexus/models/ids-rf-001`, owned by root and read-only to the `nexus` user, then set `NEXUS_MODEL_DIR` and `NEXUS_MODEL_SHA256` (the digest published in `ml/reports/ids-rf-001.json`). The hash check cannot stop a file being swapped between hashing and loading, so the directory permissions are part of the protection.
