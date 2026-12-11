@@ -97,7 +97,8 @@ assert not [n for n, lg in logging.Logger.manager.loggerDict.items()
 def test_the_package_sources_import_no_platform_specific_module():
     """It is OS-agnostic: only the standard library's portable part and the declared dependencies."""
     platform_only = {"fcntl", "grp", "msvcrt", "pwd", "resource", "syslog", "termios", "winreg", "winsound"}
-    allowed = (set(sys.stdlib_module_names) - platform_only) | {"nexus_contracts", "pydantic", "yaml"}
+    allowed = (set(sys.stdlib_module_names) - platform_only) | {"nexus_contracts", "pydantic", "yaml", "httpx"}   # httpx: declared since A5-1
+    os_lock = {"store.py": {"fcntl", "msvcrt"}}      # A5-1: the store's exclusive file lock; one module per OS, chosen by os.name
     for path in sorted(Path(package.__file__).parent.rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Import):
@@ -106,7 +107,10 @@ def test_the_package_sources_import_no_platform_specific_module():
                 found = [node.module]
             else:
                 continue
-            assert {name.split(".")[0] for name in found} <= allowed, f"{path.name}: {found}"
+            exempt = os_lock.get(path.name, set())
+            assert {name.split(".")[0] for name in found} <= allowed | exempt, f"{path.name}: {found}"
+            if exempt & {name.split(".")[0] for name in found}:
+                assert node.col_offset > 0, f"{path.name}: {found} must be imported inside the function that needs it"
 
 
 def test_every_name_the_linux_endpoint_imports_from_the_package_exists():
