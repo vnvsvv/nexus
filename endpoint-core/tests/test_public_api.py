@@ -94,23 +94,85 @@ assert not [n for n, lg in logging.Logger.manager.loggerDict.items()
 """)
 
 
-def test_the_package_sources_import_no_platform_specific_module():
-    """It is OS-agnostic: only the standard library's portable part and the declared dependencies."""
-    platform_only = {"fcntl", "grp", "msvcrt", "pwd", "resource", "syslog", "termios", "winreg", "winsound"}
-    allowed = (set(sys.stdlib_module_names) - platform_only) | {"nexus_contracts", "pydantic", "yaml", "httpx"}   # httpx: declared since A5-1
-    os_lock = {"store.py": {"fcntl", "msvcrt"}}      # A5-1: the store's exclusive file lock; one module per OS, chosen by os.name
-    for path in sorted(Path(package.__file__).parent.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Import):
-                found = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.level == 0:
-                found = [node.module]
+PLATFORM_ONLY = {"fcntl", "grp", "msvcrt", "pwd", "resource", "syslog", "termios", "winreg", "winsound"}
+BASE_ALLOWED = (set(sys.stdlib_module_names) - PLATFORM_ONLY) | {"nexus_contracts", "pydantic", "yaml"}
+EXTRA_ALLOWED = {                                    # module (path relative to the source root) -> what only it may import
+    "nexus_endpoint_core/transport.py": {"httpx"},   # A5-1: the delivery half of the transport (httpx is a declared dependency)
+}
+FUNCTION_ONLY = {                                    # A5-1: the store's exclusive file lock, one module per OS chosen by os.name
+    "nexus_endpoint_core/store.py": {"fcntl", "msvcrt"},   # allowed only inside a function body, never at module level
+}
+
+
+def disallowed_imports(source: str, relpath: str) -> list[str]:
+    """Imports in ``source`` (a module at ``relpath``, relative to the source root, with forward slashes) that the
+    package's OS-agnostic rule does not allow. Platform-only modules are accepted only for the exact paths in
+    ``FUNCTION_ONLY`` and only when an enclosing ``def`` contains the import; ``httpx`` only for ``EXTRA_ALLOWED`` paths."""
+    tree = ast.parse(source)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    allowed = BASE_ALLOWED | EXTRA_ALLOWED.get(relpath, set())
+    function_only = FUNCTION_ONLY.get(relpath, set())
+    problems = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            found = [node.module]
+        else:
+            continue
+        tops = {name.split(".")[0] for name in found}
+        inside_function = False
+        ancestor = parents.get(node)
+        while ancestor is not None and not inside_function:
+            inside_function = isinstance(ancestor, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ancestor = parents.get(ancestor)
+        for top in sorted(tops - allowed):
+            if top in function_only:
+                if not inside_function:
+                    problems.append(f"{relpath}:{node.lineno}: {top} must be imported inside the function that needs it")
             else:
-                continue
-            exempt = os_lock.get(path.name, set())
-            assert {name.split(".")[0] for name in found} <= allowed | exempt, f"{path.name}: {found}"
-            if exempt & {name.split(".")[0] for name in found}:
-                assert node.col_offset > 0, f"{path.name}: {found} must be imported inside the function that needs it"
+                problems.append(f"{relpath}:{node.lineno}: {top} is not allowed in this module")
+    return problems
+
+
+def test_the_package_sources_import_no_platform_specific_module():
+    """It is OS-agnostic: only the standard library's portable part and the declared dependencies; ``httpx`` only in
+    transport.py; ``fcntl``/``msvcrt`` only inside a function of store.py."""
+    root = Path(package.__file__).parent.parent
+    problems = []
+    for path in sorted(Path(package.__file__).parent.rglob("*.py")):
+        problems += disallowed_imports(path.read_text(encoding="utf-8"), path.relative_to(root).as_posix())
+    assert problems == []
+    for relpath in list(EXTRA_ALLOWED) + list(FUNCTION_ONLY):
+        assert (root / relpath).is_file(), f"{relpath} is exempted here but does not exist"
+
+
+STORE, TRANSPORT, GRAPH = "nexus_endpoint_core/store.py", "nexus_endpoint_core/transport.py", "nexus_endpoint_core/graph.py"
+
+
+@pytest.mark.parametrize("source, relpath", [
+    ("import os\nif os.name == 'nt':\n    import msvcrt\n", STORE),                  # indented, but not inside a function
+    ("import os\nif os.name == 'nt':\n    from msvcrt import locking\n", STORE),
+    ("import fcntl\n", STORE),
+    ("def lock():\n    import fcntl\n", "nexus_endpoint_core/sub/store.py"),         # same file name elsewhere is not exempt
+    ("def lock():\n    import fcntl\n", GRAPH),
+    ("import httpx\n", GRAPH),                                                         # httpx outside transport.py
+    ("def send():\n    import httpx\n", STORE),
+    ("def lock():\n    import msvcrt\n    import grp\n", STORE),                       # only fcntl/msvcrt are exempt, not every platform module
+], ids=["if-nt-msvcrt", "if-nt-from-msvcrt", "module-fcntl", "other-store-py", "other-module", "httpx-in-graph",
+        "httpx-in-store", "other-platform-module"])
+def test_the_import_guard_rejects_what_it_must(source, relpath):
+    assert disallowed_imports(source, relpath)
+
+
+@pytest.mark.parametrize("source, relpath", [
+    ("import httpx\nfrom httpx import Client\n", TRANSPORT),
+    ("import os\n\ndef acquire():\n    if os.name == 'nt':\n        import msvcrt\n    else:\n        import fcntl\n", STORE),
+    ("class Lock:\n    def release(self):\n        from msvcrt import locking\n", STORE),
+    ("import json, sqlite3\nfrom nexus_contracts import Incident\n", GRAPH),
+], ids=["httpx-in-transport", "function-level-lock", "method-level-lock", "ordinary"])
+def test_the_import_guard_accepts_what_it_must(source, relpath):
+    assert disallowed_imports(source, relpath) == []
 
 
 def test_every_name_the_linux_endpoint_imports_from_the_package_exists():

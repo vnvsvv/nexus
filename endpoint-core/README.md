@@ -1174,7 +1174,12 @@ automatically. Files are created `0600` on POSIX; on Windows the per-user data d
 persisted_utc}` to `manifest.jsonl` (idempotent; a changed state adds a line; the latest line for a key wins). With `export_dir` set at
 `open`, a delivered or rejected row is exported before it is pruned and is kept if the export fails (`export_failed`, which can end in
 `StoreFull`). Without it, only the retention window protects history: **M7 can then evaluate only versions still retained.** The lab runner
-for recorder evaluation must set `export_dir` and export before the agent exits.
+for recorder evaluation must set `export_dir` and export before the agent exits, **and only after the final `flush()` and
+`publish()`**: a version still inside the builder is not in the store, so it cannot be exported. It must treat an
+`ExportReport` with `failed > 0` or `corrupt > 0` as an **incomplete evidence set**, not a partial success. Without `export_dir`,
+rejected rows pruned beyond `keep_rejected_rows` are gone for good (counted in `rejected_pruned`). **Locking:** `export_versions`
+holds the store lock while it writes files, and `persist` can export inside its own lock when it has to prune to make room; the
+number of rows is bounded (`max_rows`, 2000 by default), but a long export blocks the deliverer and the publisher for its duration.
 
 **Restart.** Recoverable: persisted versions and their delivery state. **Not recoverable:** events never seen by a frozen version, the
 process graph, rule-engine and suppression state, builder state (open incidents are not continued; the last persisted version of an
@@ -1192,4 +1197,5 @@ pytest endpoint-core/tests/test_store_a5.py endpoint-core/tests/test_publisher_a
   `Deliverer(store, httpx.Client(), "http://127.0.0.1:8000/api/v1", "devtoken")`.
 * Not covered: a real server or PostgreSQL (A5-2, T11), heartbeat and clock offset (A5-2, T12), TLS/auth configuration (A5-2, T13), the
   end-to-end correlation path (A5-2, T14), physical file-size guarantees, real network faults, live sensors, Windows file-lock behaviour
-  beyond what runs on the developer's host. The agent loop that wires these blocks to an adapter is A8.
+  beyond what runs on the developer's host. **CI runs on Linux only, so the Windows `msvcrt` lock path is not exercised by CI**
+  (it has run only on the developer's Windows host), and the Linux `flock` path has run only in CI. The agent loop that wires these blocks to an adapter is A8.
