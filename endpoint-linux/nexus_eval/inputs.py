@@ -11,7 +11,14 @@ from math import isfinite
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from nexus_contracts import Incident, validate_against_schema
 from nexus_contracts.models import Direction, Proto
@@ -20,6 +27,7 @@ Pid = Annotated[int, Field(gt=0)]
 Port = Annotated[int, Field(gt=0, le=65535)]
 Text = Annotated[str, Field(min_length=1)]
 FileOperation = Literal["read", "write", "create", "delete", "rename", "execute"]
+SINGLE_PROCESS_SCENARIOS = {"L2": "NX-LIN-003", "L3": "NX-LIN-002"}
 UTC_MILLIS = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")
 DATE_TIME = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
@@ -78,7 +86,7 @@ class Step(LocalInput):
 
 class Process(Step):
     kind: Literal["process"]
-    binary: Text
+    binary: Text | None = None
     parent_pid: Annotated[int, Field(ge=0)] | None = None
     role: Text | None = None
     invoked_binary: Text | None = None
@@ -111,8 +119,16 @@ class Connection(Step):
 
 
 class Target(LocalInput):
-    dst_ip: str
+    dst_ip: Text
     dst_port: Port
+
+
+class Attempt(Step):
+    start_utc: str
+    end_utc: str
+    target: Target
+    outcome: Literal["established", "refused", "timeout", "error", "unknown"]
+    connection_step: Annotated[int, Field(ge=0)] | None = None
 
 
 class Manifest(LocalInput):
@@ -120,17 +136,37 @@ class Manifest(LocalInput):
     endpoint_id: Annotated[str, Field(pattern=r"^[a-z0-9-]+$")]
     start_utc: str
     end_utc: str
-    root_pid: Pid
-    root_binary: Text
-    target: Target
+    root_pid: Pid | None = None
+    root_binary: Text | None = None
+    target: Target | None = None
     steps: list[Annotated[Process | File | Connection, Field(discriminator="kind")]]
     connection_observed: bool | None = None
+    planned_targets: list[Target] = Field(default_factory=list)
+    attempts: list[Attempt] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def root_and_legacy_fields(self) -> "Manifest":
+        if (self.root_pid is None) != (self.root_binary is None):
+            raise ValueError("root PID and binary must be supplied together")
+        if self.scenario not in SINGLE_PROCESS_SCENARIOS:
+            if self.root_pid is None or self.target is None:
+                raise ValueError("legacy manifests require the root pair and target")
+            if any(
+                isinstance(step, Process) and step.binary is None for step in self.steps
+            ):
+                raise ValueError("legacy process observations require a binary")
+        return self
 
     def bounds(self, step: Step) -> tuple[datetime, datetime]:
         return (
             utc(step.start_utc or self.start_utc),
             utc(step.end_utc or self.end_utc),
         )
+
+    def observed_binaries(self, process: Process) -> set[str]:
+        if self.scenario in SINGLE_PROCESS_SCENARIOS:
+            return {process.binary} if process.binary is not None else set()
+        return process.binaries
 
 
 @dataclass
@@ -335,10 +371,11 @@ def validate_run(manifest: Manifest, source: dict[str, str]) -> Run:
             raise invalid(f"steps/{index}: duplicate observation")
         seen.add(fingerprint)
 
+    root_candidates = by_pid[manifest.root_pid] if manifest.root_pid is not None else []
     roots = [
         index
-        for index in by_pid[manifest.root_pid]
-        if manifest.root_binary in processes[index].binaries
+        for index in root_candidates
+        if manifest.root_binary in manifest.observed_binaries(processes[index])
     ]
     if len(roots) > 1:
         roots = [
@@ -348,7 +385,7 @@ def validate_run(manifest: Manifest, source: dict[str, str]) -> Run:
             <= start
             <= manifest.bounds(processes[index])[1]
         ]
-    if by_pid[manifest.root_pid] and len(roots) != 1:
+    if root_candidates and len(roots) != 1:
         raise invalid(
             "root PID and executable do not identify a unique process observation"
         )
@@ -376,6 +413,26 @@ def validate_run(manifest: Manifest, source: dict[str, str]) -> Run:
         and manifest.connection_observed != any_connection
     ):
         raise invalid("connection_observed conflicts with the connection steps")
+    linked = set()
+    for index, attempt in enumerate(manifest.attempts):
+        lo, hi = manifest.bounds(attempt)
+        if not start <= lo <= hi <= end:
+            raise invalid(f"attempts/{index}: time bounds outside the run or reversed")
+        step = attempt.connection_step
+        if step is None:
+            continue
+        if (
+            attempt.outcome != "established"
+            or step in linked
+            or step not in owners
+            or not isinstance(manifest.steps[step], Connection)
+        ):
+            raise invalid(f"attempts/{index}: invalid observed connection reference")
+        connection = manifest.steps[step]
+        observed_lo, observed_hi = manifest.bounds(connection)
+        if connection.pid != attempt.pid or not lo <= observed_lo <= observed_hi <= hi:
+            raise invalid(f"attempts/{index}: connection disagrees on PID or time")
+        linked.add(step)
     run = Run(source, manifest, processes, owners, roots[0] if roots else None)
     parents = {
         child: matches[0]
