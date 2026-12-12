@@ -1584,6 +1584,161 @@ def format_status(s: dict[str, Any]) -> str:
 # ---------------------------------------------------------------- process
 
 
+# ---------------------------------------------------------------- preflight (ti-check)
+
+
+@dataclass
+class Check:
+    name: str
+    ok: bool | None  # None = not checked / informational warning
+    detail: str
+
+
+def preflight(
+    engine: Engine,
+    cfg: TiConfig,
+    *,
+    online: bool = False,
+    client: httpx.Client | None = None,
+    now: datetime | None = None,
+) -> list[Check]:
+    """Everything nexus-ti needs, checked in order. Never prints a key. With online=True
+    it also downloads each feed (temp file only) and looks up EICAR on VirusTotal (one
+    request of the daily budget), which proves both keys work."""
+    now = now or datetime.now(UTC)
+    out: list[Check] = []
+    try:
+        check_schema(engine)
+        out.append(Check("database", True, "reachable, R7 tables present"))
+    except Exception as exc:  # noqa: BLE001 - reported, not raised
+        out.append(Check("database", False, str(exc)[:200]))
+        return out
+    try:
+        with open_feed_file(cfg.lab_file) as text:
+            rows = list(parse_lab(text))
+        has_eicar = any(r.value == EICAR_SHA256 for r in rows)
+        out.append(
+            Check(
+                "lab file",
+                bool(rows),
+                f"{cfg.lab_file}: {len(rows)} indicators"
+                + (", EICAR included" if has_eicar else ", no EICAR row"),
+            )
+        )
+    except OSError as exc:
+        out.append(Check("lab file", False, f"{cfg.lab_file}: {exc.strerror}"))
+    out.append(
+        Check(
+            "abuse.ch key",
+            bool(cfg.abusech_auth_key) or None,
+            (
+                "set"
+                if cfg.abusech_auth_key
+                else "NEXUS_ABUSECH_AUTH_KEY unset: "
+                "MalwareBazaar is skipped (add it last, then restart nexus-ti)"
+            ),
+        )
+    )
+    out.append(
+        Check(
+            "virustotal key",
+            bool(cfg.vt_api_key) or None,
+            (
+                "set"
+                if cfg.vt_api_key
+                else "NEXUS_VT_API_KEY unset: no VirusTotal "
+                "lookups (add it last, then restart nexus-ti)"
+            ),
+        )
+    )
+    st = status(engine, cfg, now)
+    for f in st["feeds"]:
+        ok = (
+            True
+            if f["health"] == "ok"
+            else None if f["health"].startswith(("skipped", "never")) else False
+        )
+        out.append(Check(f"feed {f['source']}", ok, f"{f['rows']} rows, {f['health']}"))
+    if online:
+        own = client is None
+        client = client or httpx.Client(timeout=20.0)
+        try:
+            for feed in cfg.feeds():
+                out.append(_probe_feed(feed, cfg, client))
+            if cfg.vt_api_key:
+                out.append(_probe_vt(engine, cfg, client, now))
+        finally:
+            if own:
+                client.close()
+    return out
+
+
+EICAR_SHA256 = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
+
+
+def _probe_feed(feed: Feed, cfg: TiConfig, client: httpx.Client) -> Check:
+    """Download the feed to a temp file and check it parses (no database write)."""
+    name = f"online {feed.source}"
+    if "{auth_key}" in feed.url and not cfg.abusech_auth_key:
+        return Check(name, None, "skipped: needs NEXUS_ABUSECH_AUTH_KEY")
+    with tempfile.TemporaryDirectory(prefix="nexus-ti-check-") as tmp:
+        path = Path(tmp) / "head"
+        probe_cfg = TiConfig(
+            abusech_auth_key=cfg.abusech_auth_key, max_download_mb=cfg.max_download_mb
+        )
+        try:
+            size = download(feed.url, path, probe_cfg, client)
+            parser, _ = _parser_for(feed.source)
+            with open_feed_file(path) as text:
+                n = sum(1 for _ in parser(text))
+        except Exception as exc:  # noqa: BLE001 - reported, not raised
+            msg = redact(str(exc), cfg.abusech_auth_key)[:200]
+            return Check(name, False, msg)
+    if n == 0:
+        return Check(name, False, f"{size} bytes but no valid rows (wrong URL or key?)")
+    return Check(name, True, f"{size} bytes, {n} valid indicators")
+
+
+def _probe_vt(
+    engine: Engine, cfg: TiConfig, client: httpx.Client, now: datetime
+) -> Check:
+    """One EICAR lookup: proves the key and shows the verdict the demo will get."""
+    with engine.connect() as conn:
+        if vt_calls_today(conn, now) >= cfg.vt_daily_cap:
+            return Check("online virustotal", None, "daily cap used up; not checked")
+    vt = VirusTotal(cfg.vt_api_key or "", client, per_minute=cfg.vt_per_minute)
+    try:
+        summary = vt.lookup(
+            EICAR_SHA256, lambda: record_vt_attempt(engine, now, cfg.vt_per_minute)
+        )
+    except VtAuthError as exc:
+        return Check("online virustotal", False, f"{exc}: wrong NEXUS_VT_API_KEY?")
+    except (VtRateLimited, VtError) as exc:
+        return Check("online virustotal", False, str(exc)[:200] or "rate limited")
+    if summary is None:
+        return Check("online virustotal", None, "no token free; try again in a minute")
+    return Check(
+        "online virustotal",
+        True,
+        f"key works; EICAR = {vt_verdict(summary)} "
+        f"({summary.get('malicious', 0)}/{summary.get('engines', 0)} engines)",
+    )
+
+
+def format_checks(checks: list[Check]) -> str:
+    mark = {True: "OK  ", False: "FAIL", None: "WARN"}
+    lines = [f"[{mark[c.ok]}] {c.name:<24} {c.detail}" for c in checks]
+    bad = sum(1 for c in checks if c.ok is False)
+    warn = sum(1 for c in checks if c.ok is None)
+    if bad:
+        lines.append(f"{bad} failed, {warn} warnings")
+    elif warn:
+        lines.append(f"ready; {warn} warnings (usually the keys, which go in last)")
+    else:
+        lines.append("all good: nexus-ti is fully ready")
+    return "\n".join(lines)
+
+
 REQUIRED_TABLES = (
     "ti_indicators",
     "ti_lookups",

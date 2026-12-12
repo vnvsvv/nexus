@@ -1114,3 +1114,99 @@ def test_empty_real_feed_is_accepted(engine, tmp_path) -> None:
         now=NOW + timedelta(hours=6),
     )
     assert (res.rows, res.total) == (0, 0)
+
+
+# ---------------------------------------------------------------- preflight (ti-check)
+
+
+@requires_db
+def test_preflight_offline_keys_last(engine) -> None:
+    load_lab(engine)
+    checks = {c.name: c for c in ti.preflight(engine, CFG, now=NOW)}
+    assert checks["database"].ok is True
+    assert (
+        checks["lab file"].ok is True and "EICAR included" in checks["lab file"].detail
+    )
+    assert checks["abuse.ch key"].ok is None  # a warning, not a failure: keys go last
+    assert checks["virustotal key"].ok is None
+    assert checks["feed lab-indicators"].ok is True
+    report = ti.format_checks(list(checks.values()))
+    assert report.endswith("(usually the keys, which go in last)")
+
+
+@requires_db
+def test_preflight_missing_schema_stops_early(engine) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE ti_state")
+    checks = ti.preflight(engine, CFG, now=NOW)
+    assert [(c.name, c.ok) for c in checks] == [("database", False)]
+    assert "init-db" in checks[0].detail
+    db.create_all(engine)
+
+
+@requires_db
+def test_preflight_online_with_keys(engine) -> None:
+    load_lab(engine)
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        host = req.url.host
+        if host == "mb-api.abuse.ch":
+            return httpx.Response(200, text=MB_CSV)
+        if host == "feodotracker.abuse.ch":
+            return httpx.Response(200, text="<html>login required</html>")
+        if host == "urlhaus.abuse.ch":
+            return httpx.Response(401)
+        return httpx.Response(200, json=vt_body(66))
+
+    cfg = ti.TiConfig(lab_file=LAB_FILE, abusech_auth_key="SECRET", vt_api_key="k")
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    checks = {
+        c.name: c
+        for c in ti.preflight(engine, cfg, online=True, client=client, now=NOW)
+    }
+    assert checks["online malwarebazaar"].ok is True
+    assert "2 valid indicators" in checks["online malwarebazaar"].detail
+    assert checks["online feodotracker"].ok is False
+    assert "no valid rows" in checks["online feodotracker"].detail
+    assert checks["online urlhaus"].ok is False
+    assert checks["online urlhaus"].detail == "HTTP 401"
+    vt = checks["online virustotal"]
+    assert vt.ok is True and "EICAR = malicious (66/126 engines)" in vt.detail
+    report = ti.format_checks(list(checks.values()))
+    assert "SECRET" not in report and report.endswith("2 failed, 3 warnings")
+    with engine.connect() as conn:
+        assert ti.vt_calls_today(conn, NOW) == 1  # the probe counts against the cap
+        assert (
+            conn.execute(
+                select(func.count()).select_from(db.ti_indicators)
+            ).scalar_one()
+            == 3
+        )  # probes never write feeds
+
+
+@requires_db
+def test_preflight_online_bad_vt_key(engine) -> None:
+    cfg = ti.TiConfig(
+        lab_file=LAB_FILE,
+        vt_api_key="wrong",
+        malwarebazaar_url="off",
+        feodo_url="off",
+        urlhaus_url="off",
+    )
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(401)))
+    checks = ti.preflight(engine, cfg, online=True, client=client, now=NOW)
+    assert checks[-1].name == "online virustotal" and checks[-1].ok is False
+    assert "wrong NEXUS_VT_API_KEY" in checks[-1].detail
+
+
+def test_setup_script_is_valid_bash() -> None:
+    import subprocess
+
+    script = ROOT / "server" / "deploy" / "setup-ti.sh"
+    assert script.stat().st_mode & 0o111  # executable
+    subprocess.run(["bash", "-n", str(script)], check=True)
+    text = script.read_text()
+    # keys are only ever loaded from the TI env file, never written by the script
+    assert "NEXUS_ABUSECH_AUTH_KEY=\n" in text and "NEXUS_VT_API_KEY=\n" in text

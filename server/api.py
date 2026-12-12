@@ -46,9 +46,9 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from pydantic import BaseModel, Field, ValidationError
-from starlette.background import BackgroundTask
 from sqlalchemy import Engine, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from starlette.background import BackgroundTask
 
 from nexus_contracts import Heartbeat, Incident, validate_against_schema
 from server import auth, db, ti
