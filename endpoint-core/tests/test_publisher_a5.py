@@ -6,12 +6,15 @@ COMMIT that fails or that fails after it succeeded. Stand-in builders (``StandIn
 be made to misbehave (a strict flush error, different bytes for one version); they are labelled where used."""
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from datetime import datetime, timezone
 
 import pytest
-from a5_support import (ENDPOINT, Clock, advance_to_closed, fake_version, incident_id, late_addition, real_pipe, second_incident)
+from a5_support import (ENDPOINT, ROOT, Clock, advance_to_closed, fake_version, incident_id, l1_publish, late_addition,
+                        real_pipe, second_incident)
+from nexus_contracts import validate_against_schema
 from nexus_endpoint_core.incident import INCIDENT_ID, IncidentBuilderError, IncidentFlushError
 from nexus_endpoint_core.publisher import Publisher
 from nexus_endpoint_core.store import IncidentStore, StoreLimits
@@ -240,3 +243,13 @@ def test_a_full_store_refuses_without_ack_the_builder_keeps_the_version_and_it_i
         assert pipe.builder.flush() == (frozen,)                               # newer content waits behind the frozen version
         assert store.stats().store_refused == 3 and pipe.builder.stats().versions_acked == 1
         assert store.stats().pending == 1 and store.stats().rows == 1
+
+
+def test_the_l1_contract_fixture_events_leave_one_incident_with_the_gateway_tuple(store, shipped):  # noqa: F811
+    """The endpoint half of T14 (no database needed): what the correlator will be given."""
+    (document,) = l1_publish(shipped, store)
+    assert validate_against_schema("incident", document) == []
+    gateway = json.loads((ROOT / "contracts" / "fixtures" / "gateway_connection_example.json").read_text(encoding="utf-8"))
+    (connection,) = document["connections"]
+    assert ((connection["src_ip"], connection["src_port"], connection["dst_ip"], connection["dst_port"])
+            == (gateway["orig_src_ip"], gateway["orig_src_port"], gateway["orig_dst_ip"], gateway["orig_dst_port"]))

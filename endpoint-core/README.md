@@ -23,8 +23,10 @@ working agent or a complete detection pipeline**.
   ([Incident builder](#incident-builder-a4a), [Aggregation](#aggregation-a4b-b)). **Partial by design**: no context
   added after the match from events that are not detections (A4b-C); not exported from the package.
 * A5-1, `store.py`, `publisher.py`, `transport.py`: the durable store, the publisher and the delivery half of the transport
-  ([Durable publication](#durable-publication-and-delivery-a5-1)). Library blocks only: **no agent loop, heartbeat, TLS/auth
-  configuration or runtime wiring yet (A5-2/A8)**; not exported from the package.
+  ([Durable publication](#durable-publication-and-delivery-a5-1)). Library blocks only; not exported from the package.
+* A5-2, `config.py`, `clock.py`, `telemetry.py`, `runtime.py` and the heartbeat in `transport.py`: environment configuration,
+  verified HTTPS, heartbeat with clock offset, store telemetry and the runtime **interface**
+  ([Configuration, heartbeat and telemetry](#configuration-heartbeat-and-telemetry-a5-2)). **No agent loop (A8).**
 
 **Implemented, with limitations that matter**
 * Threshold rules with `scope: lineage(N)` are disabled at startup (fail closed): the scope has no agreed meaning.
@@ -35,8 +37,8 @@ working agent or a complete detection pipeline**.
   [rule loader](#known-limitations-and-open-questions-a2) and the [engine](#known-limitations-of-the-engine).
 
 **Not implemented**
-* Later context enrichment of an incident from non-detection events (A4b-C), heartbeat, clock offset, TLS/auth
-  configuration and the runtime seam (A5-2), response gate (A6), agent loop and configuration (A8) and replay (A9). See
+* Later context enrichment of an incident from non-detection events (A4b-C), response gate (A6), the agent loop that
+  implements the runtime interface and discovers host addresses (A8) and replay (A9). See
   `docs/01-ARCHITECTURE.md` section 2.2 and `docs/06-SIX-WEEK-PLAN.md`.
 * **Live integration is not proven.** No test feeds a real Linux or Windows sensor's output to the engine.
 
@@ -105,8 +107,10 @@ counts are a snapshot of that run; for later commits, see the checks on the comm
 * Rule fixture replay and the ML feature-parity check were **skipped** in those runs, as described above.
 
 ## Run against the mock server, run in the lab
-The delivery half of the transport can be run against `tools/mock_server.py`
-([Durable publication](#durable-publication-and-delivery-a5-1)); the tests do this in-process. There is still no agent
+Delivery and the heartbeat can be run against `tools/mock_server.py`
+([Durable publication](#durable-publication-and-delivery-a5-1),
+[A5-2](#configuration-heartbeat-and-telemetry-a5-2); set `NEXUS_ALLOW_INSECURE_HTTP=1` for its `http://` URL); the tests
+do delivery in-process. There is still no agent
 loop (A8) that connects an adapter to the engine, the builder, the publisher and the deliverer, so **there is no lab run
 of the whole chain**. The adapter in `endpoint-linux/` runs on its own and does not call the rule engine.
 
@@ -1195,7 +1199,65 @@ pytest endpoint-core/tests/test_store_a5.py endpoint-core/tests/test_publisher_a
 * *Harness M:* `tools/mock_server.py` behind a Starlette `TestClient` (it validates incidents against `incident.schema.json`; CI installs
   `fastapi`). *Run against the mock server by hand:* `python tools/mock_server.py --port 8000`, then
   `Deliverer(store, httpx.Client(), "http://127.0.0.1:8000/api/v1", "devtoken")`.
-* Not covered: a real server or PostgreSQL (A5-2, T11), heartbeat and clock offset (A5-2, T12), TLS/auth configuration (A5-2, T13), the
-  end-to-end correlation path (A5-2, T14), physical file-size guarantees, real network faults, live sensors, Windows file-lock behaviour
+* Not covered: physical file-size guarantees, real network faults, live sensors, Windows file-lock behaviour
   beyond what runs on the developer's host. **CI runs on Linux only, so the Windows `msvcrt` lock path is not exercised by CI**
   (it has run only on the developer's Windows host), and the Linux `flock` path has run only in CI. The agent loop that wires these blocks to an adapter is A8.
+
+## Configuration, heartbeat and telemetry (A5-2)
+`config.py` (`load_config`, `AgentConfig`, `open_store`), `transport.py` (`build_client`, `HeartbeatSender`), `clock.py`
+(`ClockOffset`), `telemetry.py` (`Telemetry`) and `runtime.py` (the `AgentRuntime` interface; its module docstring lists how
+the blocks are built). **Nothing here has run against a live server or sensor; no test is Gate G1 evidence.**
+
+**Configuration.** Every variable is listed in [`.env.example`](.env.example). The agent reads the process environment and
+loads no file. A missing or malformed value, or an unknown `NEXUS_STORE_*` name, raises `ConfigError`, which names the
+variable and never quotes its value. The token variable is `NEXUS_ENDPOINT_TOKEN_FILE` (preferred) or
+`NEXUS_ENDPOINT_TOKEN`; **`NEXUS_TOKEN` and `NEXUS_CA_FILE`, which `endpoint-linux/` uses today, are not read.** A token
+file that group or others can read is used with a warning (POSIX only; on Windows protect it with the ACL).
+
+**TLS.** HTTPS with certificate and hostname verification; there is no switch that turns it off and no fallback to HTTP.
+`NEXUS_CA_BUNDLE` replaces the system trust store. Proxy and certificate variables of the host are ignored. `http://` needs
+`NEXUS_ALLOW_INSECURE_HTTP=1` and logs a warning. `NEXUS_SERVER_URL` must end in `/api/v1`: a wrong base would answer 404,
+which delivery treats as a permanent rejection. A 401, 403 or TLS failure pauses delivery for 60 s without consuming an
+attempt. The endpoint sends its token only to a verified server; the heartbeat keeps trying every 30 s.
+
+**Server side of the lab** (on the gateway; `server/gen_cert.sh` is not implemented yet):
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout server.key -out server.crt \
+  -subj "/CN=nexus-server" -addext "subjectAltName=DNS:nexus-server,IP:<server ip>"
+python -m server.manage init-db                                  # needs NEXUS_DB_URL
+python -m server.manage gen-token linux-vm-01 --os linux > endpoint.token     # printed once; only its hash is stored
+```
+Copy `server.crt` (not the key) to the endpoint as `NEXUS_CA_BUNDLE` and `endpoint.token` as `NEXUS_ENDPOINT_TOKEN_FILE`
+(`chmod 600`, then delete the copy on the server). Running `gen-token` again replaces the token.
+
+**Heartbeat and clock offset.** Every 30 s, timeout 5 s. `clock_offset_ms = endpoint_clock - server_clock` (positive: the
+endpoint is ahead), from `(t0 + t1) / 2 - server_time_utc` with the round trip timed on the monotonic clock. The reported
+value is that of the smallest round trip among at most 8 samples younger than 5 minutes; round trips over 1000 ms are
+discarded; a wall-clock step over 200 ms (checked at every `tick()`) discards every sample. With no sample the field is
+omitted. **No precision is claimed.** The value in a heartbeat comes from earlier round trips, so the first one has none.
+The heartbeat and delivery share no state: neither pauses or blocks the other.
+
+**Telemetry.** `Telemetry.tick()` logs one JSON object every 60 s and at once on a state change, with four separate
+categories: `delivery_failures`, `quarantine`, `rejection` and `data_loss`. It holds counts and fixed codes only.
+`outbox_depth` is the number of pending rows. `sensor_status` is `degraded` while a persist was refused in the last 5 min,
+pending rows or bytes are above 80 % of their cap, rows have waited 10 min without one successful delivery, quarantined or
+corrupt rows exist, this run moved an unreadable store aside, or the files are larger than 150 % of the logical cap.
+Rejected rows and builder drop counters are logged but do not change the status.
+
+**For the runtime (A8).** Give the builder `clock=` (UTC now), or incident windows close only when a later event arrives.
+Call the heartbeat, telemetry and delivery from one I/O thread and do not let a long delivery round starve the heartbeat.
+Pass the host's addresses as `ip_addresses`: the correlator scores a connection against them.
+
+**Test.**
+```powershell
+pytest endpoint-core/tests/test_config_a5.py endpoint-core/tests/test_heartbeat_a5.py
+```
+* `test_config_a5.py`: configuration, token file, redirects, token absent from logs and store, and **real TLS handshakes on
+  loopback** (they need the `openssl` command and are skipped without it).
+* `test_heartbeat_a5.py`: clock offset with injected clocks, the heartbeat document, independence from delivery, status mapping.
+* `test_server_a5.py`: the **real API, registry and correlator on PostgreSQL** (delivery answers, stored offset, L1 fixture
+  to `matched`). **It is skipped without the server packages and `NEXUS_TEST_DB_URL`, and no CI job runs it yet.** To run it:
+  ```bash
+  pip install -e . && pip install -r server/requirements.txt && pip install -e ./endpoint-core
+  NEXUS_TEST_DB_URL=postgresql+psycopg://<user>:<password>@localhost:5432/nexus_test pytest endpoint-core/tests/test_server_a5.py -rs
+  ```
