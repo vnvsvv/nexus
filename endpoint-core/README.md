@@ -18,9 +18,13 @@ working agent or a complete detection pipeline**.
   ([Sequence rules](#sequence-rules-a3b-phase-1)).
 * A3b phase 2, `engine.py`: evaluation of `kind: threshold` rules with `scope: process`, using bounded, thinned witness
   sets ([Threshold rules](#threshold-rules-a3b-phase-2)).
-* A4a, `incident.py`: one contract-valid incident per fresh `EngineMatch`, published through frozen versions
-  ([Incident builder (A4a)](#incident-builder-a4a)). **Partial by design**: no repeat merging, no merging by root,
-  no context added after the match; not exported from the package.
+* A4a and A4b-B, `incident.py`: contract-valid incidents published through frozen versions, aggregated by root
+  (several rule matches per incident), with repeats added as context, orphan promotion and capacity rollover
+  ([Incident builder](#incident-builder-a4a), [Aggregation](#aggregation-a4b-b)). **Partial by design**: no context
+  added after the match from events that are not detections (A4b-C); not exported from the package.
+* A5-1, `store.py`, `publisher.py`, `transport.py`: the durable store, the publisher and the delivery half of the transport
+  ([Durable publication](#durable-publication-and-delivery-a5-1)). Library blocks only: **no agent loop, heartbeat, TLS/auth
+  configuration or runtime wiring yet (A5-2/A8)**; not exported from the package.
 
 **Implemented, with limitations that matter**
 * Threshold rules with `scope: lineage(N)` are disabled at startup (fail closed): the scope has no agreed meaning.
@@ -31,8 +35,8 @@ working agent or a complete detection pipeline**.
   [rule loader](#known-limitations-and-open-questions-a2) and the [engine](#known-limitations-of-the-engine).
 
 **Not implemented**
-* The incident lifecycle beyond A4a (A4b: repeats, merging by root, later context, orphan repeats), SQLite store and
-  outbox (A5), transport, response gate (A6), agent loop and configuration (A8) and replay (A9). See
+* Later context enrichment of an incident from non-detection events (A4b-C), heartbeat, clock offset, TLS/auth
+  configuration and the runtime seam (A5-2), response gate (A6), agent loop and configuration (A8) and replay (A9). See
   `docs/01-ARCHITECTURE.md` section 2.2 and `docs/06-SIX-WEEK-PLAN.md`.
 * **Live integration is not proven.** No test feeds a real Linux or Windows sensor's output to the engine.
 
@@ -101,8 +105,10 @@ counts are a snapshot of that run; for later commits, see the checks on the comm
 * Rule fixture replay and the ML feature-parity check were **skipped** in those runs, as described above.
 
 ## Run against the mock server, run in the lab
-Not applicable yet: nothing in this package talks to a server, and there is no agent loop (A8) to connect an adapter
-to it. The adapter in `endpoint-linux/` runs on its own and does not call the rule engine.
+The delivery half of the transport can be run against `tools/mock_server.py`
+([Durable publication](#durable-publication-and-delivery-a5-1)); the tests do this in-process. There is still no agent
+loop (A8) that connects an adapter to the engine, the builder, the publisher and the deliverer, so **there is no lab run
+of the whole chain**. The adapter in `endpoint-linux/` runs on its own and does not call the rule engine.
 
 ## Process graph (`nexus_endpoint_core.graph`)
 ```python
@@ -392,8 +398,8 @@ and suppressed repeats are tuples in rule-id order. Results are immutable.
 `to_contract()` returns a `nexus_contracts.RuleMatch` (`rule_id`, `rule_version`, `matched_at_utc`, `bindings`).
 
 **`SuppressedMatch`** is a repeat of a detection: `rule`, `root_process_instance_id`, `matched_at`, `trigger_event_id`,
-`bindings`, `events`. It is not a new rule match and has no `to_contract()`; the incident builder is to add it to the
-incident as evidence in A4b (A4a refuses or counts it, see [Incident builder (A4a)](#incident-builder-a4a)).
+`bindings`, `events`, `match`. It is not a new rule match and has no `to_contract()`; the incident builder adds its
+events to the incident that owns its suppression key as context ([Aggregation](#aggregation-a4b-b)).
 
 A seeded placeholder `process_start` (see [Placeholders](#process-graph-nexus_endpoint_coregraph)) was not observed and
 never matches. `placeholder_starts_skipped` counts the refused (rule, event) pairs, not processes.
@@ -714,10 +720,10 @@ began loses that call's results, and a retry may not recover them. Recovery is l
   repeats stamped at or after the latest hit are then reported as new matches. The shipped rules use 60 and 120 s.
 
 ## Incident builder (A4a)
-`incident.py` turns each fresh `EngineMatch` into one contract-valid `Incident` and publishes it through frozen,
-acknowledged versions. **It is phase A4a only and must not be wired into a live agent**: it is deliberately not
-exported from the package, and with `strict=True` (the default) it refuses any result that carries a
-`SuppressedMatch`. The module docstring is the detailed reference.
+`incident.py` turns `EngineMatch`es into contract-valid `Incident`s and publishes them through frozen, acknowledged
+versions; since A4b-B it also aggregates (see [Aggregation](#aggregation-a4b-b)). **It must not be wired into a live
+agent before A5** (no durable store behind `ack()`): it is deliberately not exported from the package. The module
+docstring is the detailed reference.
 
 ```python
 from nexus_endpoint_core.incident import IncidentBuilder, IncidentLimits
@@ -873,7 +879,8 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
 * Closing: an incident is due when the watermark (the newest event time seen; live, never later than the clock) reaches
   `match time + incident_window_seconds + close_grace_seconds` (5 s), or, live, when the clock reaches it plus
   `idle_close_seconds` (60 s) instead of the grace. Closing is sticky. Its state is released only when the closed
-  version is acknowledged. Both values are provisional until measured.
+  version is acknowledged and, for an incident that a rollover closed, only once its own window is due (a repeat inside that
+  window must still reach it, whenever the closed version was acknowledged). Both values are provisional until measured.
 * **Closed version 1.** Normally version 1 is open and a later version closes the incident. An incident that is already
   due when it is first flushed (a late event, a jump in replayed event time, a quiet live host) is published as a closed
   version 1 only, with no intermediate open version. The contract allows it, and the server upsert in PR #12 and the
@@ -918,7 +925,10 @@ injected factory alone must guarantee that it never repeats an id. Uniqueness ac
 `builder.stats()` returns `BuilderStats`: `incidents_created`, `incidents_released`, `versions_frozen`,
 `versions_acked`, `acks_duplicate`, `acks_rejected`, `build_errors`, `matches_unrepresentable`,
 `matches_unserializable`, `matches_dropped_capacity`, `repeats_unsupported`, `evidence_truncated`, `nodes_truncated`, `connections_omitted`,
-`threshold_values_unwitnessed`, `ids_redrawn`. `state_sizes()` and `state_bounds()` report incidents and pending
+`threshold_values_unwitnessed`, `ids_redrawn`, and (A4b-B) `merges_fresh`, `matches_duplicate`, `merges_overflowed`,
+`repeats_merged`, `repeats_duplicate`, `repeats_orphaned`, `orphans_promoted`, `context_added`, `context_truncated`,
+`context_rejected`, `late_additions`, `suppression_records_lost`, `suppression_records_unrecordable`; `repeats_unsupported` now counts only a
+`SuppressedMatch` without its `EngineMatch`. `state_sizes()` and `state_bounds()` report incidents and pending
 versions; `retained_sizes()` and `retained_bounds()` (A4b-A) additionally report snapshots, snapshot nodes, parent
 lookups, snapshot events, retained matches and tombstones.
 
@@ -946,6 +956,27 @@ The overhead is accepted provisionally for A4b-A. It is the price of a graph-fre
 between the stored body and the snapshot is to be reconsidered in A4b-B. Any reduction must never compromise snapshot
 isolation, evidence fidelity or admission-time validation.
 
+### Match consistency and event identity (A4b-B prerequisites)
+Two checks stand between the engine and anything that will merge or repeat its detections (Omar's review of #23).
+* **One event id, one content.** `events_agree(a, b)` is true only for the same object or for events that are equal *and*
+  publish to the same JSON (plain `==` treats `1`, `1.0` and `True` alike). An `EngineMatch`/`SuppressedMatch` that binds one event
+  id twice with different content is refused at construction; the builder also refuses a bound event that differs from
+  the graph's copy of the same id. Identical copies are deduplicated, different ones are never substituted.
+* **Internal consistency.** `check_match_consistency(match)` raises `ValueError` when a match contradicts its bound
+  events, its rule or itself: bindings and event types follow the rule's steps (`hit_001..hit_N` for a threshold), the OS fits,
+  `process_by_step` is the events' processes, `matched_at` is the latest bound time, `identity_inferred_event_ids` is exactly
+  the bound events whose `identity_resolution` is not native, the response target is the target step's process (and
+  absent when the rule has none), a threshold match counts one process and one group with `min_distinct <= distinct values <=
+  distinct_count`, and the ancestry flags do not contradict each other. `SuppressedMatch.match`, when given, must pass it;
+  `IncidentBuilder` runs it on every match it consumes and additionally cross-checks the graph facts it can read
+  (placeholder lists and the root's parent flags).
+* **What this does not prove.** It is structural. That the root is a real ancestor of the bound processes, that a sequence's
+  order, lineage and window held, and that a threshold's count was true all need the original graph or the engine's state and
+  are not re-derived. `EngineMatch` itself stays a permissive data object (tests and tools build partial ones); the engine builds its
+  repeats without the O(bindings) check (a threshold storm creates one per event) and consumers run it when they rely on the metadata.
+A malformed match that A4a accepted or classified differently is now refused with `matches_unrepresentable` (non-strict) or
+`IncidentBuilderError` (strict); nothing is retained and `process()` stays all-or-nothing.
+
 ### Known limitations of A4a
 * **No process is treated as known to have no parent.** Neither the contract nor the Linux adapter has a field that
   says so, and the meaning of parent PID 0 from a sensor is not established. A root without a parent identity is
@@ -962,12 +993,10 @@ isolation, evidence fidelity or admission-time validation.
 * A match whose document cannot be published faithfully is refused, not repaired, and its detection is lost to the
   pipeline (see Integration boundaries).
 * An incident whose build fails at every `flush()` (not expected after admission) keeps its capacity slot.
-* Every fresh match is its own incident: two rules under one root, or a re-detection, give separate incidents (A4b).
-* `SuppressedMatch` evidence is not added anywhere: strict mode refuses the result, non-strict mode counts
-  `repeats_unsupported`. Orphan repeats are unresolved (A4b). The engine now attaches the complete `EngineMatch` of the
-  repeat as `SuppressedMatch.match` (counting process, `distinct_count`, response target, placeholders; it must
-  describe the same detection as the outer fields). The builder does not read it yet.
-* Nothing is added after the match: later children, exits and connections of the process set are not attached (A4b).
+* (A4a, replaced by A4b-B) Every fresh match was its own incident and a `SuppressedMatch` was refused or counted
+  `repeats_unsupported`; see [Aggregation](#aggregation-a4b-b) for the current behaviour.
+* Nothing is added after the match except what a detection carries: later children, exits and connections of the
+  process set are not attached (A4b-C).
 * No persistence, outbox, delivery or restart handling (A5), no response gate (A6).
 * The NX-LIN-001 incident fixture (`contracts/fixtures/incident_linux_l1.json`) does not follow from the events it
   embeds: its root's parent is never observed (the builder reports `PARENT_NOT_OBSERVED`, the fixture has no gap) and
@@ -976,3 +1005,197 @@ isolation, evidence fidelity or admission-time validation.
 * If the graph loses a bound process's node between its start and the match (for example PID reuse plus retention),
   the builder shows the node the graph has now, which may be a placeholder, while the real start stays as matched
   evidence.
+
+## Aggregation (A4b-B)
+Three identities are kept apart: **grouping** (the root process: one open incident per root and generation),
+**detection** (rule, trigger, bindings: one `rule_match` each) and **suppression** (the engine's key: `(rule, root)` for
+single and sequence rules, `(rule, counting process)` for threshold rules; `engine.suppression_key(match)`).
+
+| Input | What happens |
+| --- | --- |
+| Fresh match, root has an open incident (`matched_at < close_at`) | merged as one more `rule_match` (`merges_fresh`); severity = max, title of the first match of the top severity, techniques unioned, `detected_at_utc` = earliest, `close_at` = latest hit + its window; an identical detection is a no-op (`matches_duplicate`) |
+| Fresh match, no open incident | new incident, `related_incident_ids` = the root's previous incident (one id, fixed at creation; retained or remembered tombstone) |
+| Merge would exceed `max_rule_matches` (default 16), 50 protected processes or 200 bound events | **rollover**: a new related incident (`merges_overflowed`); required data is never truncated; the predecessor becomes **sticky-closing** (its next version is closed, its content is not rewritten, never reopened; its suppression keys can no longer extend its window, a valid late repeat can still add context as another closed version); a refused rollover changes nothing |
+| Repeat whose suppression key an open incident owns | its bound events join as `context` (no `rule_match`; an already-bound event stays `matched`), `close_at` extends (not when closing); `repeats_merged` / `repeats_duplicate` |
+| Repeat with no such owner (released, refused, dropped, past its window) | **orphan**: promoted on its own `EngineMatch` metadata (consistent, complete) as a detection, with an `OTHER` gap; refused like any unrepresentable match otherwise (`repeats_orphaned`, `orphans_promoted`) |
+| Addition for an incident that is already closing (event time before `close_at`) | another **closed** version (`late_additions`); closure is sticky; released only when the last closed version is acknowledged and nothing newer is pending (a rollover-closed one also waits until its own window is due) |
+| Repeat without `SuppressedMatch.match` | cannot be checked or merged: strict raises, non-strict counts `repeats_unsupported` |
+
+* **Revalidation at consumption.** The engine's own repeats skip the structural check, so the builder runs, for every repeat:
+  `check_suppressed_consistency` (outer and inner detection agree, `check_match_consistency`), endpoint and OS identity,
+  the graph facts (placeholders, root parent flags), event identity against the retained evidence (`events_agree`), and for
+  every event the repeat adds: publication as observed and `host_event.schema.json`. A merge of a fresh match or an orphan gets
+  the full admission build (`_preflight`). A repeat is merged **without** a full rebuild; the body is rebuilt from the
+  snapshot once per frozen version, which is why an unpublishable event must be (and is) refused at admission.
+  Structural validation does not prove that the engine's detection was correct.
+* **Threshold counting capacity.** `check_match_consistency(match, limits)` and `check_suppressed_consistency(repeat, limits)` take
+  the engine's configured `EngineLimits`; the builder passes `engine.limits` for fresh matches, repeats and orphans. With limits a
+  threshold match is refused when `distinct_count` exceeds `max_values_per_key`, when it binds more than `max_threshold_bindings`
+  hits, or when `distinct_count` exceeds the distinct values its hits show without a legitimate cause: the only cause is a cut at
+  `max_threshold_bindings` (exactly that many hits bound, all but the trigger distinct values). A truncated match is therefore
+  valid, and a counted value without a retained witness is not an error as such. Without limits (public construction of a
+  `SuppressedMatch`) only the engine-independent checks run. This does not prove the engine's historical counting state.
+* **Evidence.** One pool per incident keyed by event id; a contradiction is refused, copies are kept verbatim. Over 200 events
+  context is dropped by class (matched never; lifecycle of the root and bound processes; lifecycle of other processes;
+  activity) then by arrival; over 50 processes the non-protected ones go, with their events. After a merge the truncation
+  gaps state the cap, not a count (a count is only a lower bound then). `context_truncated` / `context_rejected` count what was dropped.
+  Context overflow alone never starts a continuation.
+* **Response.** `local_response` never claims an outcome. One distinct (action, target): named as before. Several distinct targets:
+  **no target is named**, the candidates are listed, and `response_candidates(incident_id)` returns them. A merge never
+  retargets, and a published target is withdrawn rather than replaced. The response gate (A6) must fail closed on an ambiguous
+  target and must not use an incident's first target as authority.
+* **Optional suppression recorder** (`IncidentLimits.max_suppression_records`, default 0 = off, no state, no I/O): one
+  `SuppressionOccurrence` per suppression handled, with a structured full SHA-256 `occurrence_id`, the rule id and version,
+  endpoint and OS, root, counting process (threshold rules), trigger, matched time, the step bindings and ONE SHA-256 digest
+  per bound event (`recorder.event_digest`, over the event's published representation; no event is copied), the
+  disposition, and the first frozen version at or after handling. `evidence` says what THAT exact frozen version holds,
+  compared by content: `complete` only when every bound event is in it with the recorded digest, otherwise `partial` or
+  `none`; it stays `None` until a version is frozen. A later version is never assumed to keep the context, an existing
+  frozen version is used when nothing new has to be published, and no version is ever created or changed for the recorder.
+  `already_represented` refers to the incident snapshot at handling time (including what earlier items of the same
+  `process()` call staged), not to any publication; it is `null` without an incident and for `promoted`.
+  Size `max_suppression_records` to the repeats expected between two `flush()` + `ack()` rounds: a record waiting for its
+  version cannot be drained, so a small buffer loses (and counts) the oldest. A `drain_suppression_records()` that raises
+  has lost an unknown number of records (the writer must mark the file incomplete). Rejection reasons and ERROR logs name
+  the error type and code point, never incident content. `drain_suppression_records()`
+  returns the final records; `pending_suppression_records()` counts those still waiting for a version (counted, never
+  emitted, at shutdown); `occurrence.to_record(recorder.producer_metadata())` is the JSON-ready dictionary (the lab writer owns
+  the file, the summary line and all I/O). Limits: the buffer (`max_suppression_records`), at most the engine's binding limit
+  per record, 1024 characters per identifier (`recorder.MAX_RECORD_TEXT`; never truncated); an occurrence that cannot be kept
+  faithfully is counted in `suppression_records_lost` (of which `suppression_records_unrecordable`), as is every record the full
+  buffer discards. A refused strict call is outside recording scope (it is rolled back as a whole; the retry is recorded).
+  Deduplication is bounded by the buffer: reprocessing beyond it may legitimately produce another record with the same id and
+  different observed content (the reader treats conflicting duplicates as an error: fail closed in format 1.0). Digests of the
+  frozen evidence are kept (at most 200 per retained incident) only while recording is on; the cost per freeze is one
+  canonical dump of each evidence event (not measured). The canonical form is NOT the publication canonicalizer.
+* **Bounds.** `max_incidents`, `max_rule_matches` (per incident), 50 processes, 200 events, one remembered predecessor id; indexes
+  (`root -> incident`, `suppression key -> incident`, `root -> released incident`) are bounded by those and `remembered_ids`;
+  see `retained_sizes()` / `retained_bounds()`.
+* **`max_rule_matches = 16` (provisional).** Chosen as a bound, not derived from measurement: it keeps the per-incident metadata
+  that grows with each detection (rule matches, response candidates, suppression keys, the `rule_matches` list a reader must
+  review) small and fixed. Evidence is capped at 200 events regardless, so it is not what keeps the document size bounded. A
+  further detection rolls over into a related incident. To be revisited with lab data.
+* **Resource measurements (workload measurements, not bounds).** Processing one repeat cost about 0.55-1.1 ms in the measured storms
+  (300 and 3000 events of one threshold key); the A4b-A baseline measured about 8 microseconds but did not aggregate, so the figures are not comparable
+  work. A saturated incident (200 events) retained about 566 KiB including the test pipe, and a 199 KB document took about 80 ms to
+  flush. Whole-agent resource and throughput validation remains an A8 requirement.
+* **Event-schema cache.** Each event a repeat adds is checked against `host_event.schema.json`; each builder remembers the
+  SHA-256 digest (32 bytes, no event content) of events that passed, at most 2048 digests (about 0.2 MiB with dictionary overhead:
+  now a byte-bounded structure); a failure is never cached and an event with different content has a different digest.
+  The validation itself is unchanged and exact up to SHA-256 collision resistance. Reported by `retained_sizes()["schema_cache"]`.
+* **Generations (PR #25 follow-up).** One generation per root accepts fresh matches (the newest, `_by_root`). A rollover marks its
+  predecessor `superseded`; only the newest generation can later be the predecessor named in `related_incident_ids`, so
+  acknowledging an older generation after a newer one never regresses the link, and a forgotten newer generation (tombstone
+  evicted) is not replaced by an older one: the new incident then names none. A repeat's bound events must also be the events the
+  graph holds (`events_agree`), and a process a repeat adds must be publishable, both checked at admission.
+* **Behaviour that replaced A4a:** a strict result with a `SuppressedMatch` is no longer refused; two matches of one root are one incident;
+  a duplicate detection is a no-op. Everything else (single-match documents, refusals of malformed matches, atomicity, frozen versions)
+  is unchanged and checked by differential against the A4b-A baseline.
+* **Limits.** A repeat adds its own bound events only (no neighbourhood of non-detection events: A4b-C). After a restart the indexes and tombstones are empty
+  (an orphan repeat then has no predecessor link). Since the rollover closes the predecessor, only the newest incident of a root is open; a closed predecessor is retained until its original window is due and repeats follow their key's owner. A fresh detection older than the predecessor still joins the newest generation (no lower time bound; the successor's `detected_at_utc` can precede the predecessor's). A promoted orphan's root is checked against the graph (`root_consistency`): a contradicted root is refused, an unverifiable one is promoted with an `OTHER` gap, none is re-rooted.
+
+## Durable publication and delivery (A5-1)
+`store.py` (`IncidentStore`), `publisher.py` (`Publisher`) and `transport.py` (`Deliverer`). Import them from their modules; they
+are not re-exported by the package. No new dependency (`httpx` was already declared). **Nothing here has run against a live
+server, a real sensor or the PostgreSQL gateway; no test is Gate G1 evidence.**
+
+```python
+store = IncidentStore.open(path, StoreLimits(), endpoint_id="linux-vm-01", export_dir=None)   # exclusive; raises, never starts without a store
+pipe_builder = IncidentBuilder(engine, os="linux", id_factory=store.new_incident_id)           # 128-bit ids, checked against retained rows
+publisher = Publisher(pipe_builder, store)      # the ONLY caller of builder.ack(); publish() never raises for StoreFull/StoreError
+deliverer = Deliverer(store, httpx.Client(verify=...), "https://nexus-server:8443/api/v1", token)   # base URL as in NEXUS_SERVER_URL
+# loop: builder.process(...) ... ; publisher.publish() ; deliverer.tick() ; store.prune() every few minutes
+```
+
+**The durable boundary.** `builder.flush()` -> `store.persist(batch)` (one transaction, returns after `COMMIT`) -> `builder.ack(each)`.
+`ack` means "these exact bytes are durably recorded by a store that will deliver them", not "the server has them". Any failure
+(a limit, I/O, an exception after the `COMMIT` statement) means no ack: the builder returns the same frozen version at the next
+`flush()` and the re-submission is a no-op if the first `COMMIT` did succeed. If a batch is refused by a limit or a conflict, each
+version is judged on its own, so one version that can never fit does not hold back the others (it stays pending in the builder and
+is counted as `refused`).
+
+**Storage.** One SQLite file (`application_id` `0x4E585331`, `user_version` 1, WAL, `synchronous=FULL`, `locking_mode=EXCLUSIVE`) plus
+`<path>.lock`; exactly one agent owns it (a second `open` raises `StoreLocked`; external `sqlite3` readers are blocked while the
+agent runs, use `export_versions`). Every frozen version is its own **immutable** row `(incident_id, version)` with its exact bytes
+and sha256; a trigger refuses `UPDATE` of those columns, a different document for an existing key raises `ImmutableViolation`.
+There is no coalescing and no pending TTL. Bytes are sent and exported verbatim. Row states: `pending`, `delivered`, `rejected`,
+`quarantined`, `corrupt`.
+
+**Limits are logical.** `StoreLimits` (defaults are initial, **not measured**): `max_rows=2000`, `max_pending_rows=500`,
+`max_logical_bytes=256 MiB`, `max_pending_bytes=64 MiB`, `max_document_bytes=2 MiB`, `keep_delivered_s=24 h`, `keep_rejected_rows=200`.
+Logical bytes are the sum of the documents' lengths. The database, `-wal` and free pages can be larger; `stats().physical_bytes` is a
+gauge, **not a bound**. Only delivered rows past `keep_delivered_s` (oldest first), then rejected rows beyond the newest
+`keep_rejected_rows`, are pruned, and only as many as a refused batch needs (`prune()` removes all that are allowed, for a timer).
+**`pending`, `quarantined` and `corrupt` rows are never pruned, and neither is a row whose `persist` has not been resolved**: `persist`
+remembers the keys of every committed (or possibly committed) batch until the caller says `resolve(batch)` (the `Publisher` does,
+after its acks), and a batch's own keys are never pruned to make room for the batch. When nothing can be freed `persist` raises
+`StoreFull` (nothing written, counted in `store_refused`) and the builder keeps its pending version. A caller that uses `persist`
+without `Publisher` must call `resolve` too.
+
+**Delivery.** `POST <base>/incidents`, the stored bytes, `Authorization: Bearer`, redirects never followed, connect timeout 3 s and
+read timeout 10 s. FIFO per incident: only the lowest `pending` version of an incident is due, so a transiently failing version
+blocks its later versions (and nobody else's); a `rejected` or `quarantined` one does not. A version is `delivered` only after a 200
+that names the same `incident_id` and `incident_version`; **`stale` and `duplicate` complete the protocol and prove nothing about what
+the server stores** (it keeps only the latest version and does not compare content). Delivery is at-least-once, never exactly-once.
+
+| Answer | Action |
+|---|---|
+| 200 naming this id and version | `delivered` (`stored`/`duplicate`/`stale`, `stale` counted as `acked_stale`) |
+| 200 of another shape or another id/version | transient `bad_body` (backoff, not a 5xx) |
+| 400 and other 4xx except 408/425/429 | permanent `rejected`, bytes kept, code `http_400:<12 hex of sha256(body)>` / `http_4xx`; others go on |
+| 401, 403, TLS verification failure | global pause 60 s; no attempt consumed (configuration, not the row) |
+| 408/425/429 | transient; `Retry-After` honoured up to 60 s |
+| 5xx | transient; counts toward the row's poison streak |
+| timeout, connection or DNS error | transient; the rest of the tick is skipped; no streak change |
+| 1xx/3xx/other 2xx | transient `http_<status>` |
+
+Backoff per row: 1 s doubling to 60 s with full jitter. **Outage versus poison row:** a row is quarantined only when it has 30
+consecutive 5xx answers AND at least 3 other rows were delivered since that streak began; a whole-server outage has no witness, so
+valid rows are never quarantined however long it lasts. A lone failing row stays `pending`, is counted as `suspect_rows` and blocks
+its own incident's later versions (the accepted cost of not guessing). Quarantined rows keep their bytes; `requeue()` (or
+`open(..., requeue_quarantined=True)`) returns them to `pending`. `last_code` and every log field come from a fixed vocabulary
+(`http_<status>`, `timeout`, `connect_error`, `dns_error`, `tls_error`, `bad_body`): no exception text, URL, response body, token or incident
+content is stored or logged.
+
+**Opening a store.** Only confirmed corruption (`SQLITE_CORRUPT`/`SQLITE_NOTADB`, or `quick_check` failing) moves a store aside, and
+only with `on_corrupt="quarantine"` (the default). Permission, busy, I/O, a read-only file system, a foreign `application_id`, another
+endpoint, a newer `user_version` and a `-wal` without its database all **refuse** and leave every byte where it is; nothing creates an
+empty replacement. The quarantine is crash-safe: a marker file `<path>.quarantine` naming the target set is written first, sidecars
+(`-wal`, `-shm`, `-journal`) are moved before the main file to `<path>.corrupt-<utc>[-wal|...]`, and every `open` completes a pending
+marker before it looks at anything else (so a crash between two renames can never leave a new database beside an old WAL). If a rename
+fails the open raises and the marker stays. When a non-empty `-wal` exists, the file triple is first copied to `<path>.preopen-<utc>/`
+(SQLite may replay and discard it); the copy is removed after a successful open and kept otherwise (also after a quarantine: SQLite itself
+drops an invalid WAL when it closes, the copy is then the only record of it). Quarantined sets and preopen copies are never deleted
+automatically. Files are created `0600` on POSIX; on Windows the per-user data directory ACL applies.
+
+**Evaluation export (M7 revision 3).** The server keeps only the latest version of an incident, so historical bytes exist only here.
+`export_versions(dest_dir, incident_ids=None, states=None)` writes each version's exact bytes to `<urlquoted incident_id>.v<version>.json`
+(temp file, fsync, rename; never overwrites a different file) and appends `{incident_id, version, sha256, state, server_status,
+persisted_utc}` to `manifest.jsonl` (idempotent; a changed state adds a line; the latest line for a key wins). With `export_dir` set at
+`open`, a delivered or rejected row is exported before it is pruned and is kept if the export fails (`export_failed`, which can end in
+`StoreFull`). Without it, only the retention window protects history: **M7 can then evaluate only versions still retained.** The lab runner
+for recorder evaluation must set `export_dir` and export before the agent exits, **and only after the final `flush()` and
+`publish()`**: a version still inside the builder is not in the store, so it cannot be exported. It must treat an
+`ExportReport` with `failed > 0` or `corrupt > 0` as an **incomplete evidence set**, not a partial success. Without `export_dir`,
+rejected rows pruned beyond `keep_rejected_rows` are gone for good (counted in `rejected_pruned`). **Locking:** `export_versions`
+holds the store lock while it writes files, and `persist` can export inside its own lock when it has to prune to make room; the
+number of rows is bounded (`max_rows`, 2000 by default), but a long export blocks the deliverer and the publisher for its duration.
+
+**Restart.** Recoverable: persisted versions and their delivery state. **Not recoverable:** events never seen by a frozen version, the
+process graph, rule-engine and suppression state, builder state (open incidents are not continued; the last persisted version of an
+interrupted incident is delivered with its `open` status and nothing closes it), versions frozen but never committed.
+
+**Test.**
+```powershell
+pytest endpoint-core/tests/test_store_a5.py endpoint-core/tests/test_publisher_a5.py endpoint-core/tests/test_delivery_a5.py
+```
+* *Harness U:* temp SQLite and `httpx.MockTransport` (no network); fault injection (a TEMP trigger, a connection proxy, a driver error
+  code) is **synthetic**, standing in for I/O errors a test host cannot produce.
+* *Harness S:* a loopback stdlib `http.server` stub with scripted 5xx, abrupt close and a slow response (real sockets, no outside network).
+* *Harness M:* `tools/mock_server.py` behind a Starlette `TestClient` (it validates incidents against `incident.schema.json`; CI installs
+  `fastapi`). *Run against the mock server by hand:* `python tools/mock_server.py --port 8000`, then
+  `Deliverer(store, httpx.Client(), "http://127.0.0.1:8000/api/v1", "devtoken")`.
+* Not covered: a real server or PostgreSQL (A5-2, T11), heartbeat and clock offset (A5-2, T12), TLS/auth configuration (A5-2, T13), the
+  end-to-end correlation path (A5-2, T14), physical file-size guarantees, real network faults, live sensors, Windows file-lock behaviour
+  beyond what runs on the developer's host. **CI runs on Linux only, so the Windows `msvcrt` lock path is not exercised by CI**
+  (it has run only on the developer's Windows host), and the Linux `flock` path has run only in CI. The agent loop that wires these blocks to an adapter is A8.

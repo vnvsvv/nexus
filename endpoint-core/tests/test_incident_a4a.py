@@ -294,7 +294,8 @@ def test_threshold_capacity_with_default_limits_stays_far_below_the_contract(shi
     assert largest == pipe.engine.limits.max_values_per_key == 32       # in order, the trigger is its value's witness
     assert largest <= pipe.engine.limits.max_values_per_key + 1 < MAX_EVIDENCE
     assert "EVIDENCE_TRUNCATED" not in gap_codes(doc)
-    assert pipe.builder.stats().repeats_unsupported == 45     # the 16th..60th ports are repeats (A4b)
+    # A4b-B: the 16th..60th ports are repeats; they are merged as context instead of being refused (A4a: unsupported)
+    assert (pipe.builder.stats().repeats_unsupported, pipe.builder.stats().repeats_merged) == (0, 45)
 
 
 def test_engine_side_threshold_truncation_of_a_fresh_match_is_reported(shipped):
@@ -316,13 +317,16 @@ def test_engine_side_threshold_truncation_of_a_fresh_match_is_reported(shipped):
     documents = [p.to_dict() for p in pipe.builder.flush()]
     for doc in documents:
         check(doc)
-    assert ["EVIDENCE_TRUNCATED" in gap_codes(doc) for doc in documents] == [False, False, True]
-    (gap,) = [g for g in documents[2]["gaps"] if g["code"] == "EVIDENCE_TRUNCATED"]
+    # A4b-B: the third detection has root a, like the first, so it is a second rule match of a's incident (A4a: a third
+    # incident); b has its own root and its own incident.
+    assert [len(doc["rule_matches"]) for doc in documents] == [2, 1]
+    assert ["EVIDENCE_TRUNCATED" in gap_codes(doc) for doc in documents] == [True, False]
+    (gap,) = [g for g in documents[0]["gaps"] if g["code"] == "EVIDENCE_TRUNCATED"]
     assert gap["related"] == ["NX-LIN-002"]
     assert gap["message"].startswith("6 of the 22 counted values of network.dst_port have no witness")
-    assert len([e for e in documents[2]["evidence"] if e["role"] == "matched"]) == 16
+    assert len([e for e in documents[0]["evidence"] if e["role"] == "matched"]) == 22    # the union: ports 1000..1014 (first match) and 1006..1021 (third, capped at 16)
     assert pipe.builder.stats().threshold_values_unwitnessed == 1
-    assert documents[2]["confidence"] == "high"              # the threshold is still proven
+    assert documents[0]["confidence"] == "high"              # the threshold is still proven
 
 
 def lost_suppression_pipe(shipped, cap: int) -> Pipe:
@@ -345,8 +349,9 @@ def test_exactly_reaching_the_binding_cap_is_not_reported_as_truncation(shipped)
     third = pipe.matches()[-1]
     assert (len(third.bindings), third.distinct_count) == (16, 16)
     assert pipe.engine.stats().threshold_bindings_truncated == 0
-    doc = pipe.builder.flush()[-1].to_dict()
+    doc = next(d for d in (p.to_dict() for p in pipe.builder.flush()) if d["root_process_instance_id"].endswith(":a"))      # A4b-B: the third detection (root a) is a second rule match of a's incident
     check(doc)
+    assert len(doc["rule_matches"]) == 2
     assert "EVIDENCE_TRUNCATED" not in gap_codes(doc)
     assert pipe.builder.stats().threshold_values_unwitnessed == 0
 
@@ -365,8 +370,9 @@ def test_a_redundant_trigger_witness_is_not_a_missing_value(shipped):
         assert (len(third.bindings), third.distinct_count) == (bound, 16), cap
         assert third.trigger_event_id == late.event_id
         assert pipe.engine.stats().threshold_bindings_truncated == truncations, cap
-        doc = pipe.builder.flush()[-1].to_dict()
+        doc = next(d for d in (p.to_dict() for p in pipe.builder.flush()) if d["root_process_instance_id"].endswith(":a"))      # A4b-B: merged into a's incident
         check(doc)
+        assert len(doc["rule_matches"]) == 2
         assert "EVIDENCE_TRUNCATED" not in gap_codes(doc), cap
         ports = [e["event"]["network"]["dst_port"] for e in doc["evidence"] if e["role"] == "matched"]
         assert len(set(ports)) == 16
@@ -685,18 +691,18 @@ def test_one_bad_match_in_a_result_commits_nothing_in_strict_mode(shipped):
     check(lenient.flush()[0].to_dict())
 
 
-def test_suppressed_match_is_refused_in_strict_mode_and_counted_otherwise(shipped):
-    strict = Pipe(shipped)
-    with pytest.raises(IncidentBuilderError, match="A4b"):
-        strict.feed(lin("process_start", "scan", 0, binary=PY), *scan(1, 16))
-    assert len(strict.builder.incident_ids()) == 1               # the 15th port's incident; the 16th was refused
-    assert strict.builder.stats().repeats_unsupported == 0
-
-    lenient = Pipe(shipped, strict=False)
-    lenient.feed(lin("process_start", "scan", 0, binary=PY), *scan(1, 18))
-    assert lenient.builder.stats().repeats_unsupported == 3
-    (pending,) = lenient.builder.flush()
-    assert len([e for e in pending.to_dict()["evidence"] if e["role"] == "matched"]) == 15   # repeats add nothing
+def test_suppressed_match_is_merged_as_context_in_both_modes(shipped):
+    """A4a refused a repeat (strict) or counted it unsupported; A4b-B adds its evidence to the incident as context."""
+    for strict in (True, False):
+        pipe = Pipe(shipped, strict=strict)
+        pipe.feed(lin("process_start", "scan", 0, binary=PY), *scan(1, 18))
+        stats = pipe.builder.stats()
+        assert (stats.repeats_unsupported, stats.repeats_merged, stats.incidents_created) == (0, 3, 1)
+        (pending,) = pipe.builder.flush()
+        doc = pending.to_dict()
+        check(doc)
+        assert len([e for e in doc["evidence"] if e["role"] == "matched"]) == 15      # a repeat binds nothing
+        assert len(doc["rule_matches"]) == 1 and len(doc["evidence"]) == 19      # 15 + 3 repeat events + the start
 
 
 def two_match_result(pipe: Pipe) -> tuple[HostEvent, EngineResult]:

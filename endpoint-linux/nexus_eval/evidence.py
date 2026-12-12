@@ -7,7 +7,8 @@ from functools import cache, partial
 from ipaddress import ip_address
 from pathlib import Path
 
-from nexus_endpoint_core.rules import Lineage, Predicate, Step, load_rules
+from nexus_endpoint_core.predicates import evaluate_predicate
+from nexus_endpoint_core.rules import Lineage, Predicate, Rule, Step, load_rules
 
 from nexus_contracts import (
     EvidenceItem,
@@ -18,8 +19,9 @@ from nexus_contracts import (
     ProcessNode,
     Relationship,
 )
+from nexus_contracts.models import RuleMatch
 
-from .inputs import InputError, InputIO, address, utc
+from .inputs import SINGLE_PROCESS_SCENARIOS, InputError, InputIO, address, utc
 
 NETWORK_FIELDS = ("protocol", "direction", "src_ip", "src_port", "dst_ip", "dst_port")
 IDENTITY_GAP = "IDENTITY_INFERRED"
@@ -75,21 +77,26 @@ RULE_DIRECTORY = Path(__file__).resolve().parents[2] / "contracts/rules"
 
 
 @cache
-def _rule_steps(directory: Path) -> dict[tuple[str, str], dict[str, Step]]:
+def _rules(directory: Path) -> dict[tuple[str, str], Rule]:
     try:
         rules = load_rules(directory, strict=True)
     except OSError as exc:
         raise InputIO(f"RULE_METADATA_UNAVAILABLE: {directory}: {exc}") from exc
     except ValueError as exc:
         raise InputError(f"RULE_METADATA_INVALID: {directory}: {exc}") from exc
-    return {
-        (rule.id, rule.version): {step.name: step for step in rule.steps}
-        for rule in rules
-    }
+    return {(rule.id, rule.version): rule for rule in rules}
+
+
+def canonical_rules() -> dict[tuple[str, str], Rule]:
+    """(rule_id, rule_version) -> the canonical rule of contracts/rules."""
+    return _rules(RULE_DIRECTORY)
 
 
 def rule_steps() -> dict[tuple[str, str], dict[str, Step]]:
-    return _rule_steps(RULE_DIRECTORY)
+    return {
+        key: {step.name: step for step in rule.steps}
+        for key, rule in _rules(RULE_DIRECTORY).items()
+    }
 
 
 def check_predicate(predicate: Predicate, event: HostEvent) -> bool | None:
@@ -453,6 +460,97 @@ class Evidence:
         ):
             return item.event
         return None
+
+    def single_process_witnesses(self, match: RuleMatch) -> tuple[list[HostEvent], str]:
+        """Check the published L2 sequence or L3 witness set, without replaying detections."""
+        rule = _rules(RULE_DIRECTORY).get((match.rule_id, match.rule_version))
+        if rule is None or self.incident.os != "linux" or "linux" not in rule.os:
+            return [], "Canonical Linux rule metadata unavailable."
+        threshold = rule.threshold
+        if match.rule_id == SINGLE_PROCESS_SCENARIOS["L3"]:
+            if (
+                rule.kind != "threshold"
+                or threshold is None
+                or threshold.scope.kind != "process"
+                or threshold.event_type != "network_connect"
+                or threshold.group_by != "network.dst_ip"
+                or threshold.distinct_field != "network.dst_port"
+                or any(pred.op == "regex" for pred in threshold.where)
+            ):
+                return [], "This threshold witness format is unsupported."
+            bindings = list(match.bindings.values())
+            expected = [(threshold.event_type, threshold.where)] * len(bindings)
+            window = threshold.window_seconds
+        else:
+            start, connect = rule.steps if len(rule.steps) == 2 else (None, None)
+            if (
+                rule.kind != "sequence"
+                or not rule.ordered
+                or start is None
+                or connect is None
+                or start.event_type != "process_start"
+                or start.lineage is not None
+                or connect.event_type != "network_connect"
+                or connect.lineage is None
+                or connect.lineage.relation != "same"
+                or connect.lineage.of != start.name
+                or rule.window_seconds is None
+                or any(pred.op == "regex" for step in rule.steps for pred in step.where)
+            ):
+                return [], "This single-process sequence format is unsupported."
+            if set(match.bindings) != {start.name, connect.name}:
+                return (
+                    [],
+                    "The declared sequence bindings are incomplete or unexpected.",
+                )
+            bindings = [match.bindings[step.name] for step in rule.steps]
+            expected = [(step.event_type, step.where) for step in rule.steps]
+            window = rule.window_seconds
+        if not bindings or len(set(bindings)) != len(bindings):
+            return [], "Witness bindings must reference distinct evidence IDs."
+        witnesses: list[HostEvent] = []
+        for ref, (kind, predicates) in zip(bindings, expected, strict=True):
+            event = self.event(ref)
+            if event is None or self.items[ref].role != "matched":
+                return [], "A witness reference lacks usable matched evidence."
+            if event.event_type != kind or not all(
+                evaluate_predicate(pred, event) for pred in predicates
+            ):
+                return (
+                    [],
+                    "A witness contradicts the declared event type or predicates.",
+                )
+            if not self.within_process_lifetime(
+                event.process_instance_id, utc(event.timestamp_utc)
+            ):
+                return [], "A witness falls outside its process lifetime."
+            witnesses.append(event)
+        moments = [utc(event.timestamp_utc) for event in witnesses]
+        if len({event.process_instance_id for event in witnesses}) != 1:
+            return [], "Witnesses do not identify one process instance."
+        if (
+            max(moments) != utc(match.matched_at_utc)
+            or max(moments) - min(moments) > timedelta(seconds=window)
+            or (threshold is None and moments != sorted(moments))
+        ):
+            return (
+                [],
+                "Witness timing disagrees with the rule window, order, or match time.",
+            )
+        if threshold is not None:
+            networks = [event.network for event in witnesses]
+            if any(network is None for network in networks):
+                return [], "A threshold witness is missing its network observation."
+            groups = {normalized_ip(network.dst_ip) for network in networks if network}
+            ports = {network.dst_port for network in networks if network}
+            if len(groups) != 1 or groups & {None, "0.0.0.0", "::"}:
+                return [], "Threshold witnesses do not establish one destination group."
+            if 0 in ports or len(ports) < threshold.min_distinct:
+                return (
+                    [],
+                    "Threshold witnesses do not establish enough distinct destination ports.",
+                )
+        return witnesses, "Published witnesses meet the declared rule conditions."
 
     def definitive_ancestry(self, event: HostEvent) -> bool:
         """Combine event attribution with the incident's process identity."""
@@ -1001,16 +1099,32 @@ class Evidence:
                 )
         matched_path: set[str] = set()
         required_lineage_unproven = False
+        witness_checks = []
         for index, rule in enumerate(incident.rule_matches):
             location = f"rule_matches/{index}/bindings"
             types = rule_steps().get((rule.rule_id, rule.rule_version))
-            if not types:
+            is_threshold = rule.rule_id == SINGLE_PROCESS_SCENARIOS["L3"]
+            if rule.rule_id in SINGLE_PROCESS_SCENARIOS.values():
+                witnesses, detail = self.single_process_witnesses(rule)
+                witness_checks.append(
+                    {
+                        "rule_match_index": index,
+                        "rule_id": rule.rule_id,
+                        "rule_version": rule.rule_version,
+                        "status": "VERIFIED" if witnesses else "UNVERIFIED",
+                        "detail": detail,
+                    }
+                )
+                if not witnesses:
+                    self.add("RULE_WITNESSES_UNVERIFIED", location, detail)
+                matched_path.update(event.process_instance_id for event in witnesses)
+            if not types and not is_threshold:
                 self.add(
                     "RULE_STEP_UNVERIFIABLE",
                     location,
                     "No sequence-step metadata available for this rule version.",
                 )
-            else:
+            elif types:
                 for missing in sorted(types.keys() - rule.bindings.keys()):
                     self.add(
                         "MISSING_RULE_BINDING",
@@ -1173,6 +1287,7 @@ class Evidence:
             "status": "ISSUES_FOUND" if self.findings else "PASS",
             "replayed_evidence_ids": sorted(self.replayed_evidence_ids),
             "full_rule_match_verification": "UNVERIFIED",
+            **({"published_rule_witnesses": witness_checks} if witness_checks else {}),
             "relationships_audited": len(incident.relationships),
             "relationships_with_valid_references": valid_edge_refs,
             "passed_relationship_indices": passed_edges,

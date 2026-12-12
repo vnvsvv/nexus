@@ -42,6 +42,66 @@ when available.
 The bounds bracket the observations. The Tetragon evidence supplies the
 kernel event timestamps for the incident.
 
+## L2 and L3
+
+L2 makes three bounded connections to the dedicated lab receiver on port
+9000, with five seconds between attempt starts under normal scheduling.
+L3 makes one bounded attempt per planned receiver port. It uses the fixed
+30-port lab workload and a nominal 200 ms cadence. Timeout and scheduling
+delays can make the run longer than the gateway evaluation target.
+
+The writers require an explicit `--isolated-lab` confirmation and bind
+to the Linux lab VM source address. They accept no host or port overrides.
+Run only on the approved isolated VMs after confirming the lab receiver
+and routing. The scripts send no application payload and perform no
+response action. The operator's flag and source bind cannot verify the
+physical network topology.
+
+The writers validate private manifests before publishing them in
+`/lab/manifests`. Plans, attempts, and observed sockets are separate.
+Refused, timed-out, and other unsuccessful operations are recorded as
+outcomes. A successful connection records the socket fields that the OS
+returned and omits missing fields. A socket setup failure stops the run
+before recording an attempt. A handled interrupt publishes a partial run.
+A process forcibly stopped before publication may leave no manifest. Live
+L2 termination measurements will need an independent launcher or observer
+that survives the process being measured.
+
+For a later approved L2 lab run, deploy an executable whose native
+process-start record shows `/lab/bin/beacon-sim` under `/lab/bin/`.
+Running `beacon_sim.py` through Python can exercise the workload but
+normally identifies the Python interpreter as the executable. The writer
+records `/proc/self/exe`, and the evaluator uses that observation to check
+identity. The executable build and sensor observation still need lab
+verification. The writers leave expected incident root unknown because
+Core can choose an ancestor of the workload.
+
+### Offline verification
+
+Run the offline tests from the repository root after installing the shared
+contracts, Core and test dependencies.
+
+```sh
+export PYTHONPATH=.:endpoint-linux:endpoint-core
+python -m pytest -q endpoint-linux/tests/test_m8_scenarios.py endpoint-linux/tests/test_eval_m8.py
+```
+
+The scenario tests replace the sockets and pacing with test doubles.
+The evaluator tests use synthetic events through the shared detection
+engine and A4a builder. The following test command retains example L2 and L3
+incident inputs, manifests, and Markdown/JSON output in a temporary directory.
+
+```sh
+m8_examples=$(mktemp -d)
+python -m pytest -q endpoint-linux/tests/test_eval_m8.py \
+  -k test_a4a_incident_is_associated --basetemp "$m8_examples"
+find "$m8_examples" -name report.md
+```
+
+The public CLI is described in the [evaluation README](../../endpoint-linux/nexus_eval/README.md).
+Gateway matching, measured stress and response timing, and later context
+appended by A4b require separate integration verification.
+
 ## W1 on the laptop (dev Sysmon profile)
 Only for adapter development; evaluation numbers still come from the lab VM. After the verification matrix in `lab/sysmon/README.md` has passed:
 1. Copy `w1_stage.ps1` to `C:\Lab\scenarios\` and put any harmless file in `C:\Lab\protected\`.
