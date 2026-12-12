@@ -6,6 +6,9 @@
     python -m server.manage set-password <username>
     python -m server.manage disable-analyst <username>
     python -m server.manage revoke-sessions <username>
+    python -m server.manage ti-import <source> <file>
+    python -m server.manage ti-refresh [--source <source>]
+    python -m server.manage ti-status
 
 gen-token prints the new token once on stdout (put it in the agent's .env as NEXUS_TOKEN)
 and stores only its sha256 in endpoints.token_hash. Running it again replaces the token.
@@ -13,6 +16,10 @@ and stores only its sha256 in endpoints.token_hash. Running it again replaces th
 Analyst commands (R3c, dashboard login) read the password with getpass (asked twice), or
 one line from stdin with --password-stdin. set-password and disable-analyst revoke every
 live session of that analyst; revoke-sessions only logs them out everywhere.
+
+TI commands (R7, server/ti.py): ti-import loads a feed file you copied by hand (isolated
+lab; .csv, .txt or the .zip export); ti-refresh downloads feeds now instead of waiting
+for nexus-ti's timer; ti-status prints feed health, VirusTotal budget and the hash list.
 """
 
 from __future__ import annotations
@@ -24,11 +31,12 @@ import re
 import secrets
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 from sqlalchemy import Connection, Engine, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from server import auth, db
+from server import auth, db, ti
 from server.api import hash_token
 from server.config import setup_logging
 
@@ -157,6 +165,48 @@ def revoke_sessions(username: str, engine: Engine | None = None) -> None:
     )
 
 
+TI_SOURCES = [
+    ti.SOURCE_LAB,
+    ti.SOURCE_MALWAREBAZAAR,
+    ti.SOURCE_FEODO,
+    ti.SOURCE_URLHAUS,
+]
+
+
+def ti_import(source: str, path: str, engine: Engine | None = None) -> ti.LoadResult:
+    engine = engine or db.get_engine()
+    ti.check_schema(engine)
+    return ti.import_file(engine, source, Path(path), ti.TiConfig.from_env())
+
+
+def ti_refresh(source: str | None, engine: Engine | None = None) -> int:
+    """Download now. Returns the number of feeds that failed."""
+    engine = engine or db.get_engine()
+    ti.check_schema(engine)
+    cfg = ti.TiConfig.from_env()
+    failed = 0
+    for feed in cfg.feeds():
+        if source and feed.source != source:
+            continue
+        res = ti.refresh_feed(engine, feed, cfg)
+        if res is None:
+            sys.stdout.write(f"{feed.source}: skipped (NEXUS_ABUSECH_AUTH_KEY unset)\n")
+        elif res.error:
+            failed += 1
+            sys.stdout.write(f"{feed.source}: FAILED {res.error}\n")
+        else:
+            sys.stdout.write(
+                f"{feed.source}: {res.rows} rows loaded, {res.total} kept\n"
+            )
+    return failed
+
+
+def ti_status(engine: Engine | None = None) -> str:
+    engine = engine or db.get_engine()
+    ti.check_schema(engine)
+    return ti.format_status(ti.status(engine, ti.TiConfig.from_env()))
+
+
 def main(argv: list[str] | None = None) -> None:
     setup_logging()
     p = argparse.ArgumentParser(prog="python -m server.manage")
@@ -176,6 +226,12 @@ def main(argv: list[str] | None = None) -> None:
     d.add_argument("username")
     r = sub.add_parser("revoke-sessions", help="log an analyst out everywhere")
     r.add_argument("username")
+    ti_imp = sub.add_parser("ti-import", help="load a TI feed file into ti_indicators")
+    ti_imp.add_argument("source", choices=TI_SOURCES)
+    ti_imp.add_argument("file")
+    ti_ref = sub.add_parser("ti-refresh", help="download TI feeds now")
+    ti_ref.add_argument("--source", choices=TI_SOURCES[1:])
+    sub.add_parser("ti-status", help="TI feed health, VirusTotal budget, hash list")
     args = p.parse_args(argv)
     if args.cmd == "init-db":
         init_db()
@@ -187,6 +243,13 @@ def main(argv: list[str] | None = None) -> None:
         set_password(args.username, _read_password(args.password_stdin))
     elif args.cmd == "disable-analyst":
         disable_analyst(args.username)
+    elif args.cmd == "ti-import":
+        res = ti_import(args.source, args.file)
+        sys.stdout.write(f"{res.source}: {res.rows} rows loaded, {res.total} kept\n")
+    elif args.cmd == "ti-refresh":
+        sys.exit(1 if ti_refresh(args.source) else 0)
+    elif args.cmd == "ti-status":
+        sys.stdout.write(ti_status() + "\n")
     else:
         revoke_sessions(args.username)
 
