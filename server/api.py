@@ -6,8 +6,11 @@ POST /endpoints/{endpoint_id}/heartbeat, GET /incidents/{incident_id}
 R3c: browser sessions for the dashboard (server/auth.py): /auth/login, /auth/logout,
 /auth/session, cookie authentication on /api/v1 as an alternative to the dashboard
 bearer token, CSRF + Origin checks, roles, security headers, optional /ui static files.
-TODO (R3b): commands, response, /endpoints, /network/*, /ti/hashes,
-/stream (SSE), /stats, /export/correlations, /health.
+R7: GET /ti/hashes (hash list for NX-ANY-001, ETag/If-None-Match), the real
+ti_hashes_version in the heartbeat answer, and server.enrichment in the incident view
+(rows written by nexus-ti, server/ti.py).
+TODO (R3b): commands, response, /endpoints, /network/*, /stream (SSE), /stats,
+/export/correlations, /health.
 
 Boundaries (see server/README.md, "Processes"):
 - Runs with NO Linux capabilities. It never calls nft, conntrack or packet capture.
@@ -35,13 +38,19 @@ from typing import Annotated, Any, Literal
 
 from fastapi import Body, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import Engine, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from nexus_contracts import Heartbeat, Incident, validate_against_schema
-from server import auth, db
+from server import auth, db, ti
 from server.config import Settings, load_settings
 from server.payload import check_document, check_incident
 
@@ -49,7 +58,7 @@ log = logging.getLogger("nexus.api")
 
 PREFIX = "/api/v1"
 NOTIFY_INCIDENT = "nexus_incident"
-TI_HASHES_VERSION_NONE = "none"  # TODO (R7): real version of the /ti/hashes list
+TI_HASHES_BATCH = 5000
 
 
 JsonBody = Annotated[Any, Body()]
@@ -412,12 +421,43 @@ def create_app(
                     dry_run=hb.dry_run,
                 )
             )
+            version = _ti_version(conn)
         # TODO (R3b): emit SSE endpoint.heartbeat
         return {
             "server_time_utc": db.iso_utc(now),
-            "ti_hashes_version": TI_HASHES_VERSION_NONE,
+            "ti_hashes_version": version,
             "config_hints": {},
         }
+
+    @app.get(f"{PREFIX}/ti/hashes")
+    def ti_hashes(
+        principal: Auth,
+        if_none_match: Annotated[str, Header()] = "",
+    ) -> Response:
+        """Newline-separated lowercase sha256 for NX-ANY-001 (MalwareBazaar + lab).
+        Endpoint agents and dashboard readers may fetch it."""
+        if principal.kind != "endpoint":
+            require_reader(principal)
+        # Version and body come from one REPEATABLE READ snapshot, so a feed load that
+        # commits meanwhile cannot put a newer body under the older ETag.
+        conn = engine.connect().execution_options(
+            isolation_level="REPEATABLE READ", postgresql_readonly=True
+        )
+        try:
+            conn.begin()
+            etag = f'"{_ti_version(conn)}"'
+        except Exception:
+            conn.close()
+            raise
+        headers = {"ETag": etag, "Cache-Control": "no-cache"}
+        if _etag_matches(if_none_match, etag):
+            conn.close()
+            return Response(status_code=304, headers=headers)
+        return StreamingResponse(
+            _iter_hashes(conn),
+            media_type="text/plain; charset=utf-8",
+            headers=headers,
+        )
 
     @app.get(f"{PREFIX}/incidents")
     def list_incidents(
@@ -568,6 +608,67 @@ def _store_incident(engine: Engine, document: dict[str, Any], inc: Incident) -> 
         conn.execute(select(func.pg_notify(NOTIFY_INCIDENT, payload)))
     # TODO (R3b): emit SSE incident.created / incident.updated
     return "stored"
+
+
+def _ti_version(conn: Any) -> str:
+    return ti.hashlist_version(conn)
+
+
+def _etag_matches(header: str, etag: str) -> bool:
+    """If-None-Match: '*', or a list of (possibly weak) ETags."""
+    tags = [t.strip() for t in header.split(",") if t.strip()]
+    return "*" in tags or any(t.removeprefix("W/") == etag for t in tags)
+
+
+def _iter_hashes(conn: Any) -> Any:
+    """Stream the list from a server-side cursor in the caller's snapshot: constant
+    memory even for the full MalwareBazaar export. Closes the connection at the end
+    or when the client goes away."""
+    t = db.ti_indicators
+    try:
+        result = conn.execute(
+            select(t.c.value)
+            .where(t.c.type == "sha256")
+            .order_by(t.c.value)
+            .execution_options(yield_per=TI_HASHES_BATCH)
+        )
+        for part in result.scalars().partitions():
+            yield "".join(f"{v}\n" for v in part)
+    finally:
+        conn.close()
+
+
+def _enrichment(conn: Any, inc: Any) -> list[dict[str, Any]]:
+    """server.enrichment of the current version, most important verdict first."""
+    e = db.incident_enrichment
+    rows = conn.execute(
+        select(e).where(
+            (e.c.endpoint_id == inc.endpoint_id)
+            & (e.c.incident_id == inc.incident_id)
+            & (e.c.incident_version == inc.incident_version)
+        )
+    ).all()
+    rows = sorted(
+        rows,
+        key=lambda r: (
+            ti.VERDICT_ORDER.get(r.verdict, 9),
+            ti.TYPE_ORDER.get(r.indicator_type, 9),
+            r.value,
+            r.source,
+        ),
+    )
+    return [
+        {
+            "indicator_type": r.indicator_type,
+            "value": r.value,
+            "source": r.source,
+            "verdict": r.verdict,
+            "tags": list(r.tags or []),
+            "detail": r.detail or {},
+            "fetched_utc": _ts(r.fetched_utc),
+        }
+        for r in rows
+    ]
 
 
 def _clean(d: dict[str, Any]) -> dict[str, Any]:
@@ -845,7 +946,7 @@ def assemble_view(conn: Any, incident_id: str) -> dict[str, Any] | None:
         {
             "correlations": correlations,
             "network_evidence": network_evidence,
-            "enrichment": [],  # TODO (R7): no section 6 table links enrichment to an incident yet
+            "enrichment": _enrichment(conn, inc),
             "response_history": history,
             "network_alert_ids": alert_ids,
         }
