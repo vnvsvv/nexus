@@ -21,7 +21,10 @@ working agent or a complete detection pipeline**.
 * A4a and A4b-B, `incident.py`: contract-valid incidents published through frozen versions, aggregated by root
   (several rule matches per incident), with repeats added as context, orphan promotion and capacity rollover
   ([Incident builder](#incident-builder-a4a), [Aggregation](#aggregation-a4b-b)). **Partial by design**: no context
-  added after the match from events that are not detections (A4b-C), no persistence; not exported from the package.
+  added after the match from events that are not detections (A4b-C); not exported from the package.
+* A5-1, `store.py`, `publisher.py`, `transport.py`: the durable store, the publisher and the delivery half of the transport
+  ([Durable publication](#durable-publication-and-delivery-a5-1)). Library blocks only: **no agent loop, heartbeat, TLS/auth
+  configuration or runtime wiring yet (A5-2/A8)**; not exported from the package.
 
 **Implemented, with limitations that matter**
 * Threshold rules with `scope: lineage(N)` are disabled at startup (fail closed): the scope has no agreed meaning.
@@ -32,8 +35,8 @@ working agent or a complete detection pipeline**.
   [rule loader](#known-limitations-and-open-questions-a2) and the [engine](#known-limitations-of-the-engine).
 
 **Not implemented**
-* Later context enrichment of an incident from non-detection events (A4b-C), SQLite store and
-  outbox (A5), transport, response gate (A6), agent loop and configuration (A8) and replay (A9). See
+* Later context enrichment of an incident from non-detection events (A4b-C), heartbeat, clock offset, TLS/auth
+  configuration and the runtime seam (A5-2), response gate (A6), agent loop and configuration (A8) and replay (A9). See
   `docs/01-ARCHITECTURE.md` section 2.2 and `docs/06-SIX-WEEK-PLAN.md`.
 * **Live integration is not proven.** No test feeds a real Linux or Windows sensor's output to the engine.
 
@@ -102,8 +105,10 @@ counts are a snapshot of that run; for later commits, see the checks on the comm
 * Rule fixture replay and the ML feature-parity check were **skipped** in those runs, as described above.
 
 ## Run against the mock server, run in the lab
-Not applicable yet: nothing in this package talks to a server, and there is no agent loop (A8) to connect an adapter
-to it. The adapter in `endpoint-linux/` runs on its own and does not call the rule engine.
+The delivery half of the transport can be run against `tools/mock_server.py`
+([Durable publication](#durable-publication-and-delivery-a5-1)); the tests do this in-process. There is still no agent
+loop (A8) that connects an adapter to the engine, the builder, the publisher and the deliverer, so **there is no lab run
+of the whole chain**. The adapter in `endpoint-linux/` runs on its own and does not call the rule engine.
 
 ## Process graph (`nexus_endpoint_core.graph`)
 ```python
@@ -1088,3 +1093,109 @@ single and sequence rules, `(rule, counting process)` for threshold rules; `engi
   is unchanged and checked by differential against the A4b-A baseline.
 * **Limits.** A repeat adds its own bound events only (no neighbourhood of non-detection events: A4b-C). After a restart the indexes and tombstones are empty
   (an orphan repeat then has no predecessor link). Since the rollover closes the predecessor, only the newest incident of a root is open; a closed predecessor is retained until its original window is due and repeats follow their key's owner. A fresh detection older than the predecessor still joins the newest generation (no lower time bound; the successor's `detected_at_utc` can precede the predecessor's). A promoted orphan's root is checked against the graph (`root_consistency`): a contradicted root is refused, an unverifiable one is promoted with an `OTHER` gap, none is re-rooted.
+
+## Durable publication and delivery (A5-1)
+`store.py` (`IncidentStore`), `publisher.py` (`Publisher`) and `transport.py` (`Deliverer`). Import them from their modules; they
+are not re-exported by the package. No new dependency (`httpx` was already declared). **Nothing here has run against a live
+server, a real sensor or the PostgreSQL gateway; no test is Gate G1 evidence.**
+
+```python
+store = IncidentStore.open(path, StoreLimits(), endpoint_id="linux-vm-01", export_dir=None)   # exclusive; raises, never starts without a store
+pipe_builder = IncidentBuilder(engine, os="linux", id_factory=store.new_incident_id)           # 128-bit ids, checked against retained rows
+publisher = Publisher(pipe_builder, store)      # the ONLY caller of builder.ack(); publish() never raises for StoreFull/StoreError
+deliverer = Deliverer(store, httpx.Client(verify=...), "https://nexus-server:8443/api/v1", token)   # base URL as in NEXUS_SERVER_URL
+# loop: builder.process(...) ... ; publisher.publish() ; deliverer.tick() ; store.prune() every few minutes
+```
+
+**The durable boundary.** `builder.flush()` -> `store.persist(batch)` (one transaction, returns after `COMMIT`) -> `builder.ack(each)`.
+`ack` means "these exact bytes are durably recorded by a store that will deliver them", not "the server has them". Any failure
+(a limit, I/O, an exception after the `COMMIT` statement) means no ack: the builder returns the same frozen version at the next
+`flush()` and the re-submission is a no-op if the first `COMMIT` did succeed. If a batch is refused by a limit or a conflict, each
+version is judged on its own, so one version that can never fit does not hold back the others (it stays pending in the builder and
+is counted as `refused`).
+
+**Storage.** One SQLite file (`application_id` `0x4E585331`, `user_version` 1, WAL, `synchronous=FULL`, `locking_mode=EXCLUSIVE`) plus
+`<path>.lock`; exactly one agent owns it (a second `open` raises `StoreLocked`; external `sqlite3` readers are blocked while the
+agent runs, use `export_versions`). Every frozen version is its own **immutable** row `(incident_id, version)` with its exact bytes
+and sha256; a trigger refuses `UPDATE` of those columns, a different document for an existing key raises `ImmutableViolation`.
+There is no coalescing and no pending TTL. Bytes are sent and exported verbatim. Row states: `pending`, `delivered`, `rejected`,
+`quarantined`, `corrupt`.
+
+**Limits are logical.** `StoreLimits` (defaults are initial, **not measured**): `max_rows=2000`, `max_pending_rows=500`,
+`max_logical_bytes=256 MiB`, `max_pending_bytes=64 MiB`, `max_document_bytes=2 MiB`, `keep_delivered_s=24 h`, `keep_rejected_rows=200`.
+Logical bytes are the sum of the documents' lengths. The database, `-wal` and free pages can be larger; `stats().physical_bytes` is a
+gauge, **not a bound**. Only delivered rows past `keep_delivered_s` (oldest first), then rejected rows beyond the newest
+`keep_rejected_rows`, are pruned, and only as many as a refused batch needs (`prune()` removes all that are allowed, for a timer).
+**`pending`, `quarantined` and `corrupt` rows are never pruned, and neither is a row whose `persist` has not been resolved**: `persist`
+remembers the keys of every committed (or possibly committed) batch until the caller says `resolve(batch)` (the `Publisher` does,
+after its acks), and a batch's own keys are never pruned to make room for the batch. When nothing can be freed `persist` raises
+`StoreFull` (nothing written, counted in `store_refused`) and the builder keeps its pending version. A caller that uses `persist`
+without `Publisher` must call `resolve` too.
+
+**Delivery.** `POST <base>/incidents`, the stored bytes, `Authorization: Bearer`, redirects never followed, connect timeout 3 s and
+read timeout 10 s. FIFO per incident: only the lowest `pending` version of an incident is due, so a transiently failing version
+blocks its later versions (and nobody else's); a `rejected` or `quarantined` one does not. A version is `delivered` only after a 200
+that names the same `incident_id` and `incident_version`; **`stale` and `duplicate` complete the protocol and prove nothing about what
+the server stores** (it keeps only the latest version and does not compare content). Delivery is at-least-once, never exactly-once.
+
+| Answer | Action |
+|---|---|
+| 200 naming this id and version | `delivered` (`stored`/`duplicate`/`stale`, `stale` counted as `acked_stale`) |
+| 200 of another shape or another id/version | transient `bad_body` (backoff, not a 5xx) |
+| 400 and other 4xx except 408/425/429 | permanent `rejected`, bytes kept, code `http_400:<12 hex of sha256(body)>` / `http_4xx`; others go on |
+| 401, 403, TLS verification failure | global pause 60 s; no attempt consumed (configuration, not the row) |
+| 408/425/429 | transient; `Retry-After` honoured up to 60 s |
+| 5xx | transient; counts toward the row's poison streak |
+| timeout, connection or DNS error | transient; the rest of the tick is skipped; no streak change |
+| 1xx/3xx/other 2xx | transient `http_<status>` |
+
+Backoff per row: 1 s doubling to 60 s with full jitter. **Outage versus poison row:** a row is quarantined only when it has 30
+consecutive 5xx answers AND at least 3 other rows were delivered since that streak began; a whole-server outage has no witness, so
+valid rows are never quarantined however long it lasts. A lone failing row stays `pending`, is counted as `suspect_rows` and blocks
+its own incident's later versions (the accepted cost of not guessing). Quarantined rows keep their bytes; `requeue()` (or
+`open(..., requeue_quarantined=True)`) returns them to `pending`. `last_code` and every log field come from a fixed vocabulary
+(`http_<status>`, `timeout`, `connect_error`, `dns_error`, `tls_error`, `bad_body`): no exception text, URL, response body, token or incident
+content is stored or logged.
+
+**Opening a store.** Only confirmed corruption (`SQLITE_CORRUPT`/`SQLITE_NOTADB`, or `quick_check` failing) moves a store aside, and
+only with `on_corrupt="quarantine"` (the default). Permission, busy, I/O, a read-only file system, a foreign `application_id`, another
+endpoint, a newer `user_version` and a `-wal` without its database all **refuse** and leave every byte where it is; nothing creates an
+empty replacement. The quarantine is crash-safe: a marker file `<path>.quarantine` naming the target set is written first, sidecars
+(`-wal`, `-shm`, `-journal`) are moved before the main file to `<path>.corrupt-<utc>[-wal|...]`, and every `open` completes a pending
+marker before it looks at anything else (so a crash between two renames can never leave a new database beside an old WAL). If a rename
+fails the open raises and the marker stays. When a non-empty `-wal` exists, the file triple is first copied to `<path>.preopen-<utc>/`
+(SQLite may replay and discard it); the copy is removed after a successful open and kept otherwise (also after a quarantine: SQLite itself
+drops an invalid WAL when it closes, the copy is then the only record of it). Quarantined sets and preopen copies are never deleted
+automatically. Files are created `0600` on POSIX; on Windows the per-user data directory ACL applies.
+
+**Evaluation export (M7 revision 3).** The server keeps only the latest version of an incident, so historical bytes exist only here.
+`export_versions(dest_dir, incident_ids=None, states=None)` writes each version's exact bytes to `<urlquoted incident_id>.v<version>.json`
+(temp file, fsync, rename; never overwrites a different file) and appends `{incident_id, version, sha256, state, server_status,
+persisted_utc}` to `manifest.jsonl` (idempotent; a changed state adds a line; the latest line for a key wins). With `export_dir` set at
+`open`, a delivered or rejected row is exported before it is pruned and is kept if the export fails (`export_failed`, which can end in
+`StoreFull`). Without it, only the retention window protects history: **M7 can then evaluate only versions still retained.** The lab runner
+for recorder evaluation must set `export_dir` and export before the agent exits, **and only after the final `flush()` and
+`publish()`**: a version still inside the builder is not in the store, so it cannot be exported. It must treat an
+`ExportReport` with `failed > 0` or `corrupt > 0` as an **incomplete evidence set**, not a partial success. Without `export_dir`,
+rejected rows pruned beyond `keep_rejected_rows` are gone for good (counted in `rejected_pruned`). **Locking:** `export_versions`
+holds the store lock while it writes files, and `persist` can export inside its own lock when it has to prune to make room; the
+number of rows is bounded (`max_rows`, 2000 by default), but a long export blocks the deliverer and the publisher for its duration.
+
+**Restart.** Recoverable: persisted versions and their delivery state. **Not recoverable:** events never seen by a frozen version, the
+process graph, rule-engine and suppression state, builder state (open incidents are not continued; the last persisted version of an
+interrupted incident is delivered with its `open` status and nothing closes it), versions frozen but never committed.
+
+**Test.**
+```powershell
+pytest endpoint-core/tests/test_store_a5.py endpoint-core/tests/test_publisher_a5.py endpoint-core/tests/test_delivery_a5.py
+```
+* *Harness U:* temp SQLite and `httpx.MockTransport` (no network); fault injection (a TEMP trigger, a connection proxy, a driver error
+  code) is **synthetic**, standing in for I/O errors a test host cannot produce.
+* *Harness S:* a loopback stdlib `http.server` stub with scripted 5xx, abrupt close and a slow response (real sockets, no outside network).
+* *Harness M:* `tools/mock_server.py` behind a Starlette `TestClient` (it validates incidents against `incident.schema.json`; CI installs
+  `fastapi`). *Run against the mock server by hand:* `python tools/mock_server.py --port 8000`, then
+  `Deliverer(store, httpx.Client(), "http://127.0.0.1:8000/api/v1", "devtoken")`.
+* Not covered: a real server or PostgreSQL (A5-2, T11), heartbeat and clock offset (A5-2, T12), TLS/auth configuration (A5-2, T13), the
+  end-to-end correlation path (A5-2, T14), physical file-size guarantees, real network faults, live sensors, Windows file-lock behaviour
+  beyond what runs on the developer's host. **CI runs on Linux only, so the Windows `msvcrt` lock path is not exercised by CI**
+  (it has run only on the developer's Windows host), and the Linux `flock` path has run only in CI. The agent loop that wires these blocks to an adapter is A8.
