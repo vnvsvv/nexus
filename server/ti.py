@@ -102,9 +102,9 @@ DOMAIN_RE = re.compile(
 
 VT_URL = "https://www.virustotal.com/api/v3/files/{sha256}"
 VT_GUI = "https://www.virustotal.com/gui/file/{sha256}"
-VT_MALICIOUS_MIN = 3
+VT_MALICIOUS_MIN = 3  # engines saying malicious before the verdict is "malicious"
 VT_LOCK = 0x4E585449  # advisory lock id ("NXTI") for the VirusTotal counters
-FEED_LOCK = 0x4E584644  # advisory lock id ("NXFD"): one feed load at a time  # engines saying malicious before the verdict is "malicious"
+FEED_LOCK = 0x4E584644  # advisory lock id ("NXFD"): one feed load at a time
 USER_AGENT = "nexus-ti/1.0"
 BATCH = 5000
 FEED_RETRY_S = 900  # a failed feed is retried after 15 min, not at the next 60 s tick
