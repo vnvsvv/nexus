@@ -166,9 +166,11 @@ On `Ambiguous`: store all candidates; dashboard shows them; an analyst may pin o
 On `Pending`: a scheduler re-runs `correlate` for pending items whenever `connection_registry` inserts rows, and once a minute; after `W` → `Unmatched` with `gap: NO_GATEWAY_RECORD`.
 
 ### 5.4 Reverse direction (network → host)
-When `flow_service` writes a flow with `ml.label == "suspicious"`:
-1. Look up `incident_connections` by tuple (either direction) within `T` → if found, attach and emit `incident.updated`.
-2. Else insert `network_alerts` (standalone). When a later incident matches that tuple, link the alert (`network_alerts.incident_id`).
+When `flow_service` writes a flow with `ml.label == "suspicious"` that is routed, linked to a `gateway_connections` row, and the primary copy (§5.5):
+1. Insert one `network_alerts` row per gateway connection and NOTIFY `nexus_alert` (SSE `network_alert.created`). Its `incident_id` is the incident whose correlation for that `gateway_connection_id` is `matched` (the correlator's decision, §5.3), else null. No second tuple lookup is made, so an alert never attaches to an incident the correlator judged ambiguous or unmatched.
+2. When the correlator later matches an incident connection to that `gateway_connection_id`, it sets `network_alerts.incident_id` in the same transaction (alerts already linked keep their incident). Both sides take the same per-connection advisory lock, so neither misses the other's row.
+
+An unlinked suspicious flow (no conntrack row, so direction and scope are unconfirmed) is stored and counted but raises no alert. The flow itself is attached to the incident view through its gateway connection (§5.3), whatever its label.
 
 No global "every flow × every process" join is ever performed.
 
