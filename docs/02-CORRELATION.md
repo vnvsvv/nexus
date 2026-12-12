@@ -170,7 +170,7 @@ When `flow_service` writes a flow with `ml.label == "suspicious"` that is routed
 1. Insert one `network_alerts` row per gateway connection and NOTIFY `nexus_alert` (SSE `network_alert.created`). Its `incident_id` is the incident whose correlation for that `gateway_connection_id` is `matched` (the correlator's decision, §5.3), else null. No second tuple lookup is made, so an alert never attaches to an incident the correlator judged ambiguous or unmatched.
 2. When the correlator later matches an incident connection to that `gateway_connection_id`, it sets `network_alerts.incident_id` in the same transaction (alerts already linked keep their incident). Both sides take the same per-connection advisory lock, so neither misses the other's row.
 
-An unlinked suspicious flow (no conntrack row, so direction and scope are unconfirmed) is stored and counted but raises no alert. The flow itself is attached to the incident view through its gateway connection (§5.3), whatever its label.
+An alert is raised only for a routed, linked flow. A suspicious flow that is unlinked (no conntrack row, so direction and scope are unconfirmed) or gateway-internal is stored but raises no alert. This is narrower than the first design, which alerted on any suspicious flow with no matching incident. The flow is shown in the incident view through its gateway connection (§5.3), whatever its label. **Not implemented yet:** `incident.updated` when the correlator matches a connection or links an alert, or when a later flow attaches (§5.3); until then the dashboard sees these on its next fetch.
 
 No global "every flow × every process" join is ever performed.
 

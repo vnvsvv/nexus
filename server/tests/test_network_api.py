@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -22,7 +22,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from nexus_contracts import validate_against_schema
-from server import api, db
+from server import api, auth, db
+from server import flows as flows_mod
+from server import ti as ti_mod
 from server.api import create_app, hash_token
 from server.config import Settings
 from server.flows import NOTIFY_ALERT
@@ -217,11 +219,16 @@ def live(app) -> Iterator[str]:
 
 
 @contextmanager
-def open_stream(base: str, token: str = DASH) -> Iterator[Iterator[str]]:
+def open_stream(
+    base: str, token: str = DASH, cookie: str | None = None
+) -> Iterator[Iterator[str]]:
     """Lines of the stream, after the server confirmed its LISTEN (': connected')."""
+    # The session cookie is __Host- (Secure); httpx keeps those for https only, so the
+    # plain-http test server gets it as a header.
+    headers = {"Cookie": f"{auth.COOKIE_NAME}={cookie}"} if cookie else _h(token)
     with (
         httpx.Client(base_url=base, trust_env=False, timeout=10) as http,
-        http.stream("GET", "/api/v1/stream", headers=_h(token)) as r,
+        http.stream("GET", "/api/v1/stream", headers=headers) as r,
     ):
         assert r.status_code == 200
         assert r.headers["content-type"].startswith("text/event-stream")
@@ -317,3 +324,97 @@ def test_stream_needs_a_reader(app) -> None:
     ):
         assert http.get("/api/v1/stream").status_code == 401
         assert http.get("/api/v1/stream", headers=_h(LIN)).status_code == 401
+
+
+def test_stream_channel_names_match_their_publishers() -> None:
+    assert api.NOTIFY_ALERT == flows_mod.NOTIFY_ALERT
+    assert api.NOTIFY_EVENT == ti_mod.NOTIFY_EVENT
+
+
+def test_stream_forwards_enrichment_events_from_nexus_ti(app, engine) -> None:
+    """Review B1 on #37: nexus-ti announces new enrichment on nexus_event."""
+    with live(app) as base, open_stream(base) as lines:
+        with engine.begin() as conn:
+            ti_mod._notify(conn, "linux-vm-01:INC-1", {"enrichment": 2})
+        assert next_event(lines) == {
+            "type": "incident.updated",
+            "id": "linux-vm-01:INC-1",
+            "payload_summary": {"enrichment": 2},
+        }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "not json",
+        "[]",
+        json.dumps({"type": "evil\nevent: x", "id": "a", "payload_summary": {}}),
+        json.dumps({"type": "network_alert.created", "id": "a", "payload_summary": {}}),
+        json.dumps({"type": "incident.updated", "id": 1, "payload_summary": {}}),
+        json.dumps({"type": "incident.updated", "id": "a", "payload_summary": []}),
+    ],
+)
+def test_stream_drops_unexpected_nexus_event_payloads(app, engine, payload) -> None:
+    with live(app) as base, open_stream(base) as lines:
+        with engine.begin() as conn:
+            conn.execute(select(func.pg_notify(api.NOTIFY_EVENT, payload)))
+            ti_mod._notify(conn, "linux-vm-01:INC-2", {"enrichment": 1})
+        assert next_event(lines)["id"] == "linux-vm-01:INC-2"
+
+
+def _session(engine, monkeypatch) -> str:
+    monkeypatch.setattr(auth, "SCRYPT_N", 2**10)
+    auth._dummy_hash.cache_clear()
+    now = datetime.now(UTC)
+    with engine.begin() as conn:
+        conn.execute(
+            db.analysts.insert().values(
+                username="alice",
+                password_hash=auth.hash_password("pw-for-tests-only"),
+                role="viewer",
+                created_utc=now,
+                password_changed_utc=now,
+            )
+        )
+    result = auth.login(engine, "alice", "pw-for-tests-only", now, timedelta(hours=8))
+    assert result is not None
+    return result[0]
+
+
+def test_stream_ends_when_its_session_is_revoked(app, engine, monkeypatch) -> None:
+    """Pre-integration note on #37: an open stream must not outlive its session."""
+    monkeypatch.setattr(api, "SSE_KEEPALIVE_SECONDS", 0.2)
+    cookie = _session(engine, monkeypatch)
+    with live(app) as base, open_stream(base, cookie=cookie) as lines:
+        assert next(lines) == ""
+        assert next(lines) == ": keep-alive"
+        with engine.begin() as conn:
+            auth.revoke_session(conn, cookie, datetime.now(UTC))
+        deadline = time.monotonic() + 5
+        rest = []
+        for line in lines:  # keep-alives every 0.2 s keep this loop moving
+            rest.append(line)
+            assert time.monotonic() < deadline, "stream still open after revoke"
+        # the for loop ended: the server closed the response
+    assert ": session ended" in rest
+    deadline = time.monotonic() + 5
+    while app.state.open_streams:
+        assert time.monotonic() < deadline, "stream not released"
+        time.sleep(0.05)
+
+
+def test_stream_does_not_keep_its_session_alive(app, engine, monkeypatch) -> None:
+    monkeypatch.setattr(api, "SSE_KEEPALIVE_SECONDS", 0.2)
+    cookie = _session(engine, monkeypatch)
+    s = db.analyst_sessions
+    old = datetime.now(UTC) - timedelta(minutes=5)  # past TOUCH_EVERY, inside idle
+    with live(app) as base, open_stream(base, cookie=cookie) as lines:
+        # Opening the stream is an ordinary request and may refresh last_seen; the
+        # re-checks that follow must not.
+        with engine.begin() as conn:
+            conn.execute(s.update().values(last_seen_utc=old))
+        for _ in range(3):
+            while next(lines) != ": keep-alive":
+                pass
+    with engine.connect() as conn:
+        assert conn.execute(select(s.c.last_seen_utc)).scalar_one() == old

@@ -561,6 +561,7 @@ def create_app(
         if app.state.open_streams >= SSE_MAX_STREAMS:
             raise ApiError(503, "too many open streams")
         app.state.open_streams += 1
+        listener = None
         try:
             listener = await psycopg.AsyncConnection.connect(
                 _libpq_url(engine), autocommit=True
@@ -569,10 +570,17 @@ def create_app(
                 await listener.execute(f"LISTEN {channel}")
         except BaseException:
             app.state.open_streams -= 1
+            if listener is not None:
+                await listener.close()
             raise
+        cookie = (
+            request.cookies.get(auth.COOKIE_NAME)
+            if principal.kind == "analyst"
+            else None
+        )
         log.info("stream opened", extra={"fields": {"principal": principal.kind}})
         return StreamingResponse(
-            _events(request, listener, engine, app),
+            _events(request, listener, engine, app, cookie),
             media_type="text/event-stream",
             headers={"x-accel-buffering": "no"},
         )
@@ -582,7 +590,10 @@ def create_app(
 
 # Server-sent events. One LISTEN connection per open stream: the lab has a handful of
 # dashboards, so a broker or a shared fan-out is not needed (AGENTS.md: simplest working).
-SSE_CHANNELS = (NOTIFY_INCIDENT, "nexus_alert")  # flows.NOTIFY_ALERT
+NOTIFY_ALERT = "nexus_alert"  # flows.NOTIFY_ALERT: payload alert_id
+NOTIFY_EVENT = "nexus_event"  # ti.NOTIFY_EVENT: payload {type, id, payload_summary}
+SSE_CHANNELS = (NOTIFY_INCIDENT, NOTIFY_ALERT, NOTIFY_EVENT)
+SSE_FORWARDED_TYPES = frozenset({"incident.updated"})  # accepted from nexus_event
 SSE_MAX_STREAMS = 10
 SSE_KEEPALIVE_SECONDS = 15.0
 
@@ -592,13 +603,25 @@ def _libpq_url(engine: Engine) -> str:
 
 
 async def _events(
-    request: Request, listener: Any, engine: Engine, app: FastAPI
+    request: Request,
+    listener: Any,
+    engine: Engine,
+    app: FastAPI,
+    cookie: str | None,
 ) -> AsyncIterator[str]:
     """text/event-stream body: one event per NOTIFY, a comment line as keep-alive.
-    data is JSON {type, id, payload_summary} (openapi /stream)."""
+    data is JSON {type, id, payload_summary} (openapi /stream). A stream opened with a
+    session cookie ends once that session is no longer valid (logout, revoke, disable,
+    expiry or idle timeout): it is re-checked every keep-alive period, without refreshing
+    last_seen_utc."""
     try:
         yield ": connected\n\n"
         while not await request.is_disconnected():
+            if cookie is not None and not await run_in_threadpool(
+                _session_alive, engine, request.app.state.settings, cookie
+            ):
+                yield ": session ended\n\n"
+                return
             quiet = True
             # notifies() yields each NOTIFY as it arrives and ends after the timeout.
             async for n in listener.notifies(timeout=SSE_KEEPALIVE_SECONDS):
@@ -613,8 +636,31 @@ async def _events(
         await listener.close()
 
 
+def _session_alive(engine: Engine, settings: Settings, cookie: str) -> bool:
+    idle = timedelta(minutes=settings.session_idle_minutes)
+    with engine.connect() as conn:
+        return auth.lookup_session(conn, cookie, _now(), idle, touch=False) is not None
+
+
 def _event(engine: Engine, channel: str, payload: str) -> dict[str, Any] | None:
     """Event for one NOTIFY, or None when its row is gone or the payload is not ours."""
+    if channel == NOTIFY_EVENT:
+        try:
+            p = json.loads(payload)
+        except ValueError:
+            return None
+        if (
+            not isinstance(p, dict)
+            or p.get("type") not in SSE_FORWARDED_TYPES
+            or not isinstance(p.get("id"), str)
+            or not isinstance(p.get("payload_summary"), dict)
+        ):
+            return None
+        return {
+            "type": p["type"],
+            "id": p["id"],
+            "payload_summary": p["payload_summary"],
+        }
     if channel == NOTIFY_INCIDENT:
         try:
             p = json.loads(payload)
@@ -630,6 +676,8 @@ def _event(engine: Engine, channel: str, payload: str) -> dict[str, Any] | None:
                 "incident_version": version,
             },
         }
+    if channel != NOTIFY_ALERT:
+        return None
     na = db.network_alerts
     with engine.connect() as conn:
         row = conn.execute(select(na).where(na.c.alert_id == payload)).first()

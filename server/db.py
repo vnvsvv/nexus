@@ -223,8 +223,9 @@ network_alerts = Table(
     Column("incident_id", Text, nullable=True),
     # The correlator links alerts by connection (link_alerts); the list orders by time.
     Index("ix_netalerts_conn", "gateway_connection_id"),
-    Index("ix_netalerts_created", "created_utc"),
 )
+# GET /network/alerts orders by created_utc DESC NULLS LAST: a matching index order.
+Index("ix_netalerts_created", network_alerts.c.created_utc.desc().nulls_last())
 
 # Indexes added after their table shipped (R6 V5c). metadata.create_all skips a table that
 # exists, and its indexes with it, so create_all adds these one by one.
