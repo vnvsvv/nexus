@@ -9,11 +9,15 @@ import importlib.util
 import json
 import threading
 from collections.abc import Callable
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
-from nexus_endpoint_core.incident import PendingVersion
+from nexus_contracts import HostEvent
+from nexus_endpoint_core import ProcessGraph, RuleEngine, format_utc, parse_utc
+from nexus_endpoint_core.incident import IncidentBuilder, PendingVersion
+from nexus_endpoint_core.publisher import Publisher
 from test_incident_a4a import LIN, PY, lin, scan
 from test_incident_a4b_b import lab, threshold_pipe
 
@@ -64,6 +68,32 @@ def late_addition(pipe) -> None:
 
 def second_incident(pipe) -> None:
     pipe.feed(*lab("bin2", 500))                                               # a fresh detection after the window: a related incident
+
+
+# ------------------------------------------------------------------ the L1 contract fixture through the real pipeline (T14)
+def l1_events(shift_s: float = 0.0) -> list[HostEvent]:
+    """``contracts/fixtures/linux_l1_events.jsonl``; ``shift_s`` puts its timestamps on an endpoint clock that is ahead."""
+    events = []
+    for line in (ROOT / "contracts" / "fixtures" / "linux_l1_events.jsonl").read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        data = json.loads(line)
+        for key in [k for k in data if k.endswith("_utc")]:
+            data[key] = format_utc(parse_utc(data[key]) + timedelta(seconds=shift_s))
+        events.append(HostEvent.model_validate(data))
+    return events
+
+
+def l1_publish(shipped, store, shift_s: float = 0.0) -> list[dict]:
+    """graph -> engine -> builder -> publisher over the L1 events. Returns the documents now pending in the store."""
+    engine = RuleEngine(shipped, endpoint_id=ENDPOINT)
+    graph = ProcessGraph()
+    builder = IncidentBuilder(engine, os="linux", id_factory=store.new_incident_id)
+    for event in l1_events(shift_s):
+        graph.apply(event)
+        builder.process(graph, event, engine.evaluate(graph, event))
+    Publisher(builder, store).publish()
+    return [json.loads(row.document) for row in store.due(2**62, 50)]
 
 
 # ------------------------------------------------------------------ harness M: tools/mock_server.py behind a TestClient
