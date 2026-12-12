@@ -97,10 +97,15 @@ cover recovery and identity edge cases. [Capture notes](tests/data/README.md)
 
 ## Offline reconstruction evaluation
 
-M7 compares saved canonical incidents with independent Linux scenario manifests
-and writes deterministic Markdown and JSON reports. See the
+Compare saved canonical L1, L2, and L3 incidents with independent Linux
+scenario manifests and write deterministic Markdown and JSON reports. See the
 [evaluation harness guide](nexus_eval/README.md) for setup, examples, metric
-definitions, and fixture tests.
+definitions, and fixture tests. The [scenario guide](../lab/scenarios/README.md#l2-and-l3)
+covers offline L2/L3 verification and isolated-lab prerequisites.
+
+For context-only runs, a lab run can save Core's suppression records with
+`tools/suppression_record_writer.py`; see
+[Context-only runs](nexus_eval/README.md#context-only-runs-m7).
 
 ## Run against mock server
 

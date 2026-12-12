@@ -318,17 +318,15 @@ def test_a_refused_match_retains_no_snapshot(shipped):
     assert lenient.builder.stats().matches_unserializable == 1 and lenient.builder.retained_sizes()["snapshots"] == 0
 
 
-def test_a_capacity_refusal_and_a_suppressed_refusal_retain_nothing(shipped):
+def test_a_capacity_refusal_retains_nothing(shipped):
+    # A4b-B: the second half of this test (a strict refusal of a suppressed match) asserted A4a behaviour that A4b-B
+    # replaces; repeats are now merged (tests in test_incident_a4b_b.py).
     pipe = Pipe(shipped, limits=IncidentLimits(max_incidents=1))
     pipe.feed(*l1())
     before = retained(pipe)
     with pytest.raises(IncidentBuilderError, match="refused"):
         pipe.feed(*l1(500))
     assert retained(pipe) == before
-    storm = Pipe(shipped)
-    with pytest.raises(IncidentBuilderError, match="A4b"):
-        storm.feed(lin("process_start", "scan", 0, binary=PY), *scan(1, 16))
-    assert storm.builder.stats().repeats_unsupported == 0 and storm.builder.retained_sizes()["snapshots"] == 1
 
 
 def test_a_copy_failure_is_an_unserializable_refusal_not_a_partial_state(shipped, monkeypatch):
@@ -346,13 +344,13 @@ def test_a_copy_failure_is_an_unserializable_refusal_not_a_partial_state(shipped
     assert retained(pipe) == before
 
 
-def test_the_build_interface_refuses_several_matches_until_merging_exists(shipped):
+def test_the_build_interface_needs_at_least_one_match(shipped):
+    # A4b-B: several matches are built (see test_incident_a4b_b.py); only an empty snapshot is refused now.
     pipe = incident_pipe(shipped)
     snap = state_of(pipe).snapshot
-    two = incident_module._Snapshot(**{**{f: getattr(snap, f) for f in snap.__dataclass_fields__},
-                                       "matches": (snap.matches[0], snap.matches[0])})
-    with pytest.raises(IncidentBuilderError, match="not available yet"):
-        pipe.builder._build(two)
+    none = incident_module._Snapshot(**{**{f: getattr(snap, f) for f in snap.__dataclass_fields__}, "matches": ()})
+    with pytest.raises(IncidentBuilderError, match="at least one rule match"):
+        pipe.builder._build(none)
 
 
 def test_reduced_node_copy_keeps_identity_and_drops_activity_lists(shipped):

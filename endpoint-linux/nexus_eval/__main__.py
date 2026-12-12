@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .compare import evaluate
 from .inputs import InputError, InputIO, load_incidents, load_runs, manifest_paths
+from .records import load_records
 from .report import PROVENANCE, write_reports
 
 
@@ -28,6 +29,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     compare.add_argument("--incidents", type=Path, required=True)
     compare.add_argument("--manifests", type=Path, required=True)
+    compare.add_argument(
+        "--suppression-records",
+        type=Path,
+        help="optional Core suppression records (JSON lines, lab evaluation only)",
+    )
     compare.add_argument("--out", type=Path, required=True, help="Markdown output")
     compare.add_argument("--json-out", type=Path, required=True)
     compare.add_argument(
@@ -39,7 +45,10 @@ def main(argv: list[str] | None = None) -> int:
         if aliases(args.out, args.json_out):
             raise InputError("OUTPUT_COLLISION: the two report paths must be distinct")
         for output in (args.out, args.json_out):
-            if any(aliases(output, path) for path in [args.incidents, *paths]):
+            inputs = [args.incidents, *paths]
+            if args.suppression_records is not None:
+                inputs.append(args.suppression_records)
+            if any(aliases(output, path) for path in inputs):
                 raise InputError(
                     "OUTPUT_COLLISION: report path refers to an input file"
                 )
@@ -47,7 +56,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise InputIO("OUTPUT_IO: a report path refers to a directory")
         source, incidents = load_incidents(args.incidents)
         runs = load_runs(paths)
-        report = evaluate(runs, incidents, source, args.provenance)
+        records = (
+            load_records(args.suppression_records)
+            if args.suppression_records is not None
+            else None
+        )
+        report = evaluate(runs, incidents, source, args.provenance, records)
         write_reports(report, args.out, args.json_out)
     except InputError as exc:
         diagnostic(str(exc))
