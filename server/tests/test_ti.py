@@ -10,6 +10,8 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
+import shutil
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1201,11 +1203,140 @@ def test_preflight_online_bad_vt_key(engine) -> None:
     assert "wrong NEXUS_VT_API_KEY" in checks[-1].detail
 
 
+@requires_db
+def test_preflight_online_error_never_shows_key(engine) -> None:
+    """The MalwareBazaar URL carries the key in its path; a transport error quotes the
+    URL. Without redact() this test fails (proven by removing it)."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "mb-api.abuse.ch":
+            raise httpx.ConnectError(f"connection refused: {req.url}", request=req)
+        if req.url.host == "www.virustotal.com":
+            raise httpx.ReadTimeout(f"timeout VTKEY-123 {req.url}", request=req)
+        return httpx.Response(200, text=FEODO_CSV)
+
+    cfg = ti.TiConfig(
+        lab_file=LAB_FILE,
+        abusech_auth_key="SECRET-abc",
+        vt_api_key="VTKEY-123",
+        urlhaus_url="off",
+    )
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    checks = {
+        c.name: c
+        for c in ti.preflight(engine, cfg, online=True, client=client, now=NOW)
+    }
+    mb = checks["online malwarebazaar"]
+    assert mb.ok is False and "connection refused" in mb.detail and "***" in mb.detail
+    report = ti.format_checks(list(checks.values()))
+    assert "SECRET-abc" not in report and "VTKEY-123" not in report
+
+
+@requires_db
+def test_preflight_online_vt_429_is_a_warning(engine) -> None:
+    cfg = ti.TiConfig(
+        lab_file=LAB_FILE,
+        vt_api_key="k",
+        malwarebazaar_url="off",
+        feodo_url="off",
+        urlhaus_url="off",
+    )
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(429)))
+    checks = ti.preflight(engine, cfg, online=True, client=client, now=NOW)
+    assert checks[-1].name == "online virustotal" and checks[-1].ok is None
+    assert "rate limited" in checks[-1].detail
+
+
+SETUP_SCRIPT = ROOT / "server" / "deploy" / "setup-ti.sh"
+
+
+def _load_env_with_bash(path: Path, *names: str) -> dict[str, str]:
+    """Source the script in library mode (no root, no install) and run load_env."""
+    import subprocess
+
+    prog = (
+        'SETUP_TI_LIB_ONLY=1; . "$1"; shift; f="$1"; shift; load_env "$f"; '
+        'for n in "$@"; do printf "%s=%s\\0" "$n" "${!n-<unset>}"; done'
+    )
+    out = subprocess.run(
+        ["bash", "-c", prog, "bash", str(SETUP_SCRIPT), str(path), *names],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    ).stdout
+    return dict(item.split("=", 1) for item in out.split("\0") if item)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_setup_load_env_is_literal(tmp_path) -> None:
+    marker = tmp_path / "pwned"
+    env = tmp_path / "nexus.env"
+    env.write_text(
+        "# comment\n"
+        "\n"
+        "NEXUS_DB_URL=postgresql+psycopg://nexus:p&ss;w$rd@db:5432/nexus?a=1&b=2\n"
+        f"A_SUBST=$(touch {marker})\n"
+        f"B_TICK=`touch {marker}`\n"
+        "  export C_EXPORTED = value with spaces\n"
+        'D_DQ="quoted $HOME"\n'
+        "E_SQ='single'\n"
+        "F_EMPTY=\n"
+        "not a variable line\n"
+        "G_LAST=no-newline"
+    )
+    got = _load_env_with_bash(
+        env,
+        "NEXUS_DB_URL",
+        "A_SUBST",
+        "B_TICK",
+        "C_EXPORTED",
+        "D_DQ",
+        "E_SQ",
+        "F_EMPTY",
+        "G_LAST",
+    )
+    assert got["NEXUS_DB_URL"] == (
+        "postgresql+psycopg://nexus:p&ss;w$rd@db:5432/nexus?a=1&b=2"
+    )
+    assert got["A_SUBST"] == f"$(touch {marker})"
+    assert got["B_TICK"] == f"`touch {marker}`"
+    assert got["C_EXPORTED"] == " value with spaces"
+    assert got["D_DQ"] == "quoted $HOME"
+    assert got["E_SQ"] == "single"
+    assert got["F_EMPTY"] == ""
+    assert got["G_LAST"] == "no-newline"
+    assert not marker.exists()  # nothing was executed
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_setup_key_pattern_catches_indented_and_export(tmp_path) -> None:
+    import subprocess
+
+    prog = 'SETUP_TI_LIB_ONLY=1; . "$1"; grep -Eq "$KEY_RE" "$2"'
+    cases = {
+        "NEXUS_VT_API_KEY=abc\n": 0,
+        "  NEXUS_VT_API_KEY=abc\n": 0,
+        "export NEXUS_ABUSECH_AUTH_KEY = abc\n": 0,
+        "NEXUS_VT_API_KEY=\n": 1,  # empty placeholder is fine
+        "# NEXUS_VT_API_KEY=abc\n": 1,
+        "NEXUS_DB_URL=x\n": 1,
+    }
+    for text, code in cases.items():
+        f = tmp_path / "shared.env"
+        f.write_text(text)
+        res = subprocess.run(
+            ["bash", "-c", prog, "bash", str(SETUP_SCRIPT), str(f)], check=False
+        )
+        assert res.returncode == code, text
+
+
 def test_setup_script_is_valid_bash() -> None:
     import subprocess
 
-    script = ROOT / "server" / "deploy" / "setup-ti.sh"
-    assert script.stat().st_mode & 0o111  # executable
+    script = SETUP_SCRIPT
+    if os.name != "nt":  # Windows checkouts have no executable bit
+        assert script.stat().st_mode & 0o111
     subprocess.run(["bash", "-n", str(script)], check=True)
     text = script.read_text()
     # keys are only ever loaded from the TI env file, never written by the script

@@ -1713,8 +1713,14 @@ def _probe_vt(
         )
     except VtAuthError as exc:
         return Check("online virustotal", False, f"{exc}: wrong NEXUS_VT_API_KEY?")
-    except (VtRateLimited, VtError) as exc:
-        return Check("online virustotal", False, str(exc)[:200] or "rate limited")
+    except VtRateLimited:
+        # 429 means the key was accepted but the quota is used up (often by another
+        # client on the same key): not a setup failure, so a warning.
+        return Check(
+            "online virustotal", None, "key accepted but rate limited; try again later"
+        )
+    except VtError as exc:
+        return Check("online virustotal", False, redact(str(exc), cfg.vt_api_key)[:200])
     if summary is None:
         return Check("online virustotal", None, "no token free; try again in a minute")
     return Check(

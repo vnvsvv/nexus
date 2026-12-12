@@ -164,7 +164,18 @@ TODO (R9). Registry only, on the gateway: `NEXUS_DB_URL=... python -m server.reg
 
 Flows (R6), one process per internal interface: `NEXUS_DB_URL=... python -m server.flows --interface ens-lin` (needs `CAP_NET_RAW`). Replay a capture instead: `--pcap file.pcap`. Turn GRO/LRO/GSO/TSO off on the capture interfaces first and check with `ethtool -k`, or packet sizes and bins are wrong. Run one process per internal interface: a routed connection is captured on both, and the copy on the connection's ingress interface is kept as primary (the other gets `duplicate_of`). A suspicious, routed, linked primary flow inserts one `network_alerts` row per connection and sends `NOTIFY nexus_alert` (payload `alert_id`); its `incident_id` comes from the correlator's matched row for that connection, now or when the correlator matches later. Unlinked suspicious flows raise no alert (counter `suspicious_unlinked`).
 
-Threat intel (R7) on the gateway, after the G1 runbook phase 2 (repo in `/opt/nexus/repo`, venv in `/opt/nexus/venv`, PostgreSQL user `nexus`):
+Threat intel (R7) on the gateway. Prerequisites (the script checks them and stops with a hint; it installs nothing):
+```bash
+# PostgreSQL 16 with a role and database "nexus" (lab/gateway/gateway-setup.sh installs PostgreSQL)
+sudo -u postgres createuser -P nexus && sudo -u postgres createdb -O nexus nexus
+sudo git clone https://github.com/vnvsvv/nexus /opt/nexus/repo     # not under /home: the unit has ProtectHome=true
+sudo python3 -m venv /opt/nexus/venv                                # gateway-setup.sh already does this
+cd /opt/nexus/repo && sudo /opt/nexus/venv/bin/pip install -e . -r server/requirements.txt   # run from the repo root (./ml path)
+sudo chmod -R o+rX /opt/nexus                                        # the nexus user reads code + venv
+```
+`gateway-setup.sh` ends with a hint to `pip install -e /opt/nexus/repo/server`; server/ is not a package, use the line above. If the database password contains URL characters (`@ : / ? # & %`), percent-encode them in `NEXUS_DB_URL`. The env files are read literally (like systemd's `EnvironmentFile`): `$`, `&`, `;` and backticks are never expanded. If a `nexus` account with a login shell already exists the script stops (nexus-ti would run as that account); use a system account or set `NEXUS_ALLOW_LOGIN_USER=1`.
+
+Then:
 ```bash
 sudo server/deploy/setup-ti.sh          # user nexus, /etc/nexus/{nexus.env,nexus-ti.env}, init-db, lab file, unit, start, preflight
 # LAST step, when you have the keys:
@@ -172,6 +183,6 @@ sudo nano /etc/nexus/nexus-ti.env       # NEXUS_ABUSECH_AUTH_KEY=...  NEXUS_VT_A
 sudo systemctl restart nexus-ti
 sudo server/deploy/setup-ti.sh --check-online   # downloads each feed once (temp file), 1 VirusTotal lookup (EICAR)
 ```
-The script is idempotent and never overwrites an env file, never touches network, firewall or PostgreSQL users, and refuses to continue if a TI key is found in the shared `/etc/nexus/nexus.env` (only `nexus-ti.service` loads `/etc/nexus/nexus-ti.env`, so `nexus-api` never holds the keys). Without keys nexus-ti already runs: lab indicators, Feodo and URLhaus (if reachable) and enrichment work; MalwareBazaar and VirusTotal wait for the keys. `python -m server.manage ti-check [--online]` is the same preflight (`[OK]`/`[WARN]`/`[FAIL]` per item, exit 1 on a failure). If the lab's NAT adapter is disconnected during a run, load the feeds before (they are kept 30 days); VirusTotal lookups queue in the database and run when the internet is back. Demo: run L1 and open the incident; the destination `192.168.20.10:8443` shows `lab-test`. For a hash hit, drop the EICAR test file into `/lab/bin/` and run it: its sha256 is in the lab file (`lab-test`), and with a VirusTotal key a `virustotal` row (malicious) appears beside it within about a minute.
+The script is idempotent and never overwrites an env file, never touches network, firewall or PostgreSQL users, and refuses to continue (setup and `--check`) if a TI key is found in the shared `/etc/nexus/nexus.env` (only `nexus-ti.service` loads `/etc/nexus/nexus-ti.env`, so `nexus-api` never holds the keys). Without keys nexus-ti already runs: lab indicators, Feodo and URLhaus (if reachable) and enrichment work; MalwareBazaar and VirusTotal wait for the keys. `python -m server.manage ti-check [--online]` is the same preflight (`[OK]`/`[WARN]`/`[FAIL]` per item, exit 1 on a failure; a VirusTotal 429 is a warning, since the key was accepted). A unit edited on the gateway is saved as `nexus-ti.service.bak` before the repo version is installed. `--db-url` applies only when `/etc/nexus/nexus.env` is created; later it prints a warning and the file wins. If the lab's NAT adapter is disconnected during a run, load the feeds before (they are kept 30 days); VirusTotal lookups queue in the database and run when the internet is back. Demo: run L1 and open the incident; the destination `192.168.20.10:8443` shows `lab-test`. For a hash hit, drop the EICAR test file into `/lab/bin/` and run it: its sha256 is in the lab file (`lab-test`), and with a VirusTotal key a `virustotal` row (malicious) appears beside it within about a minute.
 
 Model bundle (R6): extract the reviewed `ids-rf-001` release into `/opt/nexus/models/ids-rf-001`, owned by root and read-only to the `nexus` user, then set `NEXUS_MODEL_DIR` and `NEXUS_MODEL_SHA256` (the digest published in `ml/reports/ids-rf-001.json`). The hash check cannot stop a file being swapped between hashing and loading, so the directory permissions are part of the protection.
