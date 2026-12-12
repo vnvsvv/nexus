@@ -3,12 +3,13 @@
 scapy writes a pcap with a known initiator and IP sizes on every packet-size bin edge, NFStream
 reads it offline with the contract settings, and the features must equal a hand-computed
 vector, and the dataset path (from_dataset_row) on the same flow written as a UQ NetFlow row.
-The V5a tests run the process loop on such pcaps against PostgreSQL (skipped without a test DB).
+The V5a/V5b tests run the process loop on such pcaps against PostgreSQL (skipped without a test DB).
 """
 
 from __future__ import annotations
 
 import math
+import threading
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -91,6 +92,7 @@ def write_pcap(
     client_port: int = 40000,
     server: str = SERVER,
     server_port: int = 80,
+    start: float = T0,
 ) -> Path:
     packets = []
     for i, (sender, flags, ip_size) in enumerate(exchange):
@@ -102,7 +104,7 @@ def write_pcap(
         pkt = IP(src=src, dst=dst) / TCP(sport=sport, dport=dport, flags=flags)
         pkt = Ether() / (pkt / Raw(b"x" * (ip_size - len(pkt))))
         assert len(pkt[IP]) == ip_size
-        pkt.time = T0 + i / 100
+        pkt.time = start + i / 100
         packets.append(pkt)
     wrpcap(str(path), packets)
     return path
@@ -165,16 +167,17 @@ T0_UTC = datetime.fromtimestamp(T0, tz=UTC)
 
 
 class StubClassifier:
-    """Records what it scored; every flow is suspicious."""
+    """Records what it scored; every flow gets `label` (suspicious by default)."""
 
-    def __init__(self) -> None:
+    def __init__(self, label: str = "suspicious") -> None:
+        self.label = label
         self.seen: list[NfLite1] = []
 
     def predict(self, features: NfLite1) -> MLPrediction:
         self.seen.append(features)
         return MLPrediction(
-            label="suspicious",
-            score=0.9,
+            label=self.label,
+            score=0.9 if self.label == "suspicious" else 0.01,
             threshold=0.06,
             model_version="ids-stub-001",
             predicted_at_utc=utc_now_iso(),
@@ -182,7 +185,13 @@ class StubClassifier:
 
 
 def add_connection(
-    engine, client_port: int, *, first=T0_UTC, last=None, gid: str | None = None
+    engine,
+    client_port: int,
+    *,
+    first=T0_UTC,
+    last=None,
+    gid: str | None = None,
+    ingress: str | None = None,
 ) -> str:
     """A conntrack row with the client as initiator (orig direction)."""
     gid = gid or f"gw:conn-test{client_port}"
@@ -198,6 +207,7 @@ def add_connection(
                 first_seen_utc=first,
                 last_seen_utc=last,
                 state="new" if last is None else "closed",
+                ingress_interface=ingress,
             )
         )
     return gid
@@ -208,10 +218,10 @@ def stored(engine) -> list:
         return c.execute(db.gateway_flows.select()).all()
 
 
-def run(engine, pcap: Path, classifier=None) -> Counter:
+def run(engine, pcap: Path, classifier=None, interface: str = "ens-lin") -> Counter:
     classifier = classifier or StubClassifier()
     return process_flows(
-        engine, make_streamer(str(pcap)), "ens-lin", classifier, SETTINGS
+        engine, make_streamer(str(pcap)), interface, classifier, SETTINGS
     )
 
 
@@ -219,7 +229,7 @@ def run(engine, pcap: Path, classifier=None) -> Counter:
 def test_linked_flow_is_stored_scored_and_schema_valid(engine, tmp_path):
     gid = add_connection(engine, 40000)
     stats = run(engine, write_pcap(tmp_path / "known.pcap", EXCHANGE))
-    assert stats == Counter(seen=1, stored=1, linked=1, suspicious=1)
+    assert stats == Counter(seen=1, stored=1, linked=1, suspicious=1, alerts=1)
     [row] = stored(engine)
     assert row.gateway_connection_id == gid
     assert (str(row.src_ip), row.src_port, str(row.dst_ip), row.dst_port) == (
@@ -355,6 +365,7 @@ def test_gateway_internal_flow_is_stored_but_not_scored(engine, tmp_path):
     [row] = stored(engine)
     assert row.scope == "gateway-internal"
     assert row.ml_label is None and row.ml_score is None
+    assert "alerts" not in stats and "suspicious_unlinked" not in stats
 
 
 @requires_db
@@ -408,3 +419,191 @@ def test_bad_model_bundle_stops_the_process_before_any_capture(tmp_path, monkeyp
     )
     with pytest.raises(ModelBundleError):
         flows_mod.main(["--interface", "ens-lin"])
+
+
+# ---------- V5b: interface dedupe and network alerts ----------
+LIN, WIN = "ens-lin", "ens-win"
+
+
+def flow_on(engine, interface: str):
+    [row] = [r for r in stored(engine) if r.capture_interface == interface]
+    return row
+
+
+def alerts(engine) -> list:
+    with engine.connect() as c:
+        return c.execute(db.network_alerts.select()).all()
+
+
+def add_incident_correlation(engine, gid: str, state: str = "matched") -> str:
+    incident_id = "linux-vm-01:INC-TEST-0001"
+    with engine.begin() as c:
+        c.execute(
+            db.incidents.insert().values(
+                endpoint_id="linux-vm-01",
+                incident_id=incident_id,
+                incident_version=1,
+                document={},
+            )
+        )
+        c.execute(
+            db.incident_correlations.insert().values(
+                endpoint_id="linux-vm-01",
+                incident_id=incident_id,
+                incident_version=1,
+                connection_id="c1",
+                gateway_connection_id=gid,
+                state=state,
+            )
+        )
+    return incident_id
+
+
+@requires_db
+def test_ingress_copy_arriving_second_takes_over_and_moves_the_alert(engine, tmp_path):
+    gid = add_connection(engine, 40000, ingress=LIN)
+    pcap = write_pcap(tmp_path / "known.pcap", EXCHANGE)
+    assert run(engine, pcap, interface=WIN)["alerts"] == 1  # alone so far: primary
+    stats = run(engine, pcap, interface=LIN)
+    assert stats["deduplicated"] == 0 and stats["alerts"] == 0
+    lin, win = flow_on(engine, LIN), flow_on(engine, WIN)
+    assert lin.duplicate_of is None and win.duplicate_of == lin.flow_id
+    [alert] = alerts(engine)
+    assert (alert.flow_id, alert.gateway_connection_id) == (lin.flow_id, gid)
+    assert alert.alert_id == flows_mod.make_alert_id(gid)
+
+
+@requires_db
+def test_ingress_copy_first_makes_the_other_copy_a_duplicate(engine, tmp_path):
+    add_connection(engine, 40000, ingress=LIN)
+    pcap = write_pcap(tmp_path / "known.pcap", EXCHANGE)
+    assert run(engine, pcap, interface=LIN)["alerts"] == 1
+    stats = run(engine, pcap, interface=WIN)
+    assert stats["deduplicated"] == 1 and stats["alerts"] == 0
+    lin, win = flow_on(engine, LIN), flow_on(engine, WIN)
+    assert lin.duplicate_of is None and win.duplicate_of == lin.flow_id
+    [alert] = alerts(engine)
+    assert alert.flow_id == lin.flow_id
+
+
+@requires_db
+def test_gateway_originated_connection_keeps_the_first_copy(engine, tmp_path):
+    add_connection(engine, 40000, ingress=None)
+    pcap = write_pcap(tmp_path / "known.pcap", EXCHANGE)
+    run(engine, pcap, interface=WIN)
+    assert run(engine, pcap, interface=LIN)["deduplicated"] == 1
+    win, lin = flow_on(engine, WIN), flow_on(engine, LIN)
+    assert win.duplicate_of is None and lin.duplicate_of == win.flow_id
+    assert [a.flow_id for a in alerts(engine)] == [win.flow_id]
+
+
+@requires_db
+def test_benign_ingress_copy_leaves_the_alert_on_the_copy_that_raised_it(
+    engine, tmp_path
+):
+    """Documented limit: the alert is not withdrawn or moved to a benign primary."""
+    add_connection(engine, 40000, ingress=LIN)
+    pcap = write_pcap(tmp_path / "known.pcap", EXCHANGE)
+    run(engine, pcap, interface=WIN)
+    run(engine, pcap, StubClassifier("benign"), interface=LIN)
+    win = flow_on(engine, WIN)
+    assert win.duplicate_of == flow_on(engine, LIN).flow_id
+    [alert] = alerts(engine)
+    assert (alert.flow_id, alert.ml_label) == (win.flow_id, "suspicious")
+
+
+@requires_db
+def test_flows_far_apart_on_the_same_connection_are_not_copies(engine, tmp_path):
+    """Segments of one long connection (active timeout) start ~60 s apart: not copies."""
+    add_connection(engine, 40000, ingress=LIN)
+    run(engine, write_pcap(tmp_path / "a.pcap", EXCHANGE), interface=LIN)
+    later = write_pcap(tmp_path / "b.pcap", EXCHANGE, start=T0 + 60)
+    run(engine, later, interface=WIN)
+    assert [r.duplicate_of for r in stored(engine)] == [None, None]
+    assert len(alerts(engine)) == 1  # one alert per connection
+
+
+@requires_db
+def test_alert_notifies_once_despite_replay_and_duplicate(engine, tmp_path):
+    gid = add_connection(engine, 40000, ingress=LIN)
+    pcap = write_pcap(tmp_path / "known.pcap", EXCHANGE)
+    with engine.connect() as listener:
+        raw = listener.connection.driver_connection
+        raw.autocommit = True
+        raw.execute(f"LISTEN {flows_mod.NOTIFY_ALERT}")
+        try:
+            run(engine, pcap, interface=LIN)
+            assert run(engine, pcap, interface=LIN) == Counter(seen=1, duplicate=1)
+            run(engine, pcap, interface=WIN)
+            payloads = [
+                n.payload
+                for n in raw.notifies(timeout=2)
+                if n.channel == flows_mod.NOTIFY_ALERT
+            ]
+        finally:
+            raw.execute("UNLISTEN *")
+    assert payloads == [flows_mod.make_alert_id(gid)]
+    assert len(alerts(engine)) == 1
+
+
+@requires_db
+def test_suspicious_unlinked_flow_is_counted_not_alerted_nor_deduped(engine, tmp_path):
+    pcap = write_pcap(tmp_path / "known.pcap", EXCHANGE)
+    for interface in (LIN, WIN):
+        assert run(engine, pcap, interface=interface)["suspicious_unlinked"] == 1
+    assert alerts(engine) == []
+    assert [r.duplicate_of for r in stored(engine)] == [None, None]
+
+
+@requires_db
+def test_benign_linked_flow_raises_no_alert(engine, tmp_path):
+    add_connection(engine, 40000, ingress=LIN)
+    stats = run(
+        engine, write_pcap(tmp_path / "k.pcap", EXCHANGE), StubClassifier("benign")
+    )
+    assert stats["benign"] == 1 and "alerts" not in stats
+    assert alerts(engine) == []
+
+
+@requires_db
+def test_alert_takes_the_incident_the_correlator_already_matched(engine, tmp_path):
+    gid = add_connection(engine, 40000, ingress=LIN)
+    incident_id = add_incident_correlation(engine, gid)
+    run(engine, write_pcap(tmp_path / "k.pcap", EXCHANGE))
+    [alert] = alerts(engine)
+    assert alert.incident_id == incident_id
+
+
+@requires_db
+def test_alert_ignores_a_correlation_that_is_not_matched(engine, tmp_path):
+    add_connection(engine, 40000, ingress=LIN)
+    add_incident_correlation(engine, "gw:conn-test40000", state="ambiguous")
+    run(engine, write_pcap(tmp_path / "k.pcap", EXCHANGE))
+    [alert] = alerts(engine)
+    assert alert.incident_id is None
+
+
+@requires_db
+def test_flow_insert_waits_for_the_connection_lock(engine, tmp_path):
+    """The correlator (or the other interface's process) holding the connection lock
+    blocks the insert until it commits, so neither side misses the other's row."""
+    gid = add_connection(engine, 40000, ingress=LIN)
+    pcap = write_pcap(tmp_path / "k.pcap", EXCHANGE)
+    with engine.begin() as holder:
+        db.lock_connection(holder, gid)
+        worker = threading.Thread(target=run, args=(engine, pcap))
+        worker.start()
+        worker.join(timeout=1.5)
+        assert worker.is_alive() and stored(engine) == []
+    worker.join(timeout=10)
+    assert not worker.is_alive() and len(stored(engine)) == 1
+
+
+@requires_db
+def test_suspicious_duplicate_of_a_benign_primary_raises_no_alert(engine, tmp_path):
+    """Section 5.5: the ingress copy's verdict is the one shown."""
+    add_connection(engine, 40000, ingress=LIN)
+    pcap = write_pcap(tmp_path / "known.pcap", EXCHANGE)
+    run(engine, pcap, StubClassifier("benign"), interface=LIN)
+    assert run(engine, pcap, interface=WIN)["deduplicated"] == 1
+    assert alerts(engine) == []
