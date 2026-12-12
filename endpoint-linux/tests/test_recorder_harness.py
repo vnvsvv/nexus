@@ -4,19 +4,31 @@ Every input here is SYNTHETIC: hand-made export folders built from the canonical
 fixture, and hand-written counter dictionaries. No lab or live data.
 """
 
+import ast
 import hashlib
 import json
+import os
+import re
+import signal
 from copy import deepcopy
 from dataclasses import fields
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
 import pytest
 from nexus_endpoint_core.engine import EngineStats
-from nexus_endpoint_core.incident import BuilderStats
+from nexus_endpoint_core.incident import (
+    BuilderStats,
+    IncidentBuilder,
+    IncidentBuilderError,
+)
 from nexus_endpoint_core.publisher import PublishResult
-from nexus_endpoint_core.store import ExportReport, StoreStats
+from nexus_endpoint_core.store import ExportReport, IncidentStore, StoreStats
+from nexus_eval.__main__ import main as m7_main
 
+from nexus_contracts import HostEvent, Incident
+from nexus_contracts.loader import validate_against_schema
 from tools import recorder_harness as harness
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -462,3 +474,790 @@ def test_every_counter_is_classified_exactly_once(source):
     # And nothing is classified that does not exist.
     for label, table in harness.CLASSIFICATION.items():
         assert set(table.get(source, ())) <= set(names), (label, source)
+
+
+# =============================================================================== run
+# Every event, process, PID, port and time below is SYNTHETIC (made up for the test).
+# Core's output from them is real: the harness drives the real engine, builder, store,
+# publisher and the real lab writer.
+
+ENDPOINT = "linux-vm-01"
+START = datetime(2026, 11, 15, 10, 0, 0, tzinfo=UTC)
+PYTHON, BASH = "/usr/bin/python3.11", "/usr/bin/bash"
+STORE_ID = re.compile(r"^linux-vm-01:INC-\d{8}T\d{6}-[0-9a-f]{32}$")
+
+
+def stamp(seconds):
+    moment = START + timedelta(seconds=seconds)
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class Story:
+    """SYNTHETIC HostEvents in file order, and L2/L3 manifest steps for them."""
+
+    def __init__(self):
+        self.procs, self.events, self.count = {}, [], 0
+
+    def proc(self, name, pid, binary, t, parent=None):
+        self.procs[name] = {"pid": pid, "binary": binary, "start": t, "parent": parent}
+
+    def event(self, kind, name, t, **extra):
+        self.count += 1
+        p = self.procs[name]
+        body = {
+            "event_id": f"{ENDPOINT}:evt-{self.count:012x}",
+            "endpoint_id": ENDPOINT,
+            "os": "linux",
+            "timestamp_utc": stamp(t),
+            "event_type": kind,
+            "process_instance_id": f"{ENDPOINT}:{name}",
+            "pid": p["pid"],
+            "binary": p["binary"],
+            "process_start_time_utc": stamp(p["start"]),
+        }
+        if p["parent"]:
+            body["parent_process_instance_id"] = f"{ENDPOINT}:{p['parent']}"
+            body["ppid"] = self.procs[p["parent"]]["pid"]
+        self.events.append(HostEvent.model_validate(body | extra))
+
+    def start(self, name, t=None):
+        self.event("process_start", name, self.procs[name]["start"] if t is None else t)
+
+    def connect(self, name, t, port, sport):
+        network = {
+            "protocol": "TCP",
+            "direction": "outbound",
+            "src_ip": "192.168.10.10",
+            "src_port": sport,
+            "dst_ip": "192.168.20.10",
+            "dst_port": port,
+        }
+        self.event("network_connect", name, t, network=network)
+
+    def proc_step(self, name, t):
+        p = self.procs[name]
+        return {
+            "kind": "process",
+            "pid": p["pid"],
+            "binary": p["binary"],
+            "observed_at_utc": stamp(t),
+        }
+
+    def conn_step(self, name, t, port, sport):
+        return {
+            "kind": "connection",
+            "pid": self.procs[name]["pid"],
+            "protocol": "TCP",
+            "direction": "outbound",
+            "src_ip": "192.168.10.10",
+            "src_port": sport,
+            "dst_ip": "192.168.20.10",
+            "dst_port": port,
+            "start_utc": stamp(t - 0.001),
+            "end_utc": stamp(t + 0.001),
+        }
+
+    def lines(self):
+        return [e.model_dump_json(exclude_none=True) for e in self.events]
+
+
+def manifest(scenario, t0, t1, steps, ports):
+    return {
+        "scenario": scenario,
+        "endpoint_id": ENDPOINT,
+        "start_utc": stamp(t0),
+        "end_utc": stamp(t1),
+        "steps": steps,
+        "planned_targets": [{"dst_ip": "192.168.20.10", "dst_port": p} for p in ports],
+    }
+
+
+def l3_story(binary=PYTHON, ports=30):
+    """SYNTHETIC L3: one scanner, `ports` distinct ports 0.2 s apart. NX-LIN-002 fires at
+    the 15th port; every further port is a repeat."""
+    s = Story()
+    s.proc("scan", 900, binary, 0.0)
+    s.start("scan")
+    steps = [s.proc_step("scan", 0.1)]
+    for k in range(1, ports + 1):
+        s.connect("scan", k / 5, 9099 + k, 50000 + k)
+        steps.append(s.conn_step("scan", k / 5, 9099 + k, 50000 + k))
+    return s, [manifest("L3", 0, 7, steps, [9099 + k for k in range(1, ports + 1)])]
+
+
+def context_kept_story():
+    """SYNTHETIC: the a4b "context kept" story (generate_a4b_fixtures.context_story with one
+    scanner). R1 (beacon-a) is detected; R2 (beacon-b) repeats NX-LIN-003 under the same
+    shell and Core merges it into R1's incident as context."""
+    s = Story()
+    s.proc("sh", 500, BASH, 0.0)
+    s.proc("p1", 901, "/lab/bin/beacon-a", 1.0, "sh")
+    s.proc("noise", 960, PYTHON, 2.0, "sh")
+    s.proc("p2", 902, "/lab/bin/beacon-b", 30.0, "sh")
+    s.start("sh")
+    s.start("p1")
+    s.connect("p1", 1.2, 9001, 50001)
+    s.start("noise")
+    for k in range(5):
+        s.connect("noise", 2.0 + 0.05 * k, 7000 + k, 30000 + k)
+    s.start("p2")
+    s.connect("p2", 30.2, 9002, 50002)
+    s.proc("scan0", 950, PYTHON, 40.0, "sh")
+    s.start("scan0")
+    for k in range(15):
+        s.connect("scan0", 40.0 + 0.1 * (k + 1), 9100 + k, 52000 + k)
+    s.start("sh", 600.0)  # moves event time on so the incident closes
+    manifests = [
+        manifest(
+            "L2",
+            0.5,
+            8,
+            [s.proc_step("p1", 1.1), s.conn_step("p1", 1.2, 9001, 50001)],
+            [9001],
+        ),
+        manifest(
+            "L2",
+            29.5,
+            37,
+            [s.proc_step("p2", 30.1), s.conn_step("p2", 30.2, 9002, 50002)],
+            [9002],
+        ),
+    ]
+    return s, manifests
+
+
+def two_roots_story():
+    """SYNTHETIC: two unrelated L2 beacons, so two incidents; the second also repeats."""
+    s = Story()
+    s.proc("m1", 901, "/lab/bin/beacon-a", 0.0)
+    s.proc("m2", 902, "/lab/bin/beacon-b", 20.0)
+    s.start("m1")
+    s.connect("m1", 0.2, 9001, 50001)
+    s.start("m2")
+    s.connect("m2", 20.2, 9002, 50002)
+    s.connect("m2", 20.4, 9003, 50003)
+    return s, []
+
+
+def write_inputs(base, lines, manifests):
+    base.mkdir(parents=True, exist_ok=True)
+    events = base / "events.jsonl"
+    events.write_text("".join(line + "\n" for line in lines))
+    directory = base / "manifests"
+    directory.mkdir()
+    for index, item in enumerate(manifests):
+        (directory / f"{index}.json").write_text(json.dumps(item))
+    return events, directory
+
+
+def run_harness(tmp_path, story, *extra, label="synthetic", lines=None):
+    s, manifests = story
+    events, directory = write_inputs(
+        tmp_path / "in", s.lines() if lines is None else lines, manifests
+    )
+    run_dir = tmp_path / "run"
+    argv = [
+        "run",
+        "--events",
+        str(events),
+        "--manifests",
+        str(directory),
+        "--endpoint-id",
+        ENDPOINT,
+        "--run-dir",
+        str(run_dir),
+        "--input-label",
+        label,
+        *extra,
+    ]
+    return harness.main(argv), run_dir
+
+
+def status(run_dir):
+    return json.loads((run_dir / "run-status.json").read_text())
+
+
+def run_json(run_dir):
+    return json.loads((run_dir / "run.json").read_text())
+
+
+def summary_line(run_dir):
+    return json.loads((run_dir / "records.jsonl").read_text().splitlines()[-1])
+
+
+def m7(run_dir):
+    out = run_dir / "m7"
+    argv = [
+        "compare",
+        "--incidents",
+        str(run_dir / "incidents.json"),
+        "--manifests",
+        str(run_dir / "manifests"),
+        "--suppression-records",
+        str(run_dir / "records.jsonl"),
+        "--out",
+        str(out / "report.md"),
+        "--json-out",
+        str(out / "report.json"),
+        "--provenance",
+        "synthetic",
+    ]
+    out.mkdir()
+    code = m7_main(argv)
+    return code, json.loads((out / "report.json").read_text()) if code == 0 else None
+
+
+# --- real Core, real store (synthetic events) ---
+
+
+def test_l3_end_to_end_is_complete_and_m7_reads_it(tmp_path):
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 0
+    assert status(run_dir) == {
+        "status": "FINISHED",
+        "evidence_set": "COMPLETE",
+        "reasons": [],
+        "detection_loss": False,
+    }
+    record = run_json(run_dir)
+    combined, published = record["combine"], record["counters"]["publish"]
+    assert combined["manifest_keys"] == published["inserted"] > 0
+    assert combined["problems"] == []
+    # Each exported file's bytes hash to the SHA-256 Core stored for it.
+    for line in (run_dir / "export/manifest.jsonl").read_text().splitlines():
+        entry = json.loads(line)
+        data = (
+            run_dir
+            / "export"
+            / harness.export_file_name(entry["incident_id"], entry["version"])
+        ).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == entry["sha256"]
+    incidents = json.loads((run_dir / "incidents.json").read_text())
+    assert len(incidents) == published["inserted"]
+    for incident in incidents:
+        Incident.model_validate(incident)
+        assert validate_against_schema("incident", incident) == []
+        assert STORE_ID.fullmatch(
+            incident["incident_id"]
+        )  # id_factory = store.new_incident_id
+    assert record["writer_summary"]["recording_failures"] == 0
+    assert record["writer_summary"]["records"] > 0  # the repeats after the 15th port
+    assert summary_line(run_dir) == record["writer_summary"]
+    code, report = m7(run_dir)
+    assert code == 0
+    assert [r["status"] for r in report["runs"]] == ["EVALUATED"]
+
+
+def test_run_json_records_provenance_limits_and_hashes(tmp_path):
+    code, run_dir = run_harness(
+        tmp_path,
+        l3_story(),
+        "--max-pending-bytes",
+        "5000000",
+        "--max-suppression-records",
+        "64",
+    )
+    assert code == 0
+    record = run_json(run_dir)
+    assert record["labels"]["events"] == "synthetic"
+    assert record["labels"]["pipeline"] == "offline replay through real Core"
+    assert record["python"]["harness"].startswith("3.")
+    assert record["python"]["conversion"] == "not applicable (synthetic input)"
+    assert record["limits"]["store"]["max_pending_bytes"] == 5000000
+    assert (
+        record["limits"]["store"]["max_pending_rows"]
+        == record["limits"]["store"]["max_rows"]
+        == 20000
+    )
+    assert record["limits"]["incident"]["max_suppression_records"] == 64
+    assert record["limits"]["publish_every_seconds"] == 1.0
+    assert record["cli"]["max_pending_bytes"] == 5000000
+    assert record["git"]["head"] and "dirty" in record["git"]
+    assert record["high_water"]["max_suppression_records"] == 64
+    assert record["high_water"]["occurrence_records"] >= 1
+    assert record["counters"]["harness"]["publish_rounds"] >= 1
+    assert record["export_report"]["failed"] == record["export_report"]["corrupt"] == 0
+    hashed = record["files"]
+    for name in (
+        "input/events.jsonl",
+        "manifests/0.json",
+        "records.jsonl",
+        "incidents.json",
+        "combine-report.json",
+        "export/manifest.jsonl",
+        "store/incidents.db",
+        "harness.log",
+    ):
+        assert (
+            hashed[name] == hashlib.sha256((run_dir / name).read_bytes()).hexdigest()
+        ), name
+    # The processed input is a byte copy of the given file.
+    assert (run_dir / "input/events.jsonl").read_bytes() == (
+        tmp_path / "in/events.jsonl"
+    ).read_bytes()
+    assert "synthetic" in (run_dir / "input/SOURCE.md").read_text()
+
+
+def test_context_kept_story_gives_a_certified_context_only_from_real_records(tmp_path):
+    """Neither the records nor the incidents are hand-written stand-ins."""
+    code, run_dir = run_harness(tmp_path, context_kept_story())
+    assert code == 0, status(run_dir)
+    record = run_json(run_dir)
+    assert record["writer_summary"]["recording_failures"] == 0
+    lines = [
+        json.loads(x) for x in (run_dir / "records.jsonl").read_text().splitlines()[:-1]
+    ]
+    assert any(
+        r["disposition"] == "merged" and r["evidence"] == "complete" for r in lines
+    )
+    code, report = m7(run_dir)
+    assert code == 0
+    rows = {r["manifest"]["name"]: r for r in report["runs"]}
+    assert rows["0.json"]["status"] == "EVALUATED"
+    assert rows["1.json"]["status"] == "CONTEXT_ONLY"
+    assert "provisional" not in rows["1.json"]
+    assert report["suppression_record_input"]["records_file_complete"] is True
+
+
+def test_real_store_full_is_incomplete(tmp_path):
+    code, run_dir = run_harness(tmp_path, two_roots_story(), "--max-pending-rows", "1")
+    assert code == 4
+    record = run_json(run_dir)
+    assert record["counters"]["publish"]["refused"] > 0
+    assert record["pending_versions_at_end"] > 0
+    assert "VERSIONS_NOT_PERSISTED" in status(run_dir)["reasons"]
+    assert status(run_dir)["evidence_set"] == "INCOMPLETE"
+    # Core names a record's version when it FREEZES it, not when the store accepts it: the
+    # repeat's record is written naming a version that was refused and never exported.
+    exported = {
+        (i["incident_id"], i["incident_version"])
+        for i in json.loads((run_dir / "incidents.json").read_text())
+    }
+    named = [
+        json.loads(x) for x in (run_dir / "records.jsonl").read_text().splitlines()[:-1]
+    ]
+    assert named and all(
+        (r["incident_id"], r["incident_version"]) not in exported for r in named
+    )
+
+
+def test_real_export_failure_is_incomplete(tmp_path, monkeypatch):
+    """A different file already at an export target: Core refuses to overwrite it."""
+    persisted, original_persist, original_export = (
+        [],
+        IncidentStore.persist,
+        IncidentStore.export_versions,
+    )
+
+    def spy_persist(self, batch):
+        batch = list(batch)
+        persisted.extend((p.incident_id, p.version) for p in batch)
+        return original_persist(self, batch)
+
+    def export_with_a_stranger(self, dest, **kwargs):
+        dest = Path(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        incident_id, version = persisted[0]
+        (dest / harness.export_file_name(incident_id, version)).write_bytes(
+            b"not the stored bytes"
+        )
+        return original_export(self, dest, **kwargs)
+
+    monkeypatch.setattr(IncidentStore, "persist", spy_persist)
+    monkeypatch.setattr(IncidentStore, "export_versions", export_with_a_stranger)
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    assert run_json(run_dir)["export_report"]["failed"] == 1
+    assert "EXPORT_FAILED" in status(run_dir)["reasons"]
+
+
+def test_real_eviction_is_incomplete_and_the_high_water_mark_is_reported(tmp_path):
+    """A /lab/bin/ scanner: after the 15th port every connect repeats NX-LIN-002 AND
+    NX-LIN-003 in one process() call, so a one-record buffer must evict."""
+    code, run_dir = run_harness(
+        tmp_path, l3_story(binary="/lab/bin/scan-sim"), "--max-suppression-records", "1"
+    )
+    assert code == 4
+    record = run_json(run_dir)
+    assert record["writer_summary"]["lost"] >= 1
+    assert "RECORD_FILE_INCOMPLETE" in status(run_dir)["reasons"]
+    assert record["high_water"] == {
+        "occurrence_records": 1,
+        "occurrences_waiting": record["high_water"]["occurrences_waiting"],
+        "max_suppression_records": 1,
+        "sampled": "after every event and every publish round",
+    }
+
+
+# --- refusals ---
+
+
+def test_refuses_a_run_folder_that_is_not_empty(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "records.jsonl").write_text("")
+    s, manifests = l3_story()
+    events, directory = write_inputs(tmp_path / "in", s.lines(), manifests)
+    argv = [
+        "run",
+        "--events",
+        str(events),
+        "--manifests",
+        str(directory),
+        "--endpoint-id",
+        ENDPOINT,
+        "--run-dir",
+        str(run_dir),
+        "--input-label",
+        "synthetic",
+    ]
+    assert harness.main(argv) == 1
+    assert sorted(p.name for p in run_dir.iterdir()) == ["records.jsonl"]
+
+
+def test_status_file_is_written_first_and_says_running(tmp_path, monkeypatch):
+    seen = []
+    original = harness.read_events
+
+    def watching(path):
+        seen.append(status(path.parent.parent))
+        yield from original(path)
+
+    monkeypatch.setattr(harness, "read_events", watching)
+    code, _ = run_harness(tmp_path, l3_story())
+    assert code == 0
+    assert seen == [
+        {
+            "status": "RUNNING",
+            "evidence_set": "INCOMPLETE",
+            "reasons": ["run not finished"],
+        }
+    ]
+
+
+def test_a_store_that_cannot_open_refuses_and_says_so(tmp_path, monkeypatch):
+    from nexus_endpoint_core.store import StoreLocked
+
+    def locked(*args, **kwargs):
+        raise StoreLocked("locked")
+
+    monkeypatch.setattr(IncidentStore, "open", locked)
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 1
+    assert status(run_dir) == {
+        "status": "REFUSED",
+        "evidence_set": "INCOMPLETE",
+        "reasons": ["REFUSED_TO_START"],
+        "error_type": "StoreLocked",
+    }
+    assert (
+        not (run_dir / "records.jsonl").exists() and not (run_dir / "run.json").exists()
+    )
+
+
+GIT_SHA = "1" * 40
+MEASURED = [
+    "--capture-date",
+    "2026-12-01",
+    "--capture-host",
+    "linux-vm-01",
+    "--conversion-host",
+    "linux-vm-01",
+    "--conversion-python",
+    "3.11.18",
+]
+
+
+def fake_git(dirty=False, head=GIT_SHA, error=None):
+    return lambda root: {"head": head, "dirty": dirty, "error": error}
+
+
+@pytest.mark.parametrize(
+    "git,env,extra",
+    [
+        (fake_git(dirty=True), GIT_SHA, MEASURED),  # dirty tree
+        (fake_git(), "2" * 40, MEASURED),  # NEXUS_GIT_SHA is not HEAD
+        (fake_git(), None, MEASURED),  # NEXUS_GIT_SHA unset
+        (fake_git(head=None, error="git_unavailable"), GIT_SHA, MEASURED),
+        (fake_git(), GIT_SHA, MEASURED[:6]),  # conversion Python not declared
+    ],
+    ids=["dirty", "sha_differs", "sha_unset", "no_git", "metadata_missing"],
+)
+def test_a_measured_run_refuses_before_writing_anything(
+    tmp_path, monkeypatch, git, env, extra
+):
+    monkeypatch.setattr(harness, "git_state", git)
+    if env is None:
+        monkeypatch.delenv("NEXUS_GIT_SHA", raising=False)
+    else:
+        monkeypatch.setenv("NEXUS_GIT_SHA", env)
+    code, run_dir = run_harness(tmp_path, l3_story(), *extra, label="measured-replayed")
+    assert code == 1
+    assert not run_dir.exists()
+
+
+def test_allow_dirty_runs_a_measured_input_and_marks_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "git_state", fake_git(dirty=True))
+    monkeypatch.setenv("NEXUS_GIT_SHA", GIT_SHA)
+    code, run_dir = run_harness(
+        tmp_path, l3_story(), *MEASURED, "--allow-dirty", label="measured-replayed"
+    )
+    assert code == 0
+    record = run_json(run_dir)
+    assert record["git"] | {"error": None} == {
+        "head": GIT_SHA,
+        "dirty": True,
+        "allow_dirty_used": True,
+        "nexus_git_sha_env": GIT_SHA,
+        "error": None,
+    }
+    assert record["labels"]["pipeline"] == "offline replay through real Core, not live"
+    declared = record["operator_declared"]
+    assert declared["note"] == "declared by the operator, not verified by the harness"
+    assert declared["conversion_python"] == "3.11.18"
+    assert (
+        record["python"]["conversion"]
+        == "3.11.18 (declared by the operator, not verified by the harness)"
+    )
+    assert (
+        record["labels"]["conversion"]
+        == "on the capture host (declared by the operator)"
+    )
+    source = (run_dir / "input/SOURCE.md").read_text()
+    assert "declared by the operator, not verified by the harness" in source
+
+
+def test_a_measured_conversion_off_host_is_labelled(tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "git_state", fake_git())
+    monkeypatch.setenv("NEXUS_GIT_SHA", GIT_SHA)
+    extra = MEASURED[:4] + ["--conversion-host", "laptop", *MEASURED[6:]]
+    code, run_dir = run_harness(tmp_path, l3_story(), *extra, label="measured-replayed")
+    assert code == 0
+    assert run_json(run_dir)["labels"]["conversion"] == (
+        "converted off-host: hash and user attributes are not from the capture host"
+    )
+
+
+def test_a_dirty_tree_is_only_recorded_for_a_synthetic_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "git_state", fake_git(dirty=True))
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 0
+    assert run_json(run_dir)["git"]["dirty"] is True
+    assert run_json(run_dir)["git"]["allow_dirty_used"] is False
+
+
+# --- fault injection ---
+
+
+def test_a_failing_drain_makes_the_record_file_incomplete(tmp_path, monkeypatch):
+    def broken(self):
+        raise RuntimeError("drain failed")
+
+    monkeypatch.setattr(IncidentBuilder, "drain_suppression_records", broken)
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    summary = summary_line(run_dir)
+    assert "lost" not in summary and summary["recording_failures"] >= 1
+    assert "RECORD_FILE_INCOMPLETE" in status(run_dir)["reasons"]
+
+
+def test_a_refused_ack_makes_the_run_incomplete(tmp_path, monkeypatch):
+    def refuse(self, pending):
+        raise IncidentBuilderError("refused")
+
+    monkeypatch.setattr(IncidentBuilder, "ack", refuse)
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    assert run_json(run_dir)["counters"]["publish"]["ack_errors"] > 0
+    assert {"ACK_REFUSED", "VERSIONS_NOT_PERSISTED"} <= set(status(run_dir)["reasons"])
+
+
+def test_a_corrupt_export_report_makes_the_run_incomplete(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        IncidentStore,
+        "export_versions",
+        lambda self, dest, **kw: ExportReport(corrupt=1),
+    )
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    assert "EXPORT_CORRUPT" in status(run_dir)["reasons"]
+
+
+def test_an_end_step_that_raises_does_not_stop_the_others(tmp_path, monkeypatch):
+    def broken(self, dest, **kwargs):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(IncidentStore, "export_versions", broken)
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    assert "END_STEP_FAILED:export" in status(run_dir)["reasons"]
+    assert summary_line(run_dir)["kind"] == "summary"  # the writer was still closed
+    assert (run_dir / "incidents.json").exists()  # combine still ran
+    assert run_json(run_dir)["end_step_failures"] == {"export": "OSError"}
+
+
+def interrupting(after, action):
+    """`read_events` that runs `action` once `after` lines were read (also after the last)."""
+
+    def events(path):
+        number = 0
+        with open(path, "rb") as handle:
+            for number, line in enumerate(handle, 1):
+                yield line
+                if number == after:
+                    action()
+        if number < after:
+            action()
+
+    return events
+
+
+def interrupt():
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize(
+    "action",
+    [interrupt, lambda: os.kill(os.getpid(), signal.SIGTERM)],
+    ids=["ctrl_c", "sigterm"],
+)
+def test_an_interrupt_still_publishes_exports_and_closes(tmp_path, monkeypatch, action):
+    before = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(harness, "read_events", interrupting(20, action))
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    final = status(run_dir)
+    assert final["evidence_set"] == "INCOMPLETE" and "INTERRUPTED" in final["reasons"]
+    record = run_json(run_dir)
+    assert record["interrupted"] is True
+    assert record["counters"]["harness"]["input_lines"] == 20
+    assert summary_line(run_dir)["kind"] == "summary"
+    assert (
+        record["counters"]["publish"]["inserted"] > 0
+    )  # the 15-port detection was published
+    assert (
+        record["combine"]["manifest_keys"] == record["counters"]["publish"]["inserted"]
+    )
+    assert signal.getsignal(signal.SIGTERM) == before  # the handler is restored
+
+
+def test_an_interrupt_with_every_check_passing_is_still_incomplete(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        harness, "read_events", interrupting(99, interrupt)
+    )  # after the last line
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    assert status(run_dir)["reasons"] == ["INTERRUPTED"]
+
+
+def test_an_unexpected_loop_error_is_a_harness_error_without_its_text(
+    tmp_path, monkeypatch
+):
+    def fail():
+        raise RuntimeError("SECRET-COMMAND-LINE")
+
+    monkeypatch.setattr(harness, "read_events", interrupting(20, fail))
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    assert "HARNESS_ERROR" in status(run_dir)["reasons"]
+    assert run_json(run_dir)["harness_error"] == "RuntimeError"
+    assert summary_line(run_dir)["kind"] == "summary"
+    for path in run_dir.rglob("*"):
+        if path.is_file():
+            assert b"SECRET-COMMAND-LINE" not in path.read_bytes(), path
+
+
+def test_invalid_lines_and_rejected_events_are_counted_never_repaired(tmp_path):
+    s, manifests = l3_story()
+    lines = s.lines()
+    bad_time = json.loads(lines[1]) | {
+        "event_id": f"{ENDPOINT}:evt-ffffffffffff",
+        "timestamp_utc": "not-a-time",
+    }
+    lines[1:1] = ["not json", json.dumps({"event_id": "x"}), json.dumps(bad_time), ""]
+    code, run_dir = run_harness(tmp_path, (s, manifests), lines=lines)
+    assert code == 0  # the evidence set is complete; the losses are reported separately
+    record = run_json(run_dir)
+    harness_counters = record["counters"]["harness"]
+    assert (
+        harness_counters["input_lines_invalid"],
+        harness_counters["events_apply_rejected"],
+    ) == (3, 1)
+    assert status(run_dir)["detection_loss"] is True
+    assert {
+        "counter": "harness.input_lines_invalid",
+        "value": 3,
+        "reason": "LOSS",
+    } in record["verdict"]["detection_losses"]
+
+
+@pytest.mark.parametrize("fails", [1, 2], ids=["retry_succeeds", "retry_fails"])
+def test_a_refused_process_call_gets_one_round_and_one_retry(
+    tmp_path, monkeypatch, fails
+):
+    original, calls = IncidentBuilder.process, {"n": 0}
+
+    def flaky(self, graph, event, result):
+        if result.matches and calls["n"] < fails:
+            calls["n"] += 1
+            raise IncidentBuilderError("capacity")
+        return original(self, graph, event, result)
+
+    monkeypatch.setattr(IncidentBuilder, "process", flaky)
+    _, run_dir = run_harness(tmp_path, l3_story())
+    counters = run_json(run_dir)["counters"]["harness"]
+    assert counters["process_retries"] == 1
+    assert counters["events_refused"] == fails - 1
+    assert status(run_dir)["detection_loss"] is (fails == 2)
+
+
+def test_strict_flag_reaches_the_builder(tmp_path, monkeypatch):
+    seen, original = [], IncidentBuilder.__init__
+
+    def spy(self, *args, **kwargs):
+        seen.append(kwargs.get("strict"))
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(IncidentBuilder, "__init__", spy)
+    run_harness(tmp_path / "a", l3_story())
+    run_harness(tmp_path / "b", l3_story(), "--strict")
+    assert seen == [False, True]
+
+
+# --- static guards (plan sections 1 and 7) ---
+
+SOURCE = Path(harness.__file__).read_text()
+
+
+def test_the_harness_never_acknowledges_persists_or_flushes_itself():
+    """Only Publisher.publish acknowledges and persists (plan section 1 step 6)."""
+    called = {
+        node.func.attr
+        for node in ast.walk(ast.parse(SOURCE))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    assert not called & {"ack", "persist", "resolve", "flush"}
+
+
+def test_the_harness_imports_no_network_delivery_or_response_code():
+    imported = set()
+    for node in ast.walk(ast.parse(SOURCE)):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            imported |= {node.module or ""} | {
+                f"{node.module}.{a.name}" for a in node.names
+            }
+    forbidden = (
+        "httpx",
+        "socket",
+        "requests",
+        "urllib.request",
+        "http.client",
+        "transport",
+        "Deliverer",
+        "response",
+    )
+    assert not [name for name in imported if any(word in name for word in forbidden)]

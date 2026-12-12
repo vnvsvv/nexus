@@ -1,12 +1,16 @@
 """Recorder harness for M7 context-only evaluation (plan: claude-output m7/harness/plan.md,
 revision 2 with the revision 3 reason codes and counter classification).
 
-A small lab evaluation driver, not the agent loop (A8). This commit holds the two pure
-parts: `combine` (plan section 1 step 14) rebuilds one incidents.json from Core's export
-folder and checks every file against its manifest; `judge` (sections 4.3 and 4.4) decides
-whether the evidence set is COMPLETE and, separately, whether a detection was lost.
+A small lab evaluation driver, not the agent loop (A8). `run` feeds HostEvent JSON Lines,
+one by one, through the real Core pieces in the documented order (graph, rule engine,
+incident builder), publishes through Core's Publisher into Core's store, drains Core's
+suppression records with the lab writer, then exports, combines and judges (plan
+section 1). `combine` (step 14) rebuilds one incidents.json from Core's export folder and
+checks every file against its manifest; `judge` (sections 4.3 and 4.4) decides whether the
+evidence set is COMPLETE and, separately, whether a detection was lost.
 
-Nothing here detects, builds incidents, responds or opens a socket.
+Nothing here detects, builds incidents, acknowledges, delivers, responds or opens a socket:
+Core does all of that except delivery and response, which nothing here calls.
 """
 
 from __future__ import annotations
@@ -14,12 +18,35 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
+import math
+import os
+import platform
 import re
+import signal
+import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import asdict, fields
+from datetime import UTC, datetime, timedelta
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+
+from nexus_endpoint_core import ProcessGraph, RuleEngine, load_rules, parse_utc
+from nexus_endpoint_core.incident import (
+    IncidentBuilder,
+    IncidentBuilderError,
+    IncidentFlushError,
+    IncidentLimits,
+)
+from nexus_endpoint_core.publisher import Publisher, PublishResult
+from nexus_endpoint_core.recorder import producer_metadata
+from nexus_endpoint_core.store import IncidentStore, StoreLimits
+from tools.suppression_record_writer import SuppressionRecordWriter
+
+from nexus_contracts import HostEvent
 
 COMPLETE, INCOMPLETE = "COMPLETE", "INCOMPLETE"
 EXIT_COMPLETE, EXIT_REFUSED, EXIT_INCOMPLETE = 0, 1, 4
@@ -352,9 +379,15 @@ def _json_bytes(value: Any) -> bytes:
 
 
 def write_new(path: Path, data: bytes) -> None:
-    """Write a new file; an existing one is evidence and is never overwritten."""
-    with open(path, "xb") as handle:
-        handle.write(data)
+    """Write a new file and fsync it; an existing one is evidence and is never overwritten."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def write_combined(
@@ -467,6 +500,598 @@ def judge(facts: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+# ----------------------------------------------------------------------------- run
+
+LOG = logging.getLogger("recorder_harness")
+REPO_ROOT = Path(os.path.realpath(__file__)).parents[2]
+SYNTHETIC, MEASURED = "synthetic", "measured-replayed"
+DECLARED = "declared by the operator, not verified by the harness"
+SAMPLED = "after every event and every publish round"
+_ENDPOINT = re.compile(r"^[a-z0-9-]+$")
+_GIT_SHA = re.compile(r"[0-9a-f]{40}")
+_MEASURED_ARGS = (
+    "capture_date",
+    "capture_host",
+    "conversion_host",
+    "conversion_python",
+)
+
+
+class Refused(Exception):
+    """The run refuses to start; nothing has been written."""
+
+
+def read_events(path: Path) -> Iterator[bytes]:
+    """The input lines, in file order (a seam for interrupt tests)."""
+    with open(path, "rb") as handle:
+        yield from handle
+
+
+def git_state(root: Path) -> dict[str, Any]:
+    """HEAD and whether the tree is dirty, read with git itself (no shell)."""
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        ).stdout.strip()
+        porcelain = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {"head": None, "dirty": None, "error": "git_unavailable"}
+    return {"head": head, "dirty": bool(porcelain.strip()), "error": None}
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_status(run_dir: Path, value: Mapping[str, Any]) -> None:
+    """Replace run-status.json atomically (temp file, fsync, rename, fsync of the folder)."""
+    temp = run_dir / "run-status.json.tmp"
+    temp.unlink(missing_ok=True)
+    write_new(temp, _json_bytes(value))
+    os.replace(temp, run_dir / "run-status.json")
+    _fsync_dir(run_dir)
+
+
+class _JsonLines(logging.Formatter):
+    """One JSON object per line. Exception text and tracebacks are never written."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        moment = datetime.fromtimestamp(record.created, UTC)
+        return json.dumps(
+            {
+                "time": moment.isoformat(timespec="milliseconds").replace(
+                    "+00:00", "Z"
+                ),
+                "level": record.levelname,
+                "logger": record.name,
+                "message": record.getMessage(),
+            },
+            ensure_ascii=False,
+        )
+
+
+def _limits(args: argparse.Namespace) -> tuple[StoreLimits, IncidentLimits]:
+    """Plan section 4: rows are never delivered, so max_rows = max_pending_rows."""
+    if not math.isfinite(args.publish_every_seconds) or args.publish_every_seconds <= 0:
+        raise ValueError("--publish-every-seconds must be a positive number")
+    if args.max_suppression_records < 1:
+        raise ValueError("--max-suppression-records must be at least 1 (recording on)")
+    store = StoreLimits(
+        max_rows=args.max_pending_rows,
+        max_pending_rows=args.max_pending_rows,
+        max_pending_bytes=args.max_pending_bytes,
+    )
+    return store, IncidentLimits(max_suppression_records=args.max_suppression_records)
+
+
+def _check_git(args: argparse.Namespace) -> dict[str, Any]:
+    """Plan rev 2 change 2, as decided: every non-synthetic run is strict."""
+    state = git_state(REPO_ROOT)
+    env = (os.environ.get("NEXUS_GIT_SHA") or "").strip().lower()
+    record = {
+        "head": state["head"],
+        "dirty": state["dirty"],
+        "allow_dirty_used": bool(args.allow_dirty and state["dirty"]),
+        "nexus_git_sha_env": env or None,
+        "error": state["error"],
+    }
+    if args.input_label == SYNTHETIC:
+        return record
+    if state["error"] or not state["head"]:
+        raise Refused("git is unavailable: a measured run must name its commit")
+    if state["dirty"] and not args.allow_dirty:
+        raise Refused(
+            "the git tree is dirty (--allow-dirty overrides; run.json marks it)"
+        )
+    if not _GIT_SHA.fullmatch(env) or env != state["head"]:
+        raise Refused("NEXUS_GIT_SHA must be set to git HEAD: records carry it")
+    return record
+
+
+def _preflight(args: argparse.Namespace) -> dict[str, Any]:
+    """Every refusal that needs no output; raises Refused before anything is written."""
+    run_dir = Path(args.run_dir)
+    if run_dir.exists() and (not run_dir.is_dir() or any(run_dir.iterdir())):
+        raise Refused("the run folder must be new and empty")
+    if not Path(args.events).is_file():
+        raise Refused("--events is not a file")
+    if not Path(args.manifests).is_dir():
+        raise Refused("--manifests is not a folder")
+    if not _ENDPOINT.fullmatch(args.endpoint_id):
+        raise Refused("--endpoint-id must match ^[a-z0-9-]+$")
+    try:
+        store_limits, incident_limits = _limits(args)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    if args.input_label == MEASURED:
+        missing = [n for n in _MEASURED_ARGS if not (getattr(args, n) or "").strip()]
+        if missing:
+            flags = ", ".join("--" + n.replace("_", "-") for n in missing)
+            raise Refused(f"a measured run needs {flags} (declared by the operator)")
+    return {"git": _check_git(args), "store": store_limits, "incident": incident_limits}
+
+
+def _labels(args: argparse.Namespace) -> dict[str, str]:
+    """Plan section 3."""
+    if args.input_label == SYNTHETIC:
+        return {
+            "events": "synthetic",
+            "manifests": "synthetic",
+            "pipeline": "offline replay through real Core",
+        }
+    same_host = args.conversion_host.strip() == args.capture_host.strip()
+    return {
+        "capture": f"measured (lab VM, {args.capture_date}; {DECLARED})",
+        "events": "adapter replay of the measured capture",
+        "manifests": "measured (scenario writer)",
+        "pipeline": "offline replay through real Core, not live",
+        "conversion": (
+            "on the capture host (declared by the operator)"
+            if same_host
+            else "converted off-host: hash and user attributes are not from the capture host"
+        ),
+        "command_line": (
+            "main.py --replay omits command_line by default; no Linux rule reads it"
+        ),
+    }
+
+
+def _declared(args: argparse.Namespace) -> dict[str, str] | None:
+    if args.input_label != MEASURED:
+        return None
+    return {name: getattr(args, name) for name in _MEASURED_ARGS} | {"note": DECLARED}
+
+
+def _source_text(
+    args: argparse.Namespace, events_sha: str, labels: Mapping[str, str]
+) -> str:
+    lines = [
+        "# Input of this run",
+        "",
+        f"- input label: `{args.input_label}`",
+        (
+            f"- events file given: `{args.events}` (copied verbatim to `input/events.jsonl`,"
+            f" SHA-256 `{events_sha}`; the copy is what was processed)"
+        ),
+        f"- manifests given: `{args.manifests}` (every `*.json` copied verbatim to `manifests/`)",
+        "",
+        "## Labels",
+        "",
+        *[f"- {key}: {value}" for key, value in labels.items()],
+    ]
+    declared = _declared(args)
+    if declared:
+        lines += ["", f"## Metadata {DECLARED}", ""]
+        lines += [f"- {k}: {v}" for k, v in declared.items() if k != "note"]
+    if args.input_label == SYNTHETIC:
+        lines += [
+            "",
+            "Synthetic events stay synthetic even though Core's output from them is real.",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def _versions() -> dict[str, str]:
+    out = {}
+    for name in ("nexus-endpoint-core", "nexus-contracts", "pydantic", "jsonschema"):
+        try:
+            out[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            out[name] = "unknown"
+    return out
+
+
+class _Run:
+    """One harness run (plan section 1 steps 1-15). Single-threaded; Core's calling contract."""
+
+    def __init__(self, args: argparse.Namespace, checked: Mapping[str, Any]) -> None:
+        self.args = args
+        self.dir = Path(args.run_dir)
+        self.git = checked["git"]
+        self.store_limits: StoreLimits = checked["store"]
+        self.incident_limits: IncidentLimits = checked["incident"]
+        self.cadence = timedelta(seconds=args.publish_every_seconds)
+        self.started = _utc_now()
+        self.counters = {name: 0 for name in HARNESS_COUNTERS}
+        self.published = {f.name: 0 for f in fields(PublishResult)}
+        self.high_water = {"occurrence_records": 0, "occurrences_waiting": 0}
+        self.next_due: datetime | None = None
+        self.interrupted = False
+        self.harness_error: str | None = None
+        self.end_step_failures: dict[str, str] = {}
+        self.pending_at_end: int | None = None
+        self.export_report: dict[str, int] | None = None
+        self.writer_summary: dict[str, Any] | None = None
+        self.store_stats: dict[str, int] | None = None
+        self.combine_report: dict[str, Any] | None = None
+        self.retained_at_end: list[str] | None = None
+        self.store: IncidentStore | None = None
+        self.log_handler: logging.Handler | None = None
+
+    # ---------------------------------------------------------------- setup (steps 1-7)
+    def start_logging(self) -> None:
+        handler = logging.FileHandler(self.dir / "harness.log", encoding="utf-8")
+        handler.setFormatter(_JsonLines())
+        handler.setLevel(logging.INFO)
+        root = logging.getLogger()
+        self.previous_level = root.level
+        root.addHandler(handler)
+        root.setLevel(min(root.level or logging.WARNING, logging.INFO))
+        self.log_handler = handler
+
+    def stop_logging(self) -> None:
+        if self.log_handler is not None:
+            root = logging.getLogger()
+            root.removeHandler(self.log_handler)
+            root.setLevel(self.previous_level)
+            self.log_handler.close()
+            self.log_handler = None
+
+    def copy_inputs(self) -> None:
+        (self.dir / "input").mkdir(mode=0o700)
+        write_new(self.dir / "input/events.jsonl", Path(self.args.events).read_bytes())
+        (self.dir / "manifests").mkdir(mode=0o700)
+        for item in sorted(Path(self.args.manifests).glob("*.json")):
+            if item.is_file():
+                write_new(self.dir / "manifests" / item.name, item.read_bytes())
+        events_sha = _sha256_file(self.dir / "input/events.jsonl")
+        text = _source_text(self.args, events_sha, _labels(self.args))
+        write_new(self.dir / "input/SOURCE.md", text.encode("utf-8"))
+
+    def build(self) -> None:
+        rules = load_rules(self.args.rules, strict=True)
+        self.graph = ProcessGraph()
+        self.engine = RuleEngine(rules, endpoint_id=self.args.endpoint_id, strict=True)
+        self.store = IncidentStore.open(
+            self.dir / "store/incidents.db",
+            self.store_limits,
+            endpoint_id=self.args.endpoint_id,
+            export_dir=self.dir / "export",
+            on_corrupt="refuse",
+        )
+        self.builder = IncidentBuilder(
+            self.engine,
+            os="linux",
+            limits=self.incident_limits,
+            id_factory=self.store.new_incident_id,
+            strict=self.args.strict,
+        )
+        self.publisher = Publisher(self.builder, self.store)
+        self.producer = producer_metadata()
+        self.writer = SuppressionRecordWriter(
+            self.dir / "records.jsonl", self.builder, self.producer
+        )
+
+    # ---------------------------------------------------------------- loop (steps 8-9)
+    def sample(self) -> Mapping[str, int]:
+        sizes = self.builder.retained_sizes()
+        for name in self.high_water:
+            self.high_water[name] = max(self.high_water[name], sizes[name])
+        return sizes
+
+    def publish_round(self, kind: str | None = None) -> PublishResult | None:
+        """Step 9: Publisher.publish() (the only persist and ack), then writer.drain()."""
+        self.counters["publish_rounds"] += 1
+        if kind:
+            self.counters[kind] += 1
+        result = None
+        try:
+            result = self.publisher.publish()
+        except IncidentFlushError:
+            # Core persisted and acknowledged the others; this round's counts are not
+            # returned with the error, so the count cross-check fails closed.
+            self.counters["flush_errors"] += 1
+            LOG.error("publish round: some incidents could not be frozen")
+        if result is not None:
+            for name in self.published:
+                self.published[name] += getattr(result, name)
+        self.writer.drain()
+        self.sample()
+        return result
+
+    def handle(self, line: bytes) -> None:
+        self.counters["input_lines"] += 1
+        try:
+            event = HostEvent.model_validate_json(line)
+        except ValueError:
+            self.counters["input_lines_invalid"] += 1  # counted, never repaired
+            return
+        try:
+            self.graph.apply(event)
+        except ValueError:
+            self.counters["events_apply_rejected"] += 1  # the graph is unchanged
+            return
+        result = self.engine.evaluate(self.graph, event)
+        try:
+            self.builder.process(self.graph, event, result)
+        except IncidentBuilderError:
+            # Core README "Integration boundaries": release what can be released, then
+            # retry the same result once, before the next apply.
+            self.publish_round()
+            self.counters["process_retries"] += 1
+            try:
+                self.builder.process(self.graph, event, result)
+            except IncidentBuilderError:
+                self.counters["events_refused"] += 1
+                LOG.error("an event's detections were refused by the builder twice")
+        self.counters["events_processed"] += 1
+        moment = parse_utc(event.timestamp_utc)
+        sizes = self.sample()
+        if self.next_due is None:
+            self.next_due = moment + self.cadence
+        if moment >= self.next_due:
+            self.publish_round()
+            self.next_due = moment + self.cadence
+        elif (
+            2 * sizes["occurrence_records"]
+            >= self.incident_limits.max_suppression_records
+        ):
+            self.publish_round("early_rounds")
+
+    def loop(self) -> None:
+        try:
+            for line in read_events(self.dir / "input/events.jsonl"):
+                self.handle(line)
+        except KeyboardInterrupt:
+            self.interrupted = True
+            LOG.warning("interrupted: input reading stopped")
+        # An unexpected error is handled like an interrupt (plan revision 3).
+        except Exception as exc:  # noqa: BLE001
+            self.harness_error = type(exc).__name__
+            LOG.error("event loop stopped by %s", self.harness_error)
+
+    # ---------------------------------------------------------------- end (steps 10-14)
+    def end_step(self, name: str, action: Any) -> None:
+        try:
+            action()
+        # Every end step still runs, whatever the previous one raised.
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
+            if isinstance(exc, KeyboardInterrupt):
+                self.interrupted = True
+            self.end_step_failures[name] = type(exc).__name__
+            LOG.error("end step %s failed: %s", name, type(exc).__name__)
+
+    def final_publish(self) -> None:
+        """Step 10: rounds until nothing is pending, a round makes no progress, or 3."""
+        for _ in range(3):
+            before = self.builder.state_sizes()["pending_versions"]
+            result = self.publish_round("final_rounds")
+            after = self.builder.state_sizes()["pending_versions"]
+            if after == 0 or (
+                result is not None and result.acked == 0 and after >= before
+            ):
+                break
+        self.pending_at_end = self.builder.state_sizes()["pending_versions"]
+
+    def export(self) -> None:
+        self.export_report = asdict(self.store.export_versions(self.dir / "export"))
+
+    def close_writer(self) -> None:
+        self.writer_summary = self.writer.close()
+
+    def read_store_stats(self) -> None:
+        self.store_stats = asdict(self.store.stats())
+
+    def combine(self) -> None:
+        incidents, report = combine(self.dir / "export")
+        write_combined(self.dir, incidents, report)
+        self.combine_report = report
+
+    def finish(self) -> None:
+        self.end_step("final_publish", self.final_publish)
+        self.retained_at_end = list(self.builder.incident_ids())
+        self.end_step("export", self.export)
+        self.end_step("writer_close", self.close_writer)
+        self.end_step("store_stats", self.read_store_stats)
+        self.end_step("store_close", self.store.close)
+        self.end_step("combine", self.combine)
+
+    # ---------------------------------------------------------------- step 15
+    def facts(self) -> dict[str, Any]:
+        return {
+            "interrupted": self.interrupted,
+            "harness_error": self.harness_error,
+            "end_step_failures": self.end_step_failures,
+            "writer_summary": self.writer_summary,
+            "combine_report": self.combine_report,
+            "pending_versions_at_end": self.pending_at_end,
+            "counters": {
+                "engine": asdict(self.engine.stats()),
+                "builder": asdict(self.builder.stats()),
+                "harness": dict(self.counters),
+                "publish": dict(self.published),
+                "store": self.store_stats,
+                "export": self.export_report,
+            },
+        }
+
+    def file_hashes(self) -> dict[str, str]:
+        skip = {"run.json", "run-status.json", "run-status.json.tmp"}
+        return {
+            path.relative_to(self.dir).as_posix(): _sha256_file(path)
+            for path in sorted(self.dir.rglob("*"))
+            if path.is_file() and path.relative_to(self.dir).as_posix() not in skip
+        }
+
+    def record(
+        self, facts: Mapping[str, Any], verdict: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        cli = {k: v for k, v in vars(self.args).items() if k != "handler"}
+        conversion = (
+            f"{self.args.conversion_python} ({DECLARED})"
+            if self.args.input_label == MEASURED
+            else "not applicable (synthetic input)"
+        )
+        combined = self.combine_report or {}
+        return {
+            "harness": {
+                "name": "endpoint-linux/tools/recorder_harness.py",
+                "sha256": _sha256_file(Path(os.path.realpath(__file__))),
+                "not_the_agent_loop": "lab evaluation driver; A8 replaces it for any live claim",
+            },
+            "started_utc": self.started,
+            "finished_utc": _utc_now(),
+            "git": self.git,
+            "producer": self.producer,
+            "python": {
+                "harness": platform.python_version(),
+                "implementation": sys.implementation.name,
+                "conversion": conversion,
+            },
+            "packages": _versions(),
+            "cli": cli,
+            "labels": _labels(self.args),
+            "operator_declared": _declared(self.args),
+            "limits": {
+                "store": asdict(self.store_limits),
+                "incident": asdict(self.incident_limits),
+                "publish_every_seconds": self.args.publish_every_seconds,
+                "early_round_at_occurrence_records": (
+                    self.incident_limits.max_suppression_records / 2
+                ),
+                "builder_strict": self.args.strict,
+            },
+            "high_water": self.high_water
+            | {
+                "max_suppression_records": self.incident_limits.max_suppression_records,
+                "sampled": SAMPLED,
+            },
+            "interrupted": self.interrupted,
+            "harness_error": self.harness_error,
+            "end_step_failures": self.end_step_failures,
+            "pending_versions_at_end": self.pending_at_end,
+            "incidents_retained_at_end": self.retained_at_end,
+            "export_report": self.export_report,
+            "writer_summary": self.writer_summary,
+            "combine": {
+                key: combined.get(key)
+                for key in ("manifest_keys", "combined", "excluded", "problems")
+            },
+            "counters": facts["counters"],
+            "verdict": verdict,
+            "files": self.file_hashes(),
+            "not_covered": [
+                "no Deliverer, no HTTP, no response code: nothing is sent or executed",
+                "M7 is a separate command; quote its report with this run's evidence_set",
+            ],
+        }
+
+
+def _run_command(args: argparse.Namespace) -> int:
+    try:
+        checked = _preflight(args)
+    except Refused as why:
+        print(json.dumps({"refused": str(why)}), file=sys.stderr)
+        return EXIT_REFUSED
+    run = _Run(args, checked)
+    run.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    run.dir.chmod(0o700)
+    # Step 1: an honest "not finished" status exists before anything else.
+    write_status(
+        run.dir,
+        {
+            "status": "RUNNING",
+            "evidence_set": INCOMPLETE,
+            "reasons": ["run not finished"],
+        },
+    )
+    try:
+        run.start_logging()
+        run.copy_inputs()
+        run.build()
+    except Exception as exc:  # noqa: BLE001 - refused to start: the status says why
+        if run.store is not None:
+            run.store.close()
+        run.stop_logging()
+        write_status(
+            run.dir,
+            {
+                "status": "REFUSED",
+                "evidence_set": INCOMPLETE,
+                "reasons": ["REFUSED_TO_START"],
+                "error_type": type(exc).__name__,
+            },
+        )
+        print(json.dumps({"refused": type(exc).__name__}), file=sys.stderr)
+        return EXIT_REFUSED
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def on_sigterm(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt  # plan section 4.3: SIGTERM is handled like Ctrl-C
+
+    signal.signal(signal.SIGTERM, on_sigterm)
+    try:
+        run.loop()
+        run.finish()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    facts = run.facts()
+    verdict = judge(facts)
+    run.stop_logging()  # harness.log is complete before it is hashed
+    write_new(run.dir / "run.json", _json_bytes(run.record(facts, verdict)))
+    write_status(
+        run.dir,
+        {
+            "status": "FINISHED",
+            "evidence_set": verdict["evidence_set"],
+            "reasons": verdict["reasons"],
+            "detection_loss": verdict["detection_loss"],
+        },
+    )
+    print(
+        json.dumps(
+            {"evidence_set": verdict["evidence_set"], "reasons": verdict["reasons"]}
+        )
+    )
+    return EXIT_COMPLETE if verdict["evidence_set"] == COMPLETE else EXIT_INCOMPLETE
+
+
 # ----------------------------------------------------------------------------- CLI
 
 
@@ -502,6 +1127,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="new folder for incidents.json and combine-report.json",
     )
     combine_cmd.set_defaults(handler=_combine_command)
+
+    run_cmd = commands.add_parser("run", help="one harness run (plan section 1)")
+    run_cmd.add_argument("--events", required=True, help="HostEvent JSON Lines")
+    run_cmd.add_argument(
+        "--manifests", required=True, help="folder of scenario manifests"
+    )
+    run_cmd.add_argument("--endpoint-id", required=True)
+    run_cmd.add_argument("--run-dir", required=True, help="new, empty run folder")
+    run_cmd.add_argument("--input-label", required=True, choices=[SYNTHETIC, MEASURED])
+    run_cmd.add_argument("--rules", default=str(REPO_ROOT / "contracts/rules"))
+    run_cmd.add_argument("--publish-every-seconds", type=float, default=1.0)
+    run_cmd.add_argument("--max-suppression-records", type=int, default=1024)
+    run_cmd.add_argument(
+        "--max-pending-rows",
+        type=int,
+        default=20000,
+        help="StoreLimits max_pending_rows and max_rows (nothing delivers rows)",
+    )
+    run_cmd.add_argument(
+        "--max-pending-bytes",
+        type=int,
+        default=StoreLimits().max_pending_bytes,
+        help="StoreLimits max_pending_bytes; every row stays pending",
+    )
+    run_cmd.add_argument(
+        "--strict",
+        action="store_true",
+        help="IncidentBuilder strict mode (default off)",
+    )
+    run_cmd.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="let a measured run start on a dirty git tree (marked in run.json)",
+    )
+    for name in _MEASURED_ARGS:
+        run_cmd.add_argument(
+            "--" + name.replace("_", "-"), help=f"measured runs: {DECLARED}"
+        )
+    run_cmd.set_defaults(handler=_run_command)
     return parser
 
 
