@@ -666,7 +666,11 @@ def detection_rates(results: list[dict[str, Any]]) -> dict[str, Any]:
                 detected, supplied - (context_only - provisional)
             )
             | {"label": "informational"}
-            | ({"provisional": True} if provisional else {}),
+            | (
+                {"provisional": True, "provisional_context_only_runs": provisional}
+                if provisional
+                else {}
+            ),
         }
 
     scenarios = sorted({row["scenario"] for row in results})
