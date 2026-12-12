@@ -10,6 +10,9 @@ import json
 import os
 import re
 import signal
+import subprocess
+import sys
+import time
 from copy import deepcopy
 from dataclasses import fields
 from datetime import UTC, datetime, timedelta
@@ -283,6 +286,12 @@ def complete_facts():
             "write_failed": 0,
         },
         "combine_report": {"problems": [], "manifest_keys": 3},
+        "records_cross_check": {
+            "records_checked": 2,
+            "records_naming_a_version": 2,
+            "records_naming_unexported_version": 0,
+            "unreadable_lines": 0,
+        },
         "pending_versions_at_end": 0,
         "counters": {
             "engine": zeros(EngineStats) | {"events_received": 40, "rules_enabled": 3},
@@ -370,6 +379,18 @@ CONDITIONS = {
     ),
     "interrupted": (change(["interrupted"], True), "INTERRUPTED"),
     "harness_error": (change(["harness_error"], "RuntimeError"), "HARNESS_ERROR"),
+    "record_version_not_exported": (
+        change(["records_cross_check", "records_naming_unexported_version"], 1),
+        "RECORD_VERSION_NOT_EXPORTED",
+    ),
+    "unreadable_record_line": (
+        change(["records_cross_check", "unreadable_lines"], 1),
+        "RECORD_FILE_INCOMPLETE",
+    ),
+    "cross_check_unknown": (
+        change(["records_cross_check"], None),
+        "END_STEP_FAILED:records_cross_check",
+    ),
 }
 
 
@@ -474,6 +495,69 @@ def test_every_counter_is_classified_exactly_once(source):
     # And nothing is classified that does not exist.
     for label, table in harness.CLASSIFICATION.items():
         assert set(table.get(source, ())) <= set(names), (label, source)
+
+
+# --- records cross-check (every version a record names must be exported) ---
+
+
+def record_line(incident_id, version, **extra):
+    """SYNTHETIC: only the fields the cross-check reads, plus whatever `extra` adds."""
+    body = {"incident_id": incident_id, "incident_version": version} | extra
+    return json.dumps(body, sort_keys=True) + "\n"
+
+
+SUMMARY_LINE = json.dumps({"kind": "summary", "records": 0}) + "\n"
+
+
+def test_cross_check_counts_records_naming_a_version_that_was_not_exported(tmp_path):
+    path = tmp_path / "records.jsonl"
+    path.write_text(
+        record_line(ID_A, 1)
+        + record_line(ID_A, 2)  # not exported
+        + record_line(ID_B, 1)
+        + record_line(ID_B, 1)  # the same unexported key twice counts twice
+        + record_line(None, None)  # rejected / unsupported: names no incident
+        + record_line(ID_A, None)  # names an incident, no version: not checked
+        + SUMMARY_LINE
+    )
+    report = harness.records_cross_check(path, {(ID_A, 1)})
+    assert report == {
+        "records_checked": 6,
+        "records_naming_a_version": 4,
+        "records_naming_unexported_version": 3,
+        "unreadable_lines": 0,
+    }
+    # Counts only: never an incident id or any other record content.
+    assert ID_A not in json.dumps(report) and ID_B not in json.dumps(report)
+
+
+def test_cross_check_of_a_complete_record_file_finds_nothing(tmp_path):
+    path = tmp_path / "records.jsonl"
+    path.write_text(record_line(ID_A, 1) + record_line(ID_B, 3) + SUMMARY_LINE)
+    report = harness.records_cross_check(path, {(ID_A, 1), (ID_B, 3), (ID_B, 4)})
+    assert report["records_naming_unexported_version"] == 0
+    assert report["records_naming_a_version"] == 2
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["not json\n", "[1, 2]\n", record_line(ID_A, True), record_line(ID_A, "1")],
+    ids=["unparsable", "not_an_object", "version_is_bool", "version_is_text"],
+)
+def test_cross_check_counts_lines_it_cannot_read(tmp_path, bad):
+    """A line the check cannot read could name an unexported version: fail closed."""
+    path = tmp_path / "records.jsonl"
+    path.write_text(record_line(ID_A, 1) + bad + SUMMARY_LINE)
+    report = harness.records_cross_check(path, {(ID_A, 1)})
+    assert report["unreadable_lines"] == 1
+    assert report["records_naming_a_version"] == 1
+
+
+def test_cross_check_counts_a_torn_last_line(tmp_path):
+    path = tmp_path / "records.jsonl"
+    path.write_text(record_line(ID_A, 1) + record_line(ID_B, 1)[:20])
+    report = harness.records_cross_check(path, {(ID_A, 1), (ID_B, 1)})
+    assert (report["records_checked"], report["unreadable_lines"]) == (2, 1)
 
 
 # =============================================================================== run
@@ -743,6 +827,13 @@ def test_l3_end_to_end_is_complete_and_m7_reads_it(tmp_path):
     assert record["writer_summary"]["recording_failures"] == 0
     assert record["writer_summary"]["records"] > 0  # the repeats after the 15th port
     assert summary_line(run_dir) == record["writer_summary"]
+    # Every record names an exported version (the reasons above are empty too).
+    assert record["records_cross_check"] == {
+        "records_checked": record["writer_summary"]["records"],
+        "records_naming_a_version": record["writer_summary"]["records"],
+        "records_naming_unexported_version": 0,
+        "unreadable_lines": 0,
+    }
     code, report = m7(run_dir)
     assert code == 0
     assert [r["status"] for r in report["runs"]] == ["EVALUATED"]
@@ -825,7 +916,8 @@ def test_real_store_full_is_incomplete(tmp_path):
     record = run_json(run_dir)
     assert record["counters"]["publish"]["refused"] > 0
     assert record["pending_versions_at_end"] > 0
-    assert "VERSIONS_NOT_PERSISTED" in status(run_dir)["reasons"]
+    reasons = status(run_dir)["reasons"]
+    assert {"VERSIONS_NOT_PERSISTED", "RECORD_VERSION_NOT_EXPORTED"} <= set(reasons)
     assert status(run_dir)["evidence_set"] == "INCOMPLETE"
     # Core names a record's version when it FREEZES it, not when the store accepts it: the
     # repeat's record is written naming a version that was refused and never exported.
@@ -838,6 +930,10 @@ def test_real_store_full_is_incomplete(tmp_path):
     ]
     assert named and all(
         (r["incident_id"], r["incident_version"]) not in exported for r in named
+    )
+    # The harness itself now catches it, by count only.
+    assert record["records_cross_check"]["records_naming_unexported_version"] == len(
+        named
     )
 
 
@@ -916,6 +1012,9 @@ def test_refuses_a_run_folder_that_is_not_empty(tmp_path):
 
 
 def test_status_file_is_written_first_and_says_running(tmp_path, monkeypatch):
+    """The first status already carries both SHAs and the dirty flag."""
+    monkeypatch.setattr(harness, "git_state", fake_git(dirty=True))
+    monkeypatch.setenv("NEXUS_GIT_SHA", "2" * 40)  # synthetic: recorded, not refused
     seen = []
     original = harness.read_events
 
@@ -931,11 +1030,26 @@ def test_status_file_is_written_first_and_says_running(tmp_path, monkeypatch):
             "status": "RUNNING",
             "evidence_set": "INCOMPLETE",
             "reasons": ["run not finished"],
+            "git": {
+                "head": GIT_SHA,
+                "dirty": True,
+                "allow_dirty_used": False,
+                "nexus_git_sha_env": "2" * 40,
+                "error": None,
+            },
         }
     ]
 
 
-def test_a_store_that_cannot_open_refuses_and_says_so(tmp_path, monkeypatch):
+def tree(run_dir):
+    """Every path under the run folder with its bytes (None for a folder)."""
+    return {
+        p.relative_to(run_dir).as_posix(): None if p.is_dir() else p.read_bytes()
+        for p in sorted(run_dir.rglob("*"))
+    }
+
+
+def test_a_store_that_cannot_open_refuses_and_lists_what_it_left(tmp_path, monkeypatch):
     from nexus_endpoint_core.store import StoreLocked
 
     def locked(*args, **kwargs):
@@ -944,14 +1058,48 @@ def test_a_store_that_cannot_open_refuses_and_says_so(tmp_path, monkeypatch):
     monkeypatch.setattr(IncidentStore, "open", locked)
     code, run_dir = run_harness(tmp_path, l3_story())
     assert code == 1
-    assert status(run_dir) == {
+    final = status(run_dir)
+    assert final | {"git": None} == {
         "status": "REFUSED",
         "evidence_set": "INCOMPLETE",
         "reasons": ["REFUSED_TO_START"],
         "error_type": "StoreLocked",
+        "git": None,
+        "files_left_behind": [
+            "harness.log",
+            "input/SOURCE.md",
+            "input/events.jsonl",
+            "manifests/0.json",
+        ],
+        "folders_left_behind": ["input", "manifests"],
     }
+    assert final["git"]["head"]
     assert (
         not (run_dir / "records.jsonl").exists() and not (run_dir / "run.json").exists()
+    )
+
+
+def test_a_refusal_after_the_store_opened_deletes_nothing(tmp_path, monkeypatch):
+    """The writer fails after Core created the store: everything stays and is listed."""
+
+    def no_writer(*args, **kwargs):
+        raise OSError("cannot create records.jsonl")
+
+    monkeypatch.setattr(harness, "SuppressionRecordWriter", no_writer)
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 1
+    final = status(run_dir)
+    assert final["error_type"] == "OSError"
+    left = tree(run_dir)
+    assert "store/incidents.db" in final["files_left_behind"]
+    # The list is exactly what is on disk (besides the status file itself).
+    assert final["files_left_behind"] == sorted(
+        name
+        for name, data in left.items()
+        if data is not None and name != "run-status.json"
+    )
+    assert final["folders_left_behind"] == sorted(
+        name for name, data in left.items() if data is None
     )
 
 
@@ -1096,6 +1244,19 @@ def test_an_end_step_that_raises_does_not_stop_the_others(tmp_path, monkeypatch)
     assert run_json(run_dir)["end_step_failures"] == {"export": "OSError"}
 
 
+def test_a_failing_records_cross_check_is_an_end_step_failure(tmp_path, monkeypatch):
+    def broken(path, keys):
+        raise OSError("SECRET-PATH unreadable")
+
+    monkeypatch.setattr(harness, "records_cross_check", broken)
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    assert status(run_dir)["reasons"] == ["END_STEP_FAILED:records_cross_check"]
+    record = run_json(run_dir)
+    assert record["records_cross_check"] is None
+    assert b"SECRET-PATH" not in (run_dir / "harness.log").read_bytes()
+
+
 def interrupting(after, action):
     """`read_events` that runs `action` once `after` lines were read (also after the last)."""
 
@@ -1224,6 +1385,142 @@ def test_strict_flag_reaches_the_builder(tmp_path, monkeypatch):
     run_harness(tmp_path / "a", l3_story())
     run_harness(tmp_path / "b", l3_story(), "--strict")
     assert seen == [False, True]
+
+
+# --- the real command line, in a child process ---
+
+
+def cli(*argv):
+    """`python tools/recorder_harness.py ...` from endpoint-linux, as an operator runs it."""
+    command = [sys.executable, "tools/recorder_harness.py", *argv]
+    env = os.environ | {"PYTHONPATH": str(ROOT / "endpoint-linux")}
+    return command, {"cwd": ROOT / "endpoint-linux", "env": env}
+
+
+def run_args(events, manifests, run_dir):
+    return [
+        "run",
+        "--events",
+        str(events),
+        "--manifests",
+        str(manifests),
+        "--endpoint-id",
+        ENDPOINT,
+        "--run-dir",
+        str(run_dir),
+        "--input-label",
+        "synthetic",
+    ]
+
+
+def busy_lines(n):
+    """SYNTHETIC: one process, n connects 1 ms apart to 10 ports (several seconds of work)."""
+    s = Story()
+    s.proc("noise", 960, PYTHON, 0.0)
+    s.start("noise")
+    s.connect("noise", 0.001, 7000, 30000)
+    start, connect = s.lines()
+    template = json.loads(connect)
+    lines = [start]
+    for k in range(n):
+        network = template["network"] | {
+            "dst_port": 7000 + k % 10,
+            "src_port": 30000 + k % 20000,
+        }
+        lines.append(
+            json.dumps(
+                template
+                | {
+                    "event_id": f"{ENDPOINT}:evt-{k + 2:012x}",
+                    "timestamp_utc": stamp(0.001 * (k + 1)),
+                    "network": network,
+                }
+            )
+        )
+    return lines
+
+
+def test_sigkill_leaves_running_incomplete_and_no_summary(tmp_path):
+    """A real child process killed inside its event loop: no handler can run."""
+    events, manifests = write_inputs(tmp_path / "in", busy_lines(60000), [])
+    run_dir = tmp_path / "run"
+    command, options = cli(*run_args(events, manifests, run_dir))
+    child = subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options
+    )
+    try:
+        deadline = time.monotonic() + 60
+        # The writer's file is created last in setup, right before the event loop.
+        while not (run_dir / "records.jsonl").exists():
+            assert child.poll() is None, "the harness ended before its loop started"
+            assert time.monotonic() < deadline, "the harness never reached its loop"
+            time.sleep(0.01)
+        assert child.poll() is None  # still working through 60000 events
+        child.send_signal(signal.SIGKILL)
+        child.wait(timeout=30)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    assert child.returncode == -signal.SIGKILL
+    assert status(run_dir) == {
+        "status": "RUNNING",
+        "evidence_set": "INCOMPLETE",
+        "reasons": ["run not finished"],
+        "git": status(run_dir)["git"],
+    }
+    assert b'"kind":"summary"' not in (run_dir / "records.jsonl").read_bytes()
+    assert not (run_dir / "run.json").exists()
+    assert not (run_dir / "incidents.json").exists()
+
+
+def test_command_line_end_to_end_then_refuses_the_same_folder(tmp_path):
+    s, manifests = l3_story()
+    events, directory = write_inputs(tmp_path / "in", s.lines(), manifests)
+    run_dir = tmp_path / "run"
+    command, options = cli(*run_args(events, directory, run_dir))
+    first = subprocess.run(
+        command, check=False, capture_output=True, text=True, timeout=300, **options
+    )
+    assert first.returncode == 0, first.stderr
+    assert json.loads(first.stdout.splitlines()[-1]) == {
+        "evidence_set": "COMPLETE",
+        "reasons": [],
+    }
+    assert status(run_dir)["status"] == "FINISHED"
+    for name in (
+        "run-status.json",
+        "run.json",
+        "harness.log",
+        "input/events.jsonl",
+        "input/SOURCE.md",
+        "manifests/0.json",
+        "store/incidents.db",
+        "export/manifest.jsonl",
+        "incidents.json",
+        "combine-report.json",
+        "records.jsonl",
+    ):
+        assert (run_dir / name).is_file(), name
+    assert summary_line(run_dir)["recording_failures"] == 0
+    assert not (run_dir / "run-status.json.tmp").exists()
+
+    def snapshot():
+        return {
+            name: (data, (run_dir / name).stat().st_mtime_ns)
+            for name, data in tree(run_dir).items()
+        }
+
+    before = snapshot()
+    second = subprocess.run(
+        command, check=False, capture_output=True, text=True, timeout=300, **options
+    )
+    assert second.returncode == 1
+    assert json.loads(second.stderr.splitlines()[-1]) == {
+        "refused": "the run folder must be new and empty"
+    }
+    assert second.stdout == ""
+    assert snapshot() == before  # not one byte or timestamp changed
 
 
 # --- static guards (plan sections 1 and 7) ---

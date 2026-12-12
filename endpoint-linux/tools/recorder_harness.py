@@ -1,5 +1,6 @@
 """Recorder harness for M7 context-only evaluation (plan: claude-output m7/harness/plan.md,
-revision 2 with the revision 3 reason codes and counter classification).
+revision 2 with the revision 3 reason codes and counter classification, and revision 4:
+the git rule, setup refusals that delete nothing, and RECORD_VERSION_NOT_EXPORTED).
 
 A small lab evaluation driver, not the agent loop (A8). `run` feeds HostEvent JSON Lines,
 one by one, through the real Core pieces in the documented order (graph, rule engine,
@@ -372,6 +373,53 @@ def combine(export_dir: Path | str) -> tuple[list[dict[str, Any]], dict[str, Any
     return incidents, report
 
 
+def records_cross_check(
+    records_path: Path, exported: set[tuple[str, int]]
+) -> dict[str, int]:
+    """Every record that names an (incident_id, incident_version) must name an exported key.
+
+    Core names a record's version when it freezes it, not when the store accepts it, so a
+    refused version can be named by a record and never exported. Counts only: no incident
+    id or other record content is reported. The writer's summary line is not a record. A
+    line that cannot be read (unparsable, torn, not an object, ill-typed version) is
+    counted apart: it might name an unexported version, so the judge fails closed on it.
+    """
+    pieces = records_path.read_bytes().split(b"\n")
+    torn = pieces.pop()  # b"" when the file ends with a newline
+    report = {
+        "records_checked": 0,
+        "records_naming_a_version": 0,
+        "records_naming_unexported_version": 0,
+        "unreadable_lines": 0,
+    }
+    lines = [(raw, True) for raw in pieces] + ([(torn, False)] if torn else [])
+    for raw, terminated in lines:
+        try:
+            entry = json.loads(raw) if terminated else None
+        except ValueError:  # invalid JSON or invalid UTF-8
+            entry = None
+        if isinstance(entry, dict) and entry.get("kind") == "summary":
+            continue
+        report["records_checked"] += 1
+        if not isinstance(entry, dict):
+            report["unreadable_lines"] += 1
+            continue
+        incident_id, version = entry.get("incident_id"), entry.get("incident_version")
+        if incident_id is None or version is None:
+            continue  # names no incident, or a version not yet frozen: nothing to check
+        if (
+            not isinstance(incident_id, str)
+            or isinstance(version, bool)
+            or not isinstance(version, int)
+        ):
+            report["unreadable_lines"] += 1
+            continue
+        report["records_naming_a_version"] += 1
+        if (incident_id, version) not in exported:
+            report["records_naming_unexported_version"] += 1
+    return report
+
+
 def _json_bytes(value: Any) -> bytes:
     return (
         json.dumps(value, ensure_ascii=False, sort_keys=True, indent=1) + "\n"
@@ -480,6 +528,15 @@ def judge(facts: Mapping[str, Any]) -> dict[str, Any]:
         if combined.get("manifest_keys") != published.get("inserted"):
             reasons.add("EXPORT_COUNT_MISMATCH")
 
+    checked = facts.get("records_cross_check")
+    if checked is None:
+        reasons.add("END_STEP_FAILED:records_cross_check")
+    else:
+        if checked.get("records_naming_unexported_version") != 0:
+            reasons.add("RECORD_VERSION_NOT_EXPORTED")
+        if checked.get("unreadable_lines") != 0:
+            reasons.add("RECORD_FILE_INCOMPLETE")
+
     if _positive(published, "immutable_violations"):
         reasons.add("IMMUTABLE_VIOLATION")
     if _positive(published, "ack_errors"):
@@ -518,7 +575,7 @@ _MEASURED_ARGS = (
 
 
 class Refused(Exception):
-    """The run refuses to start; nothing has been written."""
+    """The run refuses to start before the run folder exists; nothing has been written."""
 
 
 def read_events(path: Path) -> Iterator[bytes]:
@@ -576,6 +633,18 @@ def write_status(run_dir: Path, value: Mapping[str, Any]) -> None:
     write_new(temp, _json_bytes(value))
     os.replace(temp, run_dir / "run-status.json")
     _fsync_dir(run_dir)
+
+
+def _left_behind(run_dir: Path) -> dict[str, list[str]]:
+    """Every file and folder in the run folder besides the status file, sorted."""
+    paths = sorted(run_dir.rglob("*"))
+    names = [p.relative_to(run_dir).as_posix() for p in paths]
+    return {
+        "files_left_behind": [
+            n for n, p in zip(names, paths) if not p.is_dir() and n != "run-status.json"
+        ],
+        "folders_left_behind": [n for n, p in zip(names, paths) if p.is_dir()],
+    }
 
 
 class _JsonLines(logging.Formatter):
@@ -750,6 +819,7 @@ class _Run:
         self.writer_summary: dict[str, Any] | None = None
         self.store_stats: dict[str, int] | None = None
         self.combine_report: dict[str, Any] | None = None
+        self.records_check: dict[str, int] | None = None
         self.retained_at_end: list[str] | None = None
         self.store: IncidentStore | None = None
         self.log_handler: logging.Handler | None = None
@@ -923,6 +993,18 @@ class _Run:
         write_combined(self.dir, incidents, report)
         self.combine_report = report
 
+    def cross_check_records(self) -> None:
+        """After the writer is closed and the export combined: every version a record
+        names must be among the manifest keys (whatever their file's verdict)."""
+        if self.combine_report is None:
+            raise RuntimeError("combine did not finish")
+        keys = {(k["incident_id"], k["version"]) for k in self.combine_report["keys"]}
+        report = records_cross_check(self.dir / "records.jsonl", keys)
+        missing = report["records_naming_unexported_version"]
+        if missing:
+            LOG.error("%d records name a version that was not exported", missing)
+        self.records_check = report
+
     def finish(self) -> None:
         self.end_step("final_publish", self.final_publish)
         self.retained_at_end = list(self.builder.incident_ids())
@@ -931,6 +1013,7 @@ class _Run:
         self.end_step("store_stats", self.read_store_stats)
         self.end_step("store_close", self.store.close)
         self.end_step("combine", self.combine)
+        self.end_step("records_cross_check", self.cross_check_records)
 
     # ---------------------------------------------------------------- step 15
     def facts(self) -> dict[str, Any]:
@@ -940,6 +1023,7 @@ class _Run:
             "end_step_failures": self.end_step_failures,
             "writer_summary": self.writer_summary,
             "combine_report": self.combine_report,
+            "records_cross_check": self.records_check,
             "pending_versions_at_end": self.pending_at_end,
             "counters": {
                 "engine": asdict(self.engine.stats()),
@@ -1013,6 +1097,7 @@ class _Run:
                 key: combined.get(key)
                 for key in ("manifest_keys", "combined", "excluded", "problems")
             },
+            "records_cross_check": self.records_check,
             "counters": facts["counters"],
             "verdict": verdict,
             "files": self.file_hashes(),
@@ -1032,13 +1117,15 @@ def _run_command(args: argparse.Namespace) -> int:
     run = _Run(args, checked)
     run.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     run.dir.chmod(0o700)
-    # Step 1: an honest "not finished" status exists before anything else.
+    # Step 1: an honest "not finished" status exists before anything else. It carries
+    # both SHAs and the dirty flag, so a killed run still names its commit.
     write_status(
         run.dir,
         {
             "status": "RUNNING",
             "evidence_set": INCOMPLETE,
             "reasons": ["run not finished"],
+            "git": run.git,
         },
     )
     try:
@@ -1046,18 +1133,22 @@ def _run_command(args: argparse.Namespace) -> int:
         run.copy_inputs()
         run.build()
     except Exception as exc:  # noqa: BLE001 - refused to start: the status says why
+        refusal: dict[str, Any] = {
+            "status": "REFUSED",
+            "evidence_set": INCOMPLETE,
+            "reasons": ["REFUSED_TO_START"],
+            "error_type": type(exc).__name__,
+            "git": run.git,
+        }
         if run.store is not None:
-            run.store.close()
+            try:
+                run.store.close()
+            except Exception as closing:  # noqa: BLE001 - the refusal is still written
+                refusal["store_close_error_type"] = type(closing).__name__
         run.stop_logging()
-        write_status(
-            run.dir,
-            {
-                "status": "REFUSED",
-                "evidence_set": INCOMPLETE,
-                "reasons": ["REFUSED_TO_START"],
-                "error_type": type(exc).__name__,
-            },
-        )
+        # The harness never deletes anything: it lists what it left behind instead.
+        refusal |= _left_behind(run.dir)
+        write_status(run.dir, refusal)
         print(json.dumps({"refused": type(exc).__name__}), file=sys.stderr)
         return EXIT_REFUSED
     previous = signal.getsignal(signal.SIGTERM)
