@@ -289,7 +289,7 @@ def test_view_matches_fixture(client, engine) -> None:
     ServerIncidentView.model_validate(view)
 
     expected = copy.deepcopy(fx)
-    expected["server"]["enrichment"] = []  # TODO (R7): enrichment storage
+    expected["server"]["enrichment"] = []  # written by nexus-ti, not the API (test_ti.py)
     assert view == expected
 
 
