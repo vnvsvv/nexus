@@ -379,6 +379,10 @@ CONDITIONS = {
     ),
     "interrupted": (change(["interrupted"], True), "INTERRUPTED"),
     "harness_error": (change(["harness_error"], "RuntimeError"), "HARNESS_ERROR"),
+    "builder_error": (
+        change(["builder_error"], "IncidentBuilderError"),
+        "BUILDER_ERROR",
+    ),
     "record_version_not_exported": (
         change(["records_cross_check", "records_naming_unexported_version"], 1),
         "RECORD_VERSION_NOT_EXPORTED",
@@ -399,8 +403,10 @@ def test_each_condition_alone_makes_the_evidence_set_incomplete(apply, reason):
     verdict = harness.judge(apply(complete_facts()))
     assert verdict["evidence_set"] == "INCOMPLETE"
     assert reason in verdict["reasons"]
-    # The evidence condition is not a detection loss.
-    assert verdict["detection_loss"] is False
+    # Only the publisher counters Anas lists are also a detection loss (decision item 4).
+    assert verdict["detection_loss"] is (
+        reason in {"IMMUTABLE_VIOLATION", "ACK_REFUSED"}
+    )
 
 
 def test_interrupted_never_ends_complete_even_when_every_other_check_passes():
@@ -409,10 +415,66 @@ def test_interrupted_never_ends_complete_even_when_every_other_check_passes():
 
 
 def test_a_refused_version_that_was_persisted_later_can_still_be_complete():
+    """The evidence set can be complete; the refusal is still a detection loss."""
     facts = complete_facts()
     facts["counters"]["publish"]["refused"] = 2
     facts["counters"]["store"]["store_refused"] = 2
-    assert harness.judge(facts)["evidence_set"] == "COMPLETE"
+    verdict = harness.judge(facts)
+    assert verdict["evidence_set"] == "COMPLETE"
+    assert {"counter": "publish.refused", "value": 2, "reason": "LOSS"} in verdict[
+        "detection_losses"
+    ]
+
+
+def anas_loss_counters():
+    """Decision item 4: every counter that must set detection_loss when non-zero."""
+    engine = [
+        f.name
+        for f in fields(EngineStats)
+        if re.fullmatch(
+            r"sequence_\w*(evicted|truncated|exhausted|unavailable)", f.name
+        )
+        or re.fullmatch(r"threshold_\w*_evicted", f.name)
+    ] + ["threshold_events_late"]
+    builder = [
+        "matches_unrepresentable",
+        "matches_unserializable",
+        "matches_dropped_capacity",
+        "repeats_unsupported",
+        "build_errors",
+    ]
+    publish = ["refused", "store_errors", "immutable_violations", "ack_errors"]
+    return (
+        [("engine", n) for n in engine]
+        + [("builder", n) for n in builder]
+        + [("publish", n) for n in publish]
+    )
+
+
+def test_anas_loss_list_is_what_the_code_reads():
+    names = anas_loss_counters()
+    assert (
+        len(names) == 17
+    )  # 4 sequence + 3 threshold evicted + late; 5 builder; 4 publish
+    for source, name in names:
+        assert name in harness.CLASSIFICATION[harness.LOSS][source], (source, name)
+
+
+@pytest.mark.parametrize(
+    "source,name",
+    anas_loss_counters(),
+    ids=[f"{source}.{name}" for source, name in anas_loss_counters()],
+)
+def test_each_listed_counter_alone_sets_detection_loss(source, name):
+    facts = complete_facts()
+    facts["counters"][source][name] = 1
+    verdict = harness.judge(facts)
+    assert verdict["detection_loss"] is True
+    assert {
+        "counter": f"{source}.{name}",
+        "value": 1,
+        "reason": "LOSS",
+    } in verdict["detection_losses"]
 
 
 def test_judge_does_not_change_its_input():
@@ -427,7 +489,7 @@ def test_judge_does_not_change_its_input():
     [
         ("engine", "threshold_events_late"),
         ("builder", "matches_dropped_capacity"),
-        ("harness", "events_refused"),
+        ("harness", "events_apply_rejected"),
     ],
 )
 def test_detection_loss_is_separate_from_the_evidence_set(source, name):
@@ -752,6 +814,7 @@ def run_harness(tmp_path, story, *extra, label="synthetic", lines=None):
         str(run_dir),
         "--input-label",
         label,
+        *([] if "--run-kind" in extra else ["--run-kind", "pilot"]),
         *extra,
     ]
     return harness.main(argv), run_dir
@@ -867,6 +930,21 @@ def test_run_json_records_provenance_limits_and_hashes(tmp_path):
     assert record["high_water"]["max_suppression_records"] == 64
     assert record["high_water"]["occurrence_records"] >= 1
     assert record["counters"]["harness"]["publish_rounds"] >= 1
+    # Decision item 6: kind, R, capture hash, harness commit; parameters are in "cli".
+    assert record["run"] == {
+        "kind": "pilot",
+        "recorder_limit_r": 64,
+        "r_given_explicitly": True,
+        "capture_sha256": None,
+        "harness_commit": record["git"]["head"],
+        "m7_provenance": "synthetic",
+    }
+    # The builder has no peak counter: the harness tracks drained and pending itself.
+    recorder = record["recorder"]
+    assert recorder["drained_total"] == record["writer_summary"]["records"] > 0
+    assert 0 < recorder["drained_max_per_round"] <= recorder["drained_total"]
+    assert recorder["pending_max"] >= recorder["pending_at_end"] == 0
+    assert recorder["sampled"] == "after the drain of every publish round"
     assert record["export_report"]["failed"] == record["export_report"]["corrupt"] == 0
     hashed = record["files"]
     for name in (
@@ -1006,9 +1084,44 @@ def test_refuses_a_run_folder_that_is_not_empty(tmp_path):
         str(run_dir),
         "--input-label",
         "synthetic",
+        "--run-kind",
+        "pilot",
     ]
     assert harness.main(argv) == 1
     assert sorted(p.name for p in run_dir.iterdir()) == ["records.jsonl"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--run-kind", "official"],  # synthetic input
+        ["--run-kind", "official", "--max-suppression-records", "1024"],
+    ],
+    ids=["no_explicit_r", "explicit_r"],
+)
+def test_an_official_run_refuses_synthetic_input(tmp_path, extra):
+    code, run_dir = run_harness(tmp_path, l3_story(), *extra)
+    assert code == 1
+    assert not run_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "flag", [["--strict"], ["--publish-every-seconds", "5"], ["--run-kind", "draft"]]
+)
+def test_removed_or_unknown_options_are_rejected(tmp_path, flag):
+    with pytest.raises(SystemExit) as stop:
+        run_harness(tmp_path, l3_story(), *flag)
+    assert stop.value.code == 2
+
+
+def test_run_kind_is_required(tmp_path):
+    s, manifests = l3_story()
+    events, directory = write_inputs(tmp_path / "in", s.lines(), manifests)
+    argv = ["run", "--events", str(events), "--manifests", str(directory)]
+    argv += ["--endpoint-id", ENDPOINT, "--run-dir", str(tmp_path / "run")]
+    with pytest.raises(SystemExit) as stop:
+        harness.main([*argv, "--input-label", "synthetic"])
+    assert stop.value.code == 2
 
 
 def test_status_file_is_written_first_and_says_running(tmp_path, monkeypatch):
@@ -1114,6 +1227,9 @@ MEASURED = [
     "--conversion-python",
     "3.11.18",
 ]
+CAPTURE_SHA = "c" * 64  # SYNTHETIC: stands for the declared hash of a capture
+CAPTURE = ["--capture-sha256", CAPTURE_SHA]
+MEASURED = MEASURED + CAPTURE
 
 
 def fake_git(dirty=False, head=GIT_SHA, error=None):
@@ -1127,9 +1243,23 @@ def fake_git(dirty=False, head=GIT_SHA, error=None):
         (fake_git(), "2" * 40, MEASURED),  # NEXUS_GIT_SHA is not HEAD
         (fake_git(), None, MEASURED),  # NEXUS_GIT_SHA unset
         (fake_git(head=None, error="git_unavailable"), GIT_SHA, MEASURED),
-        (fake_git(), GIT_SHA, MEASURED[:6]),  # conversion Python not declared
+        (fake_git(), GIT_SHA, MEASURED[:6] + CAPTURE),  # conversion Python missing
+        (fake_git(), GIT_SHA, MEASURED[:8]),  # capture SHA-256 not declared
+        (fake_git(), GIT_SHA, MEASURED[:8] + ["--capture-sha256", "x" * 64]),
+        (fake_git(), GIT_SHA, MEASURED[:8] + ["--capture-sha256", "c" * 63]),
+        (fake_git(), GIT_SHA, [*MEASURED, "--run-kind", "official"]),  # R not given
     ],
-    ids=["dirty", "sha_differs", "sha_unset", "no_git", "metadata_missing"],
+    ids=[
+        "dirty",
+        "sha_differs",
+        "sha_unset",
+        "no_git",
+        "metadata_missing",
+        "capture_sha_missing",
+        "capture_sha_not_hex",
+        "capture_sha_short",
+        "official_without_explicit_r",
+    ],
 )
 def test_a_measured_run_refuses_before_writing_anything(
     tmp_path, monkeypatch, git, env, extra
@@ -1173,6 +1303,46 @@ def test_allow_dirty_runs_a_measured_input_and_marks_it(tmp_path, monkeypatch):
     )
     source = (run_dir / "input/SOURCE.md").read_text()
     assert "declared by the operator, not verified by the harness" in source
+    assert record["run"]["m7_provenance"] == "replayed"  # decision item 8
+
+
+def test_an_official_measured_run_records_kind_r_and_capture_hash(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(harness, "git_state", fake_git())
+    monkeypatch.setenv("NEXUS_GIT_SHA", GIT_SHA)
+    code, run_dir = run_harness(
+        tmp_path,
+        l3_story(),
+        *MEASURED,
+        "--run-kind",
+        "official",
+        "--max-suppression-records",
+        "512",
+        label="measured-replayed",
+    )
+    assert code == 0
+    record = run_json(run_dir)
+    assert record["run"] == {
+        "kind": "official",
+        "recorder_limit_r": 512,
+        "r_given_explicitly": True,
+        "capture_sha256": {
+            "value": CAPTURE_SHA,
+            "note": "declared by the operator, not verified by the harness",
+        },
+        "harness_commit": GIT_SHA,
+        "m7_provenance": "replayed",
+    }
+    assert record["limits"]["incident"]["max_suppression_records"] == 512
+    assert CAPTURE_SHA in (run_dir / "input/SOURCE.md").read_text()
+
+
+def test_a_pilot_run_without_r_uses_the_default_and_says_so(tmp_path):
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 0
+    run = run_json(run_dir)["run"]
+    assert (run["recorder_limit_r"], run["r_given_explicitly"]) == (1024, False)
 
 
 def test_a_measured_conversion_off_host_is_labelled(tmp_path, monkeypatch):
@@ -1354,37 +1524,115 @@ def test_invalid_lines_and_rejected_events_are_counted_never_repaired(tmp_path):
     } in record["verdict"]["detection_losses"]
 
 
-@pytest.mark.parametrize("fails", [1, 2], ids=["retry_succeeds", "retry_fails"])
-def test_a_refused_process_call_gets_one_round_and_one_retry(
-    tmp_path, monkeypatch, fails
+def test_a_builder_error_aborts_the_run_and_still_runs_every_end_step(
+    tmp_path, monkeypatch
 ):
-    original, calls = IncidentBuilder.process, {"n": 0}
+    """Decision item 2: non-strict, an IncidentBuilderError from process() stops input
+    (no round, no retry); INCOMPLETE, exit 4; the end steps and the status still run."""
+    original = IncidentBuilder.process
 
-    def flaky(self, graph, event, result):
-        if result.matches and calls["n"] < fails:
-            calls["n"] += 1
-            raise IncidentBuilderError("capacity")
+    def refusing(self, graph, event, result):
+        if result.matches:  # the 15th distinct port: line 16 of the L3 input
+            raise IncidentBuilderError("SECRET-RULE-TEXT")
         return original(self, graph, event, result)
 
-    monkeypatch.setattr(IncidentBuilder, "process", flaky)
-    _, run_dir = run_harness(tmp_path, l3_story())
-    counters = run_json(run_dir)["counters"]["harness"]
-    assert counters["process_retries"] == 1
-    assert counters["events_refused"] == fails - 1
-    assert status(run_dir)["detection_loss"] is (fails == 2)
+    monkeypatch.setattr(IncidentBuilder, "process", refusing)
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    final = status(run_dir)
+    assert (final["status"], final["evidence_set"]) == ("FINISHED", "INCOMPLETE")
+    assert final["reasons"] == ["BUILDER_ERROR"]
+    record = run_json(run_dir)
+    assert record["builder_error"] == "IncidentBuilderError"
+    assert record["harness_error"] is None and record["end_step_failures"] == {}
+    harness_counters = record["counters"]["harness"]
+    assert (harness_counters["input_lines"], harness_counters["events_processed"]) == (
+        16,
+        15,
+    )
+    assert summary_line(run_dir)["kind"] == "summary"  # the writer was closed
+    assert (run_dir / "incidents.json").exists()  # export and combine ran
+    for path in run_dir.rglob("*"):
+        if path.is_file():
+            assert b"SECRET-RULE-TEXT" not in path.read_bytes(), path
 
 
-def test_strict_flag_reaches_the_builder(tmp_path, monkeypatch):
-    seen, original = [], IncidentBuilder.__init__
+def test_core_is_built_as_decided_and_without_a_clock(tmp_path, monkeypatch):
+    """Decision items 1 and 3: rules and engine strict, the builder non-strict passed
+    explicitly (the constructor default is True), and no clock= anywhere (replay mode).
+    """
+    calls = {}
 
-    def spy(self, *args, **kwargs):
-        seen.append(kwargs.get("strict"))
-        original(self, *args, **kwargs)
+    def spying(name, real):
+        def spy(*args, **kwargs):
+            calls[name] = kwargs
+            return real(*args, **kwargs)
 
-    monkeypatch.setattr(IncidentBuilder, "__init__", spy)
-    run_harness(tmp_path / "a", l3_story())
-    run_harness(tmp_path / "b", l3_story(), "--strict")
-    assert seen == [False, True]
+        return spy
+
+    for name in ("load_rules", "RuleEngine", "IncidentBuilder"):
+        monkeypatch.setattr(harness, name, spying(name, getattr(harness, name)))
+    code, _ = run_harness(tmp_path, l3_story())
+    assert code == 0
+    assert calls["load_rules"]["strict"] is True
+    assert calls["RuleEngine"]["strict"] is True
+    assert calls["IncidentBuilder"]["strict"] is False
+    for name in ("RuleEngine", "IncidentBuilder"):
+        assert "clock" not in calls[name], name
+
+
+def test_no_call_in_the_harness_passes_a_clock():
+    keywords = {
+        keyword.arg
+        for node in ast.walk(ast.parse(SOURCE))
+        if isinstance(node, ast.Call)
+        for keyword in node.keywords
+    }
+    assert "clock" not in keywords
+
+
+def test_publishes_once_per_second_of_event_time_and_once_after_the_last_event(
+    tmp_path, monkeypatch
+):
+    """Decision item 5. L3 events run from 0.0 s to 6.0 s of event time: rounds at
+    1, 2, 3, 4, 5 and 6 s, then one after the last event. Every publish is followed by a
+    drain; the writer's close drains once more. No early round, whatever R is."""
+    order = []
+    publish, drain = harness.Publisher.publish, harness.SuppressionRecordWriter.drain
+
+    def spy_publish(self):
+        order.append("publish")
+        return publish(self)
+
+    def spy_drain(self):
+        order.append("drain")
+        return drain(self)
+
+    monkeypatch.setattr(harness.Publisher, "publish", spy_publish)
+    monkeypatch.setattr(harness.SuppressionRecordWriter, "drain", spy_drain)
+    code, run_dir = run_harness(tmp_path, l3_story(), "--max-suppression-records", "2")
+    assert order == ["publish", "drain"] * 7 + ["drain"]
+    # An R too small for one second of repeats is not rescued by an extra round: Core
+    # evicts, and the run says so. R must be sized (and fixed) before official runs.
+    assert code == 4
+    assert status(run_dir)["reasons"] == ["RECORD_FILE_INCOMPLETE"]
+    assert run_json(run_dir)["writer_summary"]["lost"] >= 1
+    assert run_json(run_dir)["counters"]["harness"]["publish_rounds"] == 7
+
+
+def test_every_version_is_exported(tmp_path, monkeypatch):
+    """No incident or state filter: Core's default, every state but corrupt (a corrupt
+    row cannot be exported faithfully and makes the run INCOMPLETE on its own)."""
+    seen, original = [], IncidentStore.export_versions
+
+    def spy(self, dest, **kwargs):
+        seen.append(kwargs)
+        return original(self, dest, **kwargs)
+
+    monkeypatch.setattr(IncidentStore, "export_versions", spy)
+    code, _ = run_harness(tmp_path, l3_story())
+    assert code == 0
+    assert seen == [{}]
 
 
 # --- the real command line, in a child process ---
@@ -1410,6 +1658,8 @@ def run_args(events, manifests, run_dir):
         str(run_dir),
         "--input-label",
         "synthetic",
+        "--run-kind",
+        "pilot",
     ]
 
 

@@ -107,6 +107,20 @@ For context-only runs, a lab run can save Core's suppression records with
 `tools/suppression_record_writer.py`; see
 [Context-only runs](nexus_eval/README.md#context-only-runs-m7).
 
+### Recorder harness
+
+`tools/recorder_harness.py run` replays HostEvent JSON Lines offline through
+real Core (graph, strict rule engine, non-strict incident builder, store,
+publisher) and the record writer, then exports, combines and judges the
+evidence set. It is a lab evaluation driver, not the agent loop.
+
+- A replay supports no latency, drop-rate or resource claims.
+- Give M7 `--provenance replayed` for a replayed lab capture and
+  `--provenance synthetic` for synthetic events (`run.json` names it).
+- Every run says `--run-kind pilot` or `official`. Fix R
+  (`--max-suppression-records`) before official runs and keep it identical
+  across one reported set. Keep discarded runs; never delete them.
+
 ## Run against mock server
 
 The regression suite submits a labeled test incident to the repository's

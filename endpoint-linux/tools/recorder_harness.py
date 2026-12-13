@@ -1,6 +1,8 @@
 """Recorder harness for M7 context-only evaluation (plan: claude-output m7/harness/plan.md,
 revision 2 with the revision 3 reason codes and counter classification, and revision 4:
-the git rule, setup refusals that delete nothing, and RECORD_VERSION_NOT_EXPORTED).
+the git rule, setup refusals that delete nothing, and RECORD_VERSION_NOT_EXPORTED), with
+Anas's decisions of 2026-12-13 (non-strict builder, no clock, one round per second of
+event time plus one after the last event, BUILDER_ERROR, run kind and R in run.json).
 
 A small lab evaluation driver, not the agent loop (A8). `run` feeds HostEvent JSON Lines,
 one by one, through the real Core pieces in the documented order (graph, rule engine,
@@ -20,7 +22,6 @@ import argparse
 import hashlib
 import json
 import logging
-import math
 import os
 import platform
 import re
@@ -39,7 +40,6 @@ from nexus_endpoint_core import ProcessGraph, RuleEngine, load_rules, parse_utc
 from nexus_endpoint_core.incident import (
     IncidentBuilder,
     IncidentBuilderError,
-    IncidentFlushError,
     IncidentLimits,
 )
 from nexus_endpoint_core.publisher import Publisher, PublishResult
@@ -60,12 +60,7 @@ HARNESS_COUNTERS: tuple[str, ...] = (
     "input_lines_invalid",
     "events_apply_rejected",
     "events_processed",
-    "events_refused",
-    "process_retries",
     "publish_rounds",
-    "early_rounds",
-    "final_rounds",
-    "flush_errors",
 )
 
 # Plan revision 3, "Counter classification". Every counter of every source is in exactly
@@ -110,8 +105,10 @@ CLASSIFICATION: dict[str, dict[str, frozenset[str]]] = {
                 "build_errors",
             }
         ),
-        "harness": frozenset(
-            {"input_lines_invalid", "events_apply_rejected", "events_refused"}
+        "harness": frozenset({"input_lines_invalid", "events_apply_rejected"}),
+        # Anas's decision item 4 (2026-12-13): the publisher's failures are losses too.
+        "publish": frozenset(
+            {"refused", "store_errors", "immutable_violations", "ack_errors"}
         ),
     },
     HOUSEKEEPING: {
@@ -168,16 +165,7 @@ CLASSIFICATION: dict[str, dict[str, frozenset[str]]] = {
                 "context_added",
             }
         ),
-        "harness": frozenset(
-            {
-                "input_lines",
-                "events_processed",
-                "process_retries",
-                "publish_rounds",
-                "early_rounds",
-                "final_rounds",
-            }
-        ),
+        "harness": frozenset({"input_lines", "events_processed", "publish_rounds"}),
         "publish": frozenset({"flushed", "inserted", "acked"}),
         "store": frozenset(
             {
@@ -202,10 +190,6 @@ CLASSIFICATION: dict[str, dict[str, frozenset[str]]] = {
                 "suppression_records_unrecordable",
                 "acks_rejected",
             }
-        ),
-        "harness": frozenset({"flush_errors"}),
-        "publish": frozenset(
-            {"refused", "store_errors", "immutable_violations", "ack_errors"}
         ),
         "store": frozenset(
             {
@@ -499,6 +483,8 @@ def judge(facts: Mapping[str, Any]) -> dict[str, Any]:
         reasons.add("INTERRUPTED")
     if facts.get("harness_error"):
         reasons.add("HARNESS_ERROR")
+    if facts.get("builder_error"):
+        reasons.add("BUILDER_ERROR")
     for step in facts.get("end_step_failures") or {}:
         reasons.add(f"END_STEP_FAILED:{step}")
 
@@ -564,13 +550,23 @@ REPO_ROOT = Path(os.path.realpath(__file__)).parents[2]
 SYNTHETIC, MEASURED = "synthetic", "measured-replayed"
 DECLARED = "declared by the operator, not verified by the harness"
 SAMPLED = "after every event and every publish round"
+RECORDER_SAMPLED = "after the drain of every publish round"
+PILOT, OFFICIAL = "pilot", "official"
+# Anas's decisions (2026-12-13): one round per second of event time and one after the
+# last event, never depending on R; R is fixed before official runs.
+PUBLISH_EVERY = timedelta(seconds=1)
+DEFAULT_R = 1024
+# The provenance to give M7 for this run's output (decision item 8).
+M7_PROVENANCE = {SYNTHETIC: "synthetic", MEASURED: "replayed"}
 _ENDPOINT = re.compile(r"^[a-z0-9-]+$")
 _GIT_SHA = re.compile(r"[0-9a-f]{40}")
+_SHA256_ARG = re.compile(r"[0-9a-f]{64}")
 _MEASURED_ARGS = (
     "capture_date",
     "capture_host",
     "conversion_host",
     "conversion_python",
+    "capture_sha256",
 )
 
 
@@ -667,16 +663,20 @@ class _JsonLines(logging.Formatter):
 
 def _limits(args: argparse.Namespace) -> tuple[StoreLimits, IncidentLimits]:
     """Plan section 4: rows are never delivered, so max_rows = max_pending_rows."""
-    if not math.isfinite(args.publish_every_seconds) or args.publish_every_seconds <= 0:
-        raise ValueError("--publish-every-seconds must be a positive number")
-    if args.max_suppression_records < 1:
+    if _recorder_limit(args) < 1:
         raise ValueError("--max-suppression-records must be at least 1 (recording on)")
     store = StoreLimits(
         max_rows=args.max_pending_rows,
         max_pending_rows=args.max_pending_rows,
         max_pending_bytes=args.max_pending_bytes,
     )
-    return store, IncidentLimits(max_suppression_records=args.max_suppression_records)
+    return store, IncidentLimits(max_suppression_records=_recorder_limit(args))
+
+
+def _recorder_limit(args: argparse.Namespace) -> int:
+    """R: as given, or the pilot default (an official run must give it)."""
+    given = args.max_suppression_records
+    return DEFAULT_R if given is None else given
 
 
 def _check_git(args: argparse.Namespace) -> dict[str, Any]:
@@ -718,11 +718,19 @@ def _preflight(args: argparse.Namespace) -> dict[str, Any]:
         store_limits, incident_limits = _limits(args)
     except ValueError as exc:
         raise Refused(str(exc)) from None
+    if args.run_kind == OFFICIAL:
+        # Decision item 6: R is fixed before official runs, identical across one set.
+        if args.input_label != MEASURED:
+            raise Refused("an official run needs measured input (synthetic is pilot)")
+        if args.max_suppression_records is None:
+            raise Refused("an official run must give --max-suppression-records (R)")
     if args.input_label == MEASURED:
         missing = [n for n in _MEASURED_ARGS if not (getattr(args, n) or "").strip()]
         if missing:
             flags = ", ".join("--" + n.replace("_", "-") for n in missing)
             raise Refused(f"a measured run needs {flags} (declared by the operator)")
+        if not _SHA256_ARG.fullmatch(args.capture_sha256):
+            raise Refused("--capture-sha256 must be 64 lowercase hex characters")
     return {"git": _check_git(args), "store": store_limits, "incident": incident_limits}
 
 
@@ -805,7 +813,6 @@ class _Run:
         self.git = checked["git"]
         self.store_limits: StoreLimits = checked["store"]
         self.incident_limits: IncidentLimits = checked["incident"]
-        self.cadence = timedelta(seconds=args.publish_every_seconds)
         self.started = _utc_now()
         self.counters = {name: 0 for name in HARNESS_COUNTERS}
         self.published = {f.name: 0 for f in fields(PublishResult)}
@@ -813,6 +820,14 @@ class _Run:
         self.next_due: datetime | None = None
         self.interrupted = False
         self.harness_error: str | None = None
+        self.builder_error: str | None = None
+        # The builder has no peak counter (decision item 6): tracked after each drain.
+        self.recorder = {
+            "drained_total": 0,
+            "drained_max_per_round": 0,
+            "pending_max": 0,
+            "pending_at_end": None,
+        }
         self.end_step_failures: dict[str, str] = {}
         self.pending_at_end: int | None = None
         self.export_report: dict[str, int] | None = None
@@ -870,7 +885,7 @@ class _Run:
             os="linux",
             limits=self.incident_limits,
             id_factory=self.store.new_incident_id,
-            strict=self.args.strict,
+            strict=False,  # decision item 1: explicit; the constructor default is True
         )
         self.publisher = Publisher(self.builder, self.store)
         self.producer = producer_metadata()
@@ -885,25 +900,22 @@ class _Run:
             self.high_water[name] = max(self.high_water[name], sizes[name])
         return sizes
 
-    def publish_round(self, kind: str | None = None) -> PublishResult | None:
-        """Step 9: Publisher.publish() (the only persist and ack), then writer.drain()."""
+    def publish_round(self) -> None:
+        """Step 9: Publisher.publish() (the only persist and ack), then writer.drain().
+        A non-strict builder's flush does not raise IncidentFlushError."""
         self.counters["publish_rounds"] += 1
-        if kind:
-            self.counters[kind] += 1
-        result = None
-        try:
-            result = self.publisher.publish()
-        except IncidentFlushError:
-            # Core persisted and acknowledged the others; this round's counts are not
-            # returned with the error, so the count cross-check fails closed.
-            self.counters["flush_errors"] += 1
-            LOG.error("publish round: some incidents could not be frozen")
-        if result is not None:
-            for name in self.published:
-                self.published[name] += getattr(result, name)
-        self.writer.drain()
+        result = self.publisher.publish()
+        for name in self.published:
+            self.published[name] += getattr(result, name)
+        drained = self.writer.drain()
+        pending = self.builder.pending_suppression_records()
+        self.recorder["drained_total"] += drained
+        self.recorder["drained_max_per_round"] = max(
+            self.recorder["drained_max_per_round"], drained
+        )
+        self.recorder["pending_max"] = max(self.recorder["pending_max"], pending)
+        self.recorder["pending_at_end"] = pending
         self.sample()
-        return result
 
     def handle(self, line: bytes) -> None:
         self.counters["input_lines"] += 1
@@ -918,31 +930,16 @@ class _Run:
             self.counters["events_apply_rejected"] += 1  # the graph is unchanged
             return
         result = self.engine.evaluate(self.graph, event)
-        try:
-            self.builder.process(self.graph, event, result)
-        except IncidentBuilderError:
-            # Core README "Integration boundaries": release what can be released, then
-            # retry the same result once, before the next apply.
-            self.publish_round()
-            self.counters["process_retries"] += 1
-            try:
-                self.builder.process(self.graph, event, result)
-            except IncidentBuilderError:
-                self.counters["events_refused"] += 1
-                LOG.error("an event's detections were refused by the builder twice")
+        # Non-strict: an IncidentBuilderError here aborts the run (decision item 2).
+        self.builder.process(self.graph, event, result)
         self.counters["events_processed"] += 1
         moment = parse_utc(event.timestamp_utc)
-        sizes = self.sample()
+        self.sample()
         if self.next_due is None:
-            self.next_due = moment + self.cadence
+            self.next_due = moment + PUBLISH_EVERY
         if moment >= self.next_due:
             self.publish_round()
-            self.next_due = moment + self.cadence
-        elif (
-            2 * sizes["occurrence_records"]
-            >= self.incident_limits.max_suppression_records
-        ):
-            self.publish_round("early_rounds")
+            self.next_due = moment + PUBLISH_EVERY
 
     def loop(self) -> None:
         try:
@@ -951,6 +948,10 @@ class _Run:
         except KeyboardInterrupt:
             self.interrupted = True
             LOG.warning("interrupted: input reading stopped")
+        # Decision item 2: the builder refused an event; stop input, still end the run.
+        except IncidentBuilderError as exc:
+            self.builder_error = type(exc).__name__
+            LOG.error("event loop stopped by %s", self.builder_error)
         # An unexpected error is handled like an interrupt (plan revision 3).
         except Exception as exc:  # noqa: BLE001
             self.harness_error = type(exc).__name__
@@ -968,15 +969,9 @@ class _Run:
             LOG.error("end step %s failed: %s", name, type(exc).__name__)
 
     def final_publish(self) -> None:
-        """Step 10: rounds until nothing is pending, a round makes no progress, or 3."""
-        for _ in range(3):
-            before = self.builder.state_sizes()["pending_versions"]
-            result = self.publish_round("final_rounds")
-            after = self.builder.state_sizes()["pending_versions"]
-            if after == 0 or (
-                result is not None and result.acked == 0 and after >= before
-            ):
-                break
+        """Step 10: exactly one round after the last event (decision item 5). Open
+        incidents stay open: no closing version is made up (decision item 7)."""
+        self.publish_round()
         self.pending_at_end = self.builder.state_sizes()["pending_versions"]
 
     def export(self) -> None:
@@ -1020,6 +1015,7 @@ class _Run:
         return {
             "interrupted": self.interrupted,
             "harness_error": self.harness_error,
+            "builder_error": self.builder_error,
             "end_step_failures": self.end_step_failures,
             "writer_summary": self.writer_summary,
             "combine_report": self.combine_report,
@@ -1072,15 +1068,29 @@ class _Run:
             "cli": cli,
             "labels": _labels(self.args),
             "operator_declared": _declared(self.args),
+            # Decision item 6; the parameters are in "cli" and "limits".
+            "run": {
+                "kind": self.args.run_kind,
+                "recorder_limit_r": self.incident_limits.max_suppression_records,
+                "r_given_explicitly": self.args.max_suppression_records is not None,
+                "capture_sha256": (
+                    {"value": self.args.capture_sha256, "note": DECLARED}
+                    if self.args.input_label == MEASURED
+                    else None
+                ),
+                "harness_commit": self.git["head"],
+                "m7_provenance": M7_PROVENANCE[self.args.input_label],
+            },
             "limits": {
                 "store": asdict(self.store_limits),
                 "incident": asdict(self.incident_limits),
-                "publish_every_seconds": self.args.publish_every_seconds,
-                "early_round_at_occurrence_records": (
-                    self.incident_limits.max_suppression_records / 2
-                ),
-                "builder_strict": self.args.strict,
+                "publish_every_seconds": PUBLISH_EVERY.total_seconds(),
+                "publish_after_last_event": 1,
+                "builder_strict": False,
+                "engine_strict": True,
+                "clock": "none (replay: event time only)",
             },
+            "recorder": self.recorder | {"sampled": RECORDER_SAMPLED},
             "high_water": self.high_water
             | {
                 "max_suppression_records": self.incident_limits.max_suppression_records,
@@ -1088,6 +1098,7 @@ class _Run:
             },
             "interrupted": self.interrupted,
             "harness_error": self.harness_error,
+            "builder_error": self.builder_error,
             "end_step_failures": self.end_step_failures,
             "pending_versions_at_end": self.pending_at_end,
             "incidents_retained_at_end": self.retained_at_end,
@@ -1228,8 +1239,18 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--run-dir", required=True, help="new, empty run folder")
     run_cmd.add_argument("--input-label", required=True, choices=[SYNTHETIC, MEASURED])
     run_cmd.add_argument("--rules", default=str(REPO_ROOT / "contracts/rules"))
-    run_cmd.add_argument("--publish-every-seconds", type=float, default=1.0)
-    run_cmd.add_argument("--max-suppression-records", type=int, default=1024)
+    run_cmd.add_argument(
+        "--run-kind",
+        required=True,
+        choices=[PILOT, OFFICIAL],
+        help="official runs: measured input and an explicit R, fixed for the set",
+    )
+    run_cmd.add_argument(
+        "--max-suppression-records",
+        type=int,
+        default=None,
+        help=f"R, the recorder limit (pilot default {DEFAULT_R}; official: required)",
+    )
     run_cmd.add_argument(
         "--max-pending-rows",
         type=int,
@@ -1241,11 +1262,6 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=StoreLimits().max_pending_bytes,
         help="StoreLimits max_pending_bytes; every row stays pending",
-    )
-    run_cmd.add_argument(
-        "--strict",
-        action="store_true",
-        help="IncidentBuilder strict mode (default off)",
     )
     run_cmd.add_argument(
         "--allow-dirty",
