@@ -11,6 +11,7 @@ from typing import Any
 PROVENANCE = {
     "synthetic": "Synthetic test data. Scores demonstrate the evaluator using example inputs.",
     "measured": "Caller-declared measured inputs. Provenance depends on the supplied recordings.",
+    "replayed": "Caller-declared offline replay of a recorded lab capture. Not a live agent run.",
     "unspecified": "Input provenance is unspecified. Treat these scores as an offline comparison.",
 }
 

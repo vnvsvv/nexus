@@ -31,7 +31,9 @@ Add `--suppression-records records.jsonl` only for a lab evaluation run whose Co
 recorder was enabled (see "Context-only runs (M7)").
 
 Use `--provenance synthetic` for test data. The default is `unspecified`.
-`measured` is a caller declaration for inputs from a genuine recorded run.
+`measured` is a caller declaration for incidents that a running agent produced.
+`replayed` is a caller-declared offline replay of a recorded lab capture. Not a
+live agent run.
 Keep the reports with their original inputs when archiving a comparison.
 
 ### Input and output formats
