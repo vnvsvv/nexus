@@ -643,3 +643,30 @@ The current writer sometimes omits socket data and does not provide a
 wall-clock conversion for `start_ticks`.
 
 Report format 3.0 records caller-declared provenance and acquisition verification separately. Live measurements require retained independent manifest and sensor acquisitions, run-to-export linkage, endpoint and clock records, and capture hashes with a trusted acquisition record. M7 computes input hashes and does not authenticate the acquisition.
+
+### Recorder harness output
+
+A [recorder harness](../README.md#recorder-harness) run folder holds
+everything M7 needs. Give it to M7 after the run has finished:
+
+```bash
+mkdir "$RUN/m7"   # M7 does not create output folders
+PYTHONPATH=endpoint-linux python3.11 -m nexus_eval compare \
+  --incidents "$RUN/incidents.json" \
+  --manifests "$RUN/manifests" \
+  --suppression-records "$RUN/records.jsonl" \
+  --out "$RUN/m7/report.md" --json-out "$RUN/m7/report.json" \
+  --provenance replayed
+```
+
+- `--incidents` takes ONE JSON file: one `Incident` object or a JSON list of
+  them. The harness's `incidents.json` is that list.
+- `--provenance` is one of `replayed`, `measured`, `synthetic` or
+  `unspecified` (the default). Use `replayed` for a measured lab capture
+  replayed through the harness and `synthetic` for synthetic events; `run.json`
+  names the value for its run (`run.m7_provenance`). `measured` is for
+  incidents a running agent produced.
+- Provenance is what the caller declares. The report always says
+  `acquisition_verified: false`.
+- If the run's `run-status.json` says INCOMPLETE, quote the M7 report together
+  with that label and its reasons.

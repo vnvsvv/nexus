@@ -109,17 +109,141 @@ For context-only runs, a lab run can save Core's suppression records with
 
 ### Recorder harness
 
-`tools/recorder_harness.py run` replays HostEvent JSON Lines offline through
-real Core (graph, strict rule engine, non-strict incident builder, store,
-publisher) and the record writer, then exports, combines and judges the
-evidence set. It is a lab evaluation driver, not the agent loop.
+`tools/recorder_harness.py` is a lab evaluation driver, not the agent loop. Its
+`run` command reads HostEvent JSON Lines one by one and feeds them through the
+real Core pieces: process graph, rule engine, incident builder, durable store
+and publisher. It then drains Core's suppression records into `records.jsonl`,
+exports the stored incident versions (every state except `corrupt`), combines
+the export into one `incidents.json` for M7, and judges whether the evidence
+set is complete.
 
-- A replay supports no latency, drop-rate or resource claims.
-- Give M7 `--provenance replayed` for a replayed lab capture and
-  `--provenance synthetic` for synthetic events (`run.json` names it).
-- Every run says `--run-kind pilot` or `official`. Fix R
-  (`--max-suppression-records`) before official runs and keep it identical
-  across one reported set. Keep discarded runs; never delete them.
+It is offline. It sends nothing to a server, opens no socket and runs no
+response action. **A replay supports no latency, drop-rate or resource
+claims:** event time comes from the input file, not from a live sensor.
+
+How Core is driven:
+
+- Rules and the rule engine are strict. The incident builder is built with
+  `strict=False`. No clock is passed, so only event time counts.
+- One publish round per second of event time, plus exactly one after the last
+  event. Each round is followed by a drain of the suppression records.
+- Incidents still open at the end stay open. The harness never writes a
+  closing version.
+
+Run it from the repository root:
+
+```bash
+export PYTHONPATH=endpoint-linux
+python3.11 endpoint-linux/tools/recorder_harness.py run \
+  --events events.jsonl --manifests manifests/ \
+  --endpoint-id linux-vm-01 --run-dir "$RUN" \
+  --input-label synthetic --run-kind pilot
+```
+
+A measured (recorded lab capture) run also needs the commit in
+`NEXUS_GIT_SHA` (see `.env.example`) and five metadata flags:
+
+```bash
+export NEXUS_GIT_SHA=$(git rev-parse HEAD)
+python3.11 endpoint-linux/tools/recorder_harness.py run \
+  --events events.jsonl --manifests manifests/ \
+  --endpoint-id linux-vm-01 --run-dir "$RUN" \
+  --input-label measured-replayed --run-kind official \
+  --max-suppression-records 1024 \
+  --capture-date 2026-12-01 --capture-host linux-vm-01 \
+  --conversion-host linux-vm-01 --conversion-python 3.11.18 \
+  --capture-sha256 <64 lowercase hex digits of the capture file>
+```
+
+`run` flags:
+
+| Flag | Meaning |
+|---|---|
+| `--events FILE` | Required. HostEvent JSON Lines. Copied verbatim into the run folder; the copy is what is processed. |
+| `--manifests DIR` | Required. Every `*.json` in it is copied as a scenario manifest. |
+| `--endpoint-id ID` | Required. Lower-case letters, digits and `-`. |
+| `--run-dir DIR` | Required. Must not exist yet, or be empty. |
+| `--input-label synthetic\|measured-replayed` | Required. What the events are. |
+| `--run-kind pilot\|official` | Required. An official run refuses synthetic input and needs `--max-suppression-records`. |
+| `--max-suppression-records R` | Size of Core's suppression-record buffer (R). Pilot default 1024. |
+| `--max-pending-rows N` | Store row limit (default 20000). Nothing delivers rows, so every row stays pending. |
+| `--max-pending-bytes N` | Store pending-bytes limit (default: Core's, 64 MiB). |
+| `--rules DIR` | Rule folder (default `contracts/rules`). |
+| `--allow-dirty` | Lets a measured run start on a git tree with uncommitted changes; `run.json` marks it. |
+| `--capture-date`, `--capture-host`, `--conversion-host`, `--conversion-python`, `--capture-sha256` | Required for measured input. Declared by the operator, **not verified by the harness**; `run.json` and `input/SOURCE.md` say so. The SHA-256 must be 64 lower-case hex digits. |
+
+A measured run refuses to start when git is unavailable, when the tree has
+uncommitted changes (unless `--allow-dirty`), or when `NEXUS_GIT_SHA` is unset
+or differs from `git rev-parse HEAD`. A synthetic run only records these values.
+
+`combine --export-dir DIR --out-dir DIR` re-runs the combine step on an
+existing export folder. It refuses to overwrite an existing `incidents.json` or
+`combine-report.json`.
+
+Exit codes (both commands):
+
+- `0`: the evidence set is COMPLETE.
+- `4`: INCOMPLETE. All outputs are written; read `run-status.json` for the reasons.
+- `1`: refused to start. A refusal from the first checks (folder not empty,
+  bad flag values, git rule, missing metadata) writes nothing and prints
+  `{"refused": ...}` on stderr. A refusal during setup (for example a store
+  that cannot be opened) writes a `REFUSED` status that lists every file and
+  folder left behind.
+- `2`: a missing, unknown or invalid flag (from the argument parser).
+
+The last line on stdout is `{"evidence_set": ..., "reasons": [...]}`.
+
+Reason codes (each one makes the evidence set INCOMPLETE):
+
+| Code | Meaning |
+|---|---|
+| `INTERRUPTED` | Ctrl-C or SIGTERM stopped the input; the end steps still ran. |
+| `HARNESS_ERROR` | An unexpected error stopped the input loop (only its type is recorded). |
+| `BUILDER_ERROR` | The incident builder refused an event; input stopped there. |
+| `END_STEP_FAILED:<step>` | An end step raised: `final_publish`, `export`, `writer_close`, `store_stats`, `store_close`, `combine` or `records_cross_check`. |
+| `RECORD_FILE_INCOMPLETE` | The record writer's summary shows lost, pending or unwritten records (for example R was too small), or a record line cannot be read. |
+| `RECORD_VERSION_NOT_EXPORTED` | A record names an incident version that is not in the export. |
+| `VERSIONS_NOT_PERSISTED` | An incident version is still not in the store after the final round. |
+| `EXPORT_FAILED`, `EXPORT_CORRUPT` | Core's export reported a failed or corrupt version. |
+| `EXPORT_COUNT_MISMATCH` | The export holds a different number of versions than were inserted. |
+| `COMBINE_FILE_MISSING`, `COMBINE_SHA256_MISMATCH`, `COMBINE_KEY_MISMATCH`, `COMBINE_MANIFEST_LINE_INVALID` | An exported file is missing, has the wrong hash, has the wrong id or version, or a manifest line is bad. |
+| `IMMUTABLE_VIOLATION` | A version was resubmitted with different bytes. |
+| `ACK_REFUSED` | The builder refused an acknowledgement. |
+| `STORE_CORRUPT_ROWS` | The store reports corrupt rows. |
+
+A setup refusal has the reason `REFUSED_TO_START`, and a run that is still
+going (or was killed with SIGKILL) shows `run not finished`. Detection losses
+are reported separately as `detection_loss` with the counters that caused it;
+a run can have a complete evidence set and still have lost a detection.
+
+Files in the run folder:
+
+| File | Content |
+|---|---|
+| `run-status.json` | Written first as RUNNING (with the git commit and dirty flag), replaced at the end. |
+| `run.json` | Commit, Python and package versions, flags, labels, run kind, R, capture SHA-256, M7 provenance, limits, all counters, record tracking, the SHA-256 of every other file, and the verdict. |
+| `harness.log` | JSON-lines log (harness and Core). Exception text and tracebacks are never written. |
+| `input/events.jsonl`, `input/SOURCE.md` | The processed input and where it came from. |
+| `manifests/*.json` | The scenario manifests, copied verbatim. |
+| `store/` | Core's store (`incidents.db` and the files Core keeps beside it). |
+| `export/` | Core's export: one file per incident version plus `manifest.jsonl`. |
+| `incidents.json`, `combine-report.json` | The combined list for M7 and the per-file check. |
+| `records.jsonl` | The suppression records, ending with a summary line once the writer is closed (a killed run has none). |
+
+Give the output to M7 as described in
+[Run in the lab](nexus_eval/README.md#run-in-the-lab), with
+`--provenance replayed` for measured input and `--provenance synthetic` for
+synthetic input (`run.json` field `run.m7_provenance`).
+
+Pilot and official runs: size R from pilot runs, then keep it identical across
+one reported set of official runs. A too-small R makes a run INCOMPLETE
+(`RECORD_FILE_INCOMPLETE`); it is not rescued by extra publish rounds. Keep
+every run folder, including discarded runs: never delete them. The harness
+itself never deletes anything except its own temporary status file.
+
+Test with fixtures: `PYTHONPATH=.:endpoint-linux pytest -q
+endpoint-linux/tests/test_recorder_harness.py` (synthetic events through real
+Core).
 
 ## Run against mock server
 
