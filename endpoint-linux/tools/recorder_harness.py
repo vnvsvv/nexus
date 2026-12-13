@@ -689,7 +689,12 @@ def _left_behind(run_dir: Path) -> dict[str, list[str]]:
 
 
 class _JsonLines(logging.Formatter):
-    """One JSON object per line. Exception text and tracebacks are never written."""
+    """One JSON object per line: time, level, logger and the formatted message only.
+
+    The harness's own messages never include exception text or tracebacks (only
+    exception type names). Core's log lines pass through as Core formats them; the
+    harness does not control their content, which can include error text.
+    """
 
     def format(self, record: logging.LogRecord) -> str:
         moment = datetime.fromtimestamp(record.created, UTC)
