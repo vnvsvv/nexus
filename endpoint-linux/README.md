@@ -126,7 +126,9 @@ How Core is driven:
 - Rules and the rule engine are strict. The incident builder is built with
   `strict=False`. No clock is passed, so only event time counts.
 - One publish round per second of event time, plus exactly one after the last
-  event. Each round is followed by a drain of the suppression records.
+  event. Each round is followed by a drain of the suppression records. The event
+  that reaches the next second goes through the builder first, then its round
+  runs, so that round already holds what this event changed.
 - Incidents still open at the end stay open. The harness never writes a
   closing version.
 
@@ -178,9 +180,13 @@ or differs from `git rev-parse HEAD`. A synthetic run only records these values.
 
 `combine --export-dir DIR --out-dir DIR` re-runs the combine step on an
 existing export folder. It refuses to overwrite an existing `incidents.json` or
-`combine-report.json`.
+`combine-report.json`. It checks the folder against its own manifest only, so
+it labels the folder `export_folder: CONSISTENT` or `INCONSISTENT`, never the
+evidence set: a version missing from both the folder and the manifest is not
+visible to it. Only a `run` (its `run-status.json`) says whether an evidence set
+is COMPLETE.
 
-Exit codes (both commands):
+Exit codes of `run`:
 
 - `0`: the evidence set is COMPLETE.
 - `4`: INCOMPLETE. All outputs are written; read `run-status.json` for the reasons.
@@ -191,7 +197,13 @@ Exit codes (both commands):
   folder left behind.
 - `2`: a missing, unknown or invalid flag (from the argument parser).
 
-The last line on stdout is `{"evidence_set": ..., "reasons": [...]}`.
+The last line on stdout of `run` is `{"evidence_set": ..., "reasons": [...]}`.
+
+Exit codes of `combine`: `0` the export folder is CONSISTENT (this is not an
+evidence-set verdict); `4` INCONSISTENT (outputs written; the problems are in
+`combine-report.json`); `1` an output file already exists (nothing written);
+`2` a flag error. Its last line on stdout is
+`{"export_folder": ..., "reasons": [...]}`.
 
 Reason codes (each one makes the evidence set INCOMPLETE):
 
@@ -200,8 +212,8 @@ Reason codes (each one makes the evidence set INCOMPLETE):
 | `INTERRUPTED` | Ctrl-C or SIGTERM stopped the input; the end steps still ran. |
 | `HARNESS_ERROR` | An unexpected error stopped the input loop (only its type is recorded). |
 | `BUILDER_ERROR` | The incident builder refused an event; input stopped there. |
-| `END_STEP_FAILED:<step>` | An end step raised: `final_publish`, `export`, `writer_close`, `store_stats`, `store_close`, `combine` or `records_cross_check`. |
-| `RECORD_FILE_INCOMPLETE` | The record writer's summary shows lost, pending or unwritten records (for example R was too small), or a record line cannot be read. |
+| `END_STEP_FAILED:<step>` | An end step raised: `final_publish`, `incidents_retained`, `export`, `writer_close`, `store_stats`, `store_close`, `combine` or `records_cross_check`. |
+| `RECORD_FILE_INCOMPLETE` | The record writer's summary shows lost, pending or unwritten records (for example R was too small), or a record line cannot be read, or `records.jsonl` re-read after the writer closed is not what the writer wrote: it must have exactly one summary line, as its last line, equal to the writer's summary, and as many other lines as that summary counts records. |
 | `RECORD_VERSION_NOT_EXPORTED` | A record names an incident version that is not in the export. |
 | `VERSIONS_NOT_PERSISTED` | An incident version is still not in the store after the final round. |
 | `EXPORT_FAILED`, `EXPORT_CORRUPT` | Core's export reported a failed or corrupt version. |
@@ -227,7 +239,7 @@ Files in the run folder:
 | `manifests/*.json` | The scenario manifests, copied verbatim. |
 | `store/` | Core's store (`incidents.db` and the files Core keeps beside it). |
 | `export/` | Core's export: one file per incident version plus `manifest.jsonl`. |
-| `incidents.json`, `combine-report.json` | The combined list for M7 and the per-file check. |
+| `incidents.json`, `combine-report.json` | The combined list for M7 and the per-file check (`export_folder` labels the folder only). |
 | `records.jsonl` | The suppression records, ending with a summary line once the writer is closed (a killed run has none). |
 
 Give the output to M7 as described in

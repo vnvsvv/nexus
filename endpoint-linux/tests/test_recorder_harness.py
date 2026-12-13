@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -239,7 +240,9 @@ def test_combine_cli_writes_both_files_and_refuses_to_overwrite(tmp_path):
     assert isinstance(incidents, list)
     assert [i["incident_id"] for i in incidents] == [ID_A, ID_B]
     report = json.loads((out / "combine-report.json").read_text())
-    assert report["evidence_set"] == "COMPLETE"
+    # combine judges the folder only, never the evidence set (review F1).
+    assert report["export_folder"] == "CONSISTENT"
+    assert "evidence_set" not in report
     before = (out / "incidents.json").read_bytes()
     assert (
         harness.main(["combine", "--export-dir", str(directory), "--out-dir", str(out)])
@@ -257,10 +260,11 @@ def test_combine_cli_exits_4_on_a_problem(tmp_path):
         == 4
     )
     report = json.loads((out / "combine-report.json").read_text())
-    assert (report["evidence_set"], report["problems"]) == (
-        "INCOMPLETE",
+    assert (report["export_folder"], report["problems"]) == (
+        "INCONSISTENT",
         ["COMBINE_FILE_MISSING"],
     )
+    assert "evidence_set" not in report
     assert json.loads((out / "incidents.json").read_text()) == []
 
 
@@ -291,6 +295,9 @@ def complete_facts():
             "records_naming_a_version": 2,
             "records_naming_unexported_version": 0,
             "unreadable_lines": 0,
+            "summary_lines": 1,
+            "summary_is_last": True,
+            "summary_matches_writer": True,
         },
         "pending_versions_at_end": 0,
         "counters": {
@@ -394,6 +401,31 @@ CONDITIONS = {
     "cross_check_unknown": (
         change(["records_cross_check"], None),
         "END_STEP_FAILED:records_cross_check",
+    ),
+    # Review F2: the file on disk must agree with the writer's summary.
+    "no_summary_line_on_disk": (
+        change(["records_cross_check", "summary_lines"], 0),
+        "RECORD_FILE_INCOMPLETE",
+    ),
+    "two_summary_lines_on_disk": (
+        change(["records_cross_check", "summary_lines"], 2),
+        "RECORD_FILE_INCOMPLETE",
+    ),
+    "summary_not_the_last_line": (
+        change(["records_cross_check", "summary_is_last"], False),
+        "RECORD_FILE_INCOMPLETE",
+    ),
+    "summary_on_disk_differs": (
+        change(["records_cross_check", "summary_matches_writer"], False),
+        "RECORD_FILE_INCOMPLETE",
+    ),
+    "record_count_on_disk_differs": (
+        change(["records_cross_check", "records_checked"], 1),
+        "RECORD_FILE_INCOMPLETE",
+    ),
+    "file_check_fields_missing": (
+        change(["records_cross_check"], {"records_naming_unexported_version": 0}),
+        "RECORD_FILE_INCOMPLETE",
     ),
 }
 
@@ -588,6 +620,9 @@ def test_cross_check_counts_records_naming_a_version_that_was_not_exported(tmp_p
         "records_naming_a_version": 4,
         "records_naming_unexported_version": 3,
         "unreadable_lines": 0,
+        "summary_lines": 1,
+        "summary_is_last": True,
+        "summary_matches_writer": False,  # no writer summary was given
     }
     # Counts only: never an incident id or any other record content.
     assert ID_A not in json.dumps(report) and ID_B not in json.dumps(report)
@@ -620,6 +655,74 @@ def test_cross_check_counts_a_torn_last_line(tmp_path):
     path.write_text(record_line(ID_A, 1) + record_line(ID_B, 1)[:20])
     report = harness.records_cross_check(path, {(ID_A, 1), (ID_B, 1)})
     assert (report["records_checked"], report["unreadable_lines"]) == (2, 1)
+
+
+def test_cross_check_rejects_a_last_line_that_is_valid_json_but_has_no_newline(
+    tmp_path,
+):
+    """Review F5: the line parses as JSON and names an exported version, so only the
+    torn-line guard (no final newline), not the JSON parser, can count it unreadable."""
+    path = tmp_path / "records.jsonl"
+    torn = record_line(ID_B, 1).rstrip("\n")
+    assert json.loads(torn) == {"incident_id": ID_B, "incident_version": 1}
+    path.write_text(record_line(ID_A, 1) + torn)
+    report = harness.records_cross_check(path, {(ID_A, 1), (ID_B, 1)})
+    assert (report["records_checked"], report["unreadable_lines"]) == (2, 1)
+    assert report["records_naming_a_version"] == 1
+
+
+def writer_summary(records):
+    return {
+        "kind": "summary",
+        "records": records,
+        "recording_failures": 0,
+        "lost": 0,
+        "pending": 0,
+        "write_failed": 0,
+    }
+
+
+def summary_text(records):
+    """The writer's own line format (sorted keys, no spaces)."""
+    body = json.dumps(writer_summary(records), sort_keys=True, separators=(",", ":"))
+    return body + "\n"
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (record_line(ID_A, 1) + summary_text(1), (1, True, True)),
+        (record_line(ID_A, 1), (0, False, False)),
+        (
+            record_line(ID_A, 1) + summary_text(1) + record_line(ID_A, 1),
+            (1, False, True),
+        ),
+        (summary_text(1) + record_line(ID_A, 1) + summary_text(1), (2, True, True)),
+        (record_line(ID_A, 1) + summary_text(2), (1, True, False)),
+        (record_line(ID_A, 1) + summary_text(1).rstrip("\n"), (0, False, False)),
+    ],
+    ids=[
+        "one_summary_last_equal",
+        "no_summary",
+        "line_after_summary",
+        "two_summaries",
+        "summary_differs",
+        "summary_without_newline",
+    ],
+)
+def test_cross_check_reports_the_summary_line_on_disk(tmp_path, text, expected):
+    """Review F2: what the judge needs to compare the file with the writer's summary."""
+    path = tmp_path / "records.jsonl"
+    path.write_text(text)
+    report = harness.records_cross_check(
+        path, {(ID_A, 1)}, writer_summary=writer_summary(1)
+    )
+    got = (
+        report["summary_lines"],
+        report["summary_is_last"],
+        report["summary_matches_writer"],
+    )
+    assert got == expected
 
 
 # =============================================================================== run
@@ -896,6 +999,9 @@ def test_l3_end_to_end_is_complete_and_m7_reads_it(tmp_path):
         "records_naming_a_version": record["writer_summary"]["records"],
         "records_naming_unexported_version": 0,
         "unreadable_lines": 0,
+        "summary_lines": 1,
+        "summary_is_last": True,
+        "summary_matches_writer": True,
     }
     code, report = m7(run_dir)
     assert code == 0
@@ -1379,6 +1485,167 @@ def test_a_failing_drain_makes_the_record_file_incomplete(tmp_path, monkeypatch)
     assert "RECORD_FILE_INCOMPLETE" in status(run_dir)["reasons"]
 
 
+def test_harness_log_never_holds_a_traceback_or_exception_text(tmp_path, monkeypatch):
+    """Review F4: the writer logs this failure with LOG.exception (exc_info set). The log
+    keeps the message but never the traceback or the exception's text."""
+
+    def broken(self):
+        raise RuntimeError("SECRET-DRAIN-TEXT")
+
+    monkeypatch.setattr(IncidentBuilder, "drain_suppression_records", broken)
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    log = (run_dir / "harness.log").read_text()
+    assert "drain_suppression_records failed" in log  # the failure was logged
+    assert "Traceback" not in log
+    assert "SECRET-DRAIN-TEXT" not in log
+    assert "RuntimeError" not in log
+    for line in log.splitlines():
+        assert set(json.loads(line)) == {"time", "level", "logger", "message"}
+
+
+def edit_records_after_close(monkeypatch, edit):
+    """Change records.jsonl on disk right after the writer closed it (review F2)."""
+    original = harness._Run.close_writer
+
+    def close_then_edit(self):
+        original(self)
+        path = self.dir / "records.jsonl"
+        lines = path.read_bytes().splitlines(keepends=True)
+        assert len(lines) >= 3  # records, then the summary: the edits need both
+        path.write_bytes(edit(lines))
+
+    monkeypatch.setattr(harness._Run, "close_writer", close_then_edit)
+
+
+RECORD_FILE_EDITS = {
+    "summary_line_removed": lambda lines: b"".join(lines[:-1]),
+    "one_record_line_removed": lambda lines: b"".join(lines[1:]),
+    "extra_line_after_the_summary": lambda lines: b"".join(lines + lines[:1]),
+    "extra_record_line_before_the_summary": lambda lines: b"".join(
+        lines[:-1] + lines[:1] + lines[-1:]
+    ),
+    # Valid-looking but truncated: the summary line parses, its newline is missing.
+    "torn_last_line": lambda lines: b"".join(lines)[:-1],
+}
+
+
+@pytest.mark.parametrize("edit", RECORD_FILE_EDITS.values(), ids=RECORD_FILE_EDITS)
+def test_a_record_file_that_differs_from_the_writer_summary_is_incomplete(
+    tmp_path, monkeypatch, edit
+):
+    edit_records_after_close(monkeypatch, edit)
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    final = status(run_dir)
+    assert final["evidence_set"] == "INCOMPLETE"
+    assert "RECORD_FILE_INCOMPLETE" in final["reasons"]
+
+
+def drop_last_exported_version(export_dir):
+    """Delete the newest manifest line AND its file: the folder still agrees with itself."""
+    manifest = export_dir / "manifest.jsonl"
+    lines = manifest.read_bytes().splitlines(keepends=True)
+    last = json.loads(lines[-1])
+    (
+        export_dir / harness.export_file_name(last["incident_id"], last["version"])
+    ).unlink()
+    manifest.write_bytes(b"".join(lines[:-1]))
+
+
+def test_combine_never_says_complete_for_an_export_missing_a_whole_version(
+    tmp_path, monkeypatch, capsys
+):
+    """Review F1: combine cannot see a version gone from both the folder and the
+    manifest, so it labels the folder, never the evidence set; `run` catches it."""
+    code, run_dir = run_harness(tmp_path / "complete", l3_story())
+    assert code == 0
+    damaged = tmp_path / "export"
+    shutil.copytree(run_dir / "export", damaged)
+    drop_last_exported_version(damaged)
+    capsys.readouterr()
+    code = harness.main(
+        ["combine", "--export-dir", str(damaged), "--out-dir", str(tmp_path / "out")]
+    )
+    printed = capsys.readouterr().out
+    report_text = (tmp_path / "out/combine-report.json").read_text()
+    assert code == 0  # 0 = CONSISTENT: the folder agrees with its own manifest
+    assert json.loads(printed.splitlines()[-1]) == {
+        "export_folder": "CONSISTENT",
+        "reasons": [],
+    }
+    assert "COMPLETE" not in printed and "COMPLETE" not in report_text
+    assert "evidence_set" not in printed and "evidence_set" not in report_text
+
+    # The same damage inside `run` (after Core's export, before combine): INCOMPLETE.
+    original = harness._Run.export
+
+    def export_then_damage(self):
+        original(self)
+        drop_last_exported_version(self.dir / "export")
+
+    monkeypatch.setattr(harness._Run, "export", export_then_damage)
+    code, run_dir = run_harness(tmp_path / "damaged", l3_story())
+    assert code == 4
+    final = status(run_dir)
+    assert final["evidence_set"] == "INCOMPLETE"
+    assert "EXPORT_COUNT_MISMATCH" in final["reasons"]
+    assert (
+        json.loads((run_dir / "combine-report.json").read_text())["export_folder"]
+        == "CONSISTENT"
+    )  # the folder alone looks fine; the run says otherwise
+
+
+def test_the_event_crossing_a_second_is_processed_before_its_publish_round(
+    tmp_path, monkeypatch
+):
+    """Review F6: L3 events are 0.2 s apart from 0.0 s. The event at 1.0 s is the first
+    one at least 1 s after the first event; it goes through the builder first, then the
+    round runs, so that round already holds what the 1.0 s event changed."""
+    order = []
+    process, publish = IncidentBuilder.process, harness.Publisher.publish
+
+    def spy_process(self, graph, event, result):
+        order.append(event.timestamp_utc)
+        return process(self, graph, event, result)
+
+    def spy_publish(self):
+        order.append("publish")
+        return publish(self)
+
+    monkeypatch.setattr(IncidentBuilder, "process", spy_process)
+    monkeypatch.setattr(harness.Publisher, "publish", spy_publish)
+    code, _ = run_harness(tmp_path, l3_story())
+    assert code == 0
+    first = order.index("publish")
+    assert order[:first] == [stamp(k / 5) for k in range(6)]  # 0.0 ... 1.0 s
+    assert order[first - 1] == stamp(1.0)
+    assert order[first + 1] == stamp(1.2)
+
+
+def test_reading_the_retained_incidents_is_a_guarded_end_step(tmp_path, monkeypatch):
+    """Review F10: if it raises, every later end step still runs and the run ends."""
+
+    def broken(self):
+        raise RuntimeError("SECRET-RETAINED")
+
+    monkeypatch.setattr(IncidentBuilder, "incident_ids", broken)
+    code, run_dir = run_harness(tmp_path, l3_story())
+    assert code == 4
+    final = status(run_dir)
+    assert (final["status"], final["reasons"]) == (
+        "FINISHED",
+        ["END_STEP_FAILED:incidents_retained"],
+    )
+    record = run_json(run_dir)
+    assert record["end_step_failures"] == {"incidents_retained": "RuntimeError"}
+    assert record["incidents_retained_at_end"] is None  # unknown, not guessed
+    assert summary_line(run_dir)["kind"] == "summary"
+    assert (run_dir / "incidents.json").exists()
+    assert record["records_cross_check"] is not None
+    assert b"SECRET-RETAINED" not in (run_dir / "harness.log").read_bytes()
+
+
 def test_a_refused_ack_makes_the_run_incomplete(tmp_path, monkeypatch):
     def refuse(self, pending):
         raise IncidentBuilderError("refused")
@@ -1415,7 +1682,7 @@ def test_an_end_step_that_raises_does_not_stop_the_others(tmp_path, monkeypatch)
 
 
 def test_a_failing_records_cross_check_is_an_end_step_failure(tmp_path, monkeypatch):
-    def broken(path, keys):
+    def broken(path, keys, **kwargs):
         raise OSError("SECRET-PATH unreadable")
 
     monkeypatch.setattr(harness, "records_cross_check", broken)

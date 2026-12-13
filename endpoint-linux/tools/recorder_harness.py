@@ -50,6 +50,9 @@ from tools.suppression_record_writer import SuppressionRecordWriter
 from nexus_contracts import HostEvent
 
 COMPLETE, INCOMPLETE = "COMPLETE", "INCOMPLETE"
+# The standalone combine judges one export folder against its own manifest. It cannot see
+# a version missing from both, so it never names the evidence set (review F1).
+CONSISTENT, INCONSISTENT = "CONSISTENT", "INCONSISTENT"
 EXIT_COMPLETE, EXIT_REFUSED, EXIT_INCOMPLETE = 0, 1, 4
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -197,6 +200,10 @@ CLASSIFICATION: dict[str, dict[str, frozenset[str]]] = {
                 "store_refused",
                 "rejected_pruned",
                 "export_failed",
+                # No reason code: it cannot be non-zero here. Core counts it only when
+                # on_corrupt="quarantine" moves an unreadable store aside; the harness opens
+                # a new store in a new, empty run folder with on_corrupt="refuse", which
+                # raises StoreCorrupt instead (a setup refusal), and never counts.
                 "corrupt_files",
             }
         ),
@@ -327,9 +334,12 @@ def _check_file(
 def combine(export_dir: Path | str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Plan section 1 step 14. Returns (incidents sorted by (incident_id, version), report).
 
-    `report["problems"]` lists the distinct reason codes; any problem makes the evidence
-    set INCOMPLETE. `report["manifest_keys"]` counts every distinct key with a valid
-    manifest line, whatever its file's verdict, for the cross-check against `inserted`.
+    `report["problems"]` lists the distinct reason codes; any problem makes the folder
+    INCONSISTENT (and, inside `run`, the evidence set INCOMPLETE). CONSISTENT says only
+    that the folder agrees with its own manifest: a version missing from both is not
+    visible here; `run` catches it with the count and record cross-checks.
+    `report["manifest_keys"]` counts every distinct key with a valid manifest line,
+    whatever its file's verdict, for the cross-check against `inserted`.
     """
     directory = Path(export_dir)
     latest, info = _read_manifest(directory / "manifest.jsonl")
@@ -352,14 +362,17 @@ def combine(export_dir: Path | str) -> tuple[list[dict[str, Any]], dict[str, Any
         "excluded": len(checked) - len(incidents),
         "keys": checked,
         "problems": sorted(problems),
-        "evidence_set": INCOMPLETE if problems else COMPLETE,
+        "export_folder": INCONSISTENT if problems else CONSISTENT,
     }
     return incidents, report
 
 
 def records_cross_check(
-    records_path: Path, exported: set[tuple[str, int]]
-) -> dict[str, int]:
+    records_path: Path,
+    exported: set[tuple[str, int]],
+    *,
+    writer_summary: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Every record that names an (incident_id, incident_version) must name an exported key.
 
     Core names a record's version when it freezes it, not when the store accepts it, so a
@@ -367,22 +380,37 @@ def records_cross_check(
     id or other record content is reported. The writer's summary line is not a record. A
     line that cannot be read (unparsable, torn, not an object, ill-typed version) is
     counted apart: it might name an unexported version, so the judge fails closed on it.
+
+    It also re-reads the file as it is on disk after the writer closed (review F2):
+    `summary_lines` counts the summary lines, `summary_is_last` says whether the last line
+    is one, and `summary_matches_writer` whether the last summary line equals
+    `writer_summary` (False when none is given). `records_checked` counts every other
+    line; the judge compares it with the summary's `records`.
     """
     pieces = records_path.read_bytes().split(b"\n")
     torn = pieces.pop()  # b"" when the file ends with a newline
-    report = {
+    report: dict[str, Any] = {
         "records_checked": 0,
         "records_naming_a_version": 0,
         "records_naming_unexported_version": 0,
         "unreadable_lines": 0,
+        "summary_lines": 0,
+        "summary_is_last": False,
+        "summary_matches_writer": False,
     }
     lines = [(raw, True) for raw in pieces] + ([(torn, False)] if torn else [])
+    last_summary: dict[str, Any] | None = None
     for raw, terminated in lines:
         try:
+            # A torn last line is never read, even when it parses (review F5).
             entry = json.loads(raw) if terminated else None
         except ValueError:  # invalid JSON or invalid UTF-8
             entry = None
-        if isinstance(entry, dict) and entry.get("kind") == "summary":
+        is_summary = isinstance(entry, dict) and entry.get("kind") == "summary"
+        report["summary_is_last"] = is_summary
+        if is_summary:
+            report["summary_lines"] += 1
+            last_summary = entry
             continue
         report["records_checked"] += 1
         if not isinstance(entry, dict):
@@ -401,6 +429,11 @@ def records_cross_check(
         report["records_naming_a_version"] += 1
         if (incident_id, version) not in exported:
             report["records_naming_unexported_version"] += 1
+    report["summary_matches_writer"] = (
+        writer_summary is not None
+        and last_summary is not None
+        and last_summary == dict(writer_summary)
+    )
     return report
 
 
@@ -521,6 +554,18 @@ def judge(facts: Mapping[str, Any]) -> dict[str, Any]:
         if checked.get("records_naming_unexported_version") != 0:
             reasons.add("RECORD_VERSION_NOT_EXPORTED")
         if checked.get("unreadable_lines") != 0:
+            reasons.add("RECORD_FILE_INCOMPLETE")
+        # Review F2: the file on disk, re-read after the writer closed, must be what the
+        # writer wrote: exactly one summary line, the last one, equal to its summary, and
+        # as many other lines as the summary counts records.
+        on_disk_matches = (
+            checked.get("summary_lines") == 1
+            and checked.get("summary_is_last") is True
+            and checked.get("summary_matches_writer") is True
+            and isinstance(summary, Mapping)
+            and checked.get("records_checked") == summary.get("records")
+        )
+        if not on_disk_matches:
             reasons.add("RECORD_FILE_INCOMPLETE")
 
     if _positive(published, "immutable_violations"):
@@ -994,15 +1039,21 @@ class _Run:
         if self.combine_report is None:
             raise RuntimeError("combine did not finish")
         keys = {(k["incident_id"], k["version"]) for k in self.combine_report["keys"]}
-        report = records_cross_check(self.dir / "records.jsonl", keys)
+        report = records_cross_check(
+            self.dir / "records.jsonl", keys, writer_summary=self.writer_summary
+        )
         missing = report["records_naming_unexported_version"]
         if missing:
             LOG.error("%d records name a version that was not exported", missing)
         self.records_check = report
 
+    def read_retained(self) -> None:
+        self.retained_at_end = list(self.builder.incident_ids())
+
     def finish(self) -> None:
         self.end_step("final_publish", self.final_publish)
-        self.retained_at_end = list(self.builder.incident_ids())
+        # Guarded like every end step (review F10): if it raises, the value stays None.
+        self.end_step("incidents_retained", self.read_retained)
         self.end_step("export", self.export)
         self.end_step("writer_close", self.close_writer)
         self.end_step("store_stats", self.read_store_stats)
@@ -1208,10 +1259,11 @@ def _combine_command(args: argparse.Namespace) -> int:
     write_combined(out_dir, incidents, report)
     print(
         json.dumps(
-            {"evidence_set": report["evidence_set"], "reasons": report["problems"]}
+            {"export_folder": report["export_folder"], "reasons": report["problems"]}
         )
     )
-    return EXIT_COMPLETE if report["evidence_set"] == COMPLETE else EXIT_INCOMPLETE
+    # 0 = CONSISTENT, 4 = INCONSISTENT. Never an evidence-set verdict (review F1).
+    return EXIT_COMPLETE if report["export_folder"] == CONSISTENT else EXIT_INCOMPLETE
 
 
 def build_parser() -> argparse.ArgumentParser:
