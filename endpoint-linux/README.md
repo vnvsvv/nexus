@@ -234,13 +234,16 @@ Files in the run folder:
 |---|---|
 | `run-status.json` | Written first as RUNNING (with the git commit and dirty flag), replaced at the end. |
 | `run.json` | Commit, Python and package versions, flags, labels, run kind, R, capture SHA-256, M7 provenance, limits, all counters, record tracking, the SHA-256 of every other file, and the verdict. |
-| `harness.log` | JSON-lines log (harness and Core). Exception text and tracebacks are never written. |
+| `harness.log` | Private JSON-lines log of the harness and Core. The harness's own lines never contain exception text or tracebacks. Core's own log lines are not controlled by the harness: they contain process instance IDs and the rules path and may include error text. |
 | `input/events.jsonl`, `input/SOURCE.md` | The processed input and where it came from. |
 | `manifests/*.json` | The scenario manifests, copied verbatim. |
 | `store/` | Core's store (`incidents.db` and the files Core keeps beside it). |
 | `export/` | Core's export: one file per incident version plus `manifest.jsonl`. |
 | `incidents.json`, `combine-report.json` | The combined list for M7 and the per-file check (`export_folder` labels the folder only). |
 | `records.jsonl` | The suppression records, ending with a summary line once the writer is closed (a killed run has none). |
+
+`run.json` (`cli`) and `input/SOURCE.md` record the absolute input paths given
+on the command line. Check them before sharing a run folder.
 
 Give the output to M7 as described in
 [Run in the lab](nexus_eval/README.md#run-in-the-lab), with
