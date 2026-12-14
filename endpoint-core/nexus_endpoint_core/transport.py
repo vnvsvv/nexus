@@ -1,5 +1,7 @@
-"""A5-1 ``Deliverer``: the delivery half of the transport. It sends the stored bytes of each due outbox row and records the
-outcome in the store (heartbeat, TLS/auth configuration and the clock offset are A5-2).
+"""The transport. A5-1 ``Deliverer`` sends the stored bytes of each due outbox row and records the outcome in the store.
+A5-2 ``build_client`` is the HTTPS client (certificate and hostname verification, no redirects, no environment proxies) and
+``HeartbeatSender`` reports health every 30 s and samples the clock offset. The two senders share no state: a heartbeat
+failure never delays or pauses delivery, and delivery never suppresses the heartbeat.
 
     POST {base_url}/incidents      body = the stored bytes, verbatim      Authorization: Bearer <token>
 
@@ -22,23 +24,44 @@ Classification (``last_code`` and every log field come from this fixed vocabular
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import random
 import socket
 import ssl
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import httpx
+from nexus_contracts import Heartbeat
 
+from .clock import ClockOffset
+from .config import AgentConfig, ConfigError
+from .graph import format_utc, parse_utc
 from .store import QUARANTINED, SERVER_STATUSES, IncidentStore, OutboxRow, StoreError
+from .telemetry import HealthReport
 
 log = logging.getLogger(__name__)
 
 PAUSE_MS = 60_000
 BACKOFF_CAP_S = 60.0
 TIMEOUT = httpx.Timeout(10.0, connect=3.0)
+HEARTBEAT_PERIOD_S = 30.0
+HEARTBEAT_TIMEOUT = httpx.Timeout(5.0, connect=3.0)
+AGENT_VERSION = "0.1.0"
+_SEVERITY = {"ok": 0, "degraded": 1, "down": 2}
+
+
+def build_client(config: AgentConfig) -> httpx.Client:
+    """The client for delivery and heartbeat. ``NEXUS_CA_BUNDLE`` replaces the system trust store; there is no way to turn
+    verification off. ``trust_env=False``: no proxy or certificate variable of the host can redirect the token."""
+    try:
+        context = ssl.create_default_context(cafile=str(config.ca_bundle) if config.ca_bundle else None)
+    except (OSError, ssl.SSLError):
+        raise ConfigError("NEXUS_CA_BUNDLE is not a usable PEM certificate file") from None
+    return httpx.Client(verify=context, timeout=TIMEOUT, follow_redirects=False, trust_env=False)
 
 
 @dataclass(frozen=True)
@@ -224,3 +247,88 @@ def _transport_code(exc: BaseException) -> str:
     if isinstance(exc, httpx.TimeoutException):
         return "timeout"
     return "connect_error"
+
+
+# ====================================================================== A5-2 heartbeat
+@dataclass(frozen=True)
+class HeartbeatResult:
+    sent: bool = False               # a request was made (False: not due, or the document could not be built)
+    ok: bool = False                 # 200 with a readable server time
+    code: str | None = None          # the failure, from the delivery vocabulary (plus "invalid")
+    sampled: bool = False            # the round trip was accepted as a clock sample
+
+
+class HeartbeatSender:
+    """``tick()`` often (about once a second); it sends every 30 s. It never raises, never retries early, and touches no
+    delivery state. ``clock_offset_ms`` comes from EARLIER round trips and is omitted while there is none."""
+
+    def __init__(self, client: httpx.Client, config: AgentConfig, *, health: Callable[[], HealthReport],
+                 offset: ClockOffset | None = None, ip_addresses: Callable[[], Sequence[str]] = tuple,
+                 agent_version: str = AGENT_VERSION, monotonic: Callable[[], float] | None = None) -> None:
+        self._client = client
+        self._url = f"{config.server_url.rstrip('/')}/endpoints/{config.endpoint_id}/heartbeat"
+        self._token = config.token                                   # only ever put in the Authorization header
+        self._endpoint_id = config.endpoint_id
+        self._os = config.os_name
+        self._dry_run = config.dry_run
+        self._health = health
+        self._ip_addresses = ip_addresses
+        self._agent_version = agent_version
+        self._monotonic = monotonic or time.monotonic
+        self.offset = offset or ClockOffset()
+        self._sent_at: float | None = None
+        self._failing: str | None = None
+        self._sensor: tuple[str, float | None, int | None] = ("ok", None, None)
+
+    def __repr__(self) -> str:
+        return f"HeartbeatSender(url={self._url!r})"                 # never the token
+
+    def set_sensor(self, *, sensor_status: str = "ok", events_per_minute: float | None = None,
+                   dropped_events: int | None = None) -> None:
+        """What the adapter knows. The reported status is the worse of this and the pipeline's."""
+        if sensor_status not in _SEVERITY:
+            raise ValueError("sensor_status must be ok, degraded or down")
+        self._sensor = (sensor_status, events_per_minute, dropped_events)
+
+    def tick(self) -> HeartbeatResult:
+        self.offset.value()                                          # every tick: step detection and expiry
+        now = self._monotonic()
+        if self._sent_at is not None and now - self._sent_at < HEARTBEAT_PERIOD_S:
+            return HeartbeatResult()
+        self._sent_at = now
+        try:
+            report = self._health()
+            status, rate, dropped = self._sensor
+            sent = self.offset.probe()
+            body = Heartbeat(
+                endpoint_id=self._endpoint_id, os=self._os, agent_version=self._agent_version,
+                sent_at_utc=format_utc(datetime.fromtimestamp(sent.wall_ms / 1000.0, tz=timezone.utc)),
+                ip_addresses=list(self._ip_addresses()), clock_offset_ms=self.offset.value(),
+                sensor_status=max(status, report.sensor_status, key=_SEVERITY.__getitem__),
+                events_per_minute=rate, dropped_events=dropped, outbox_depth=report.outbox_depth, dry_run=self._dry_run)
+            content = json.dumps(body.model_dump(exclude_none=True), allow_nan=False).encode("utf-8")
+        except Exception as exc:  # noqa: BLE001 - a broken input must not stop the loop that also delivers
+            return self._failed("invalid", sent=False, detail=type(exc).__name__)
+        sent = self.offset.probe()                                   # t0: as close to the send as possible
+        try:
+            response = self._client.post(self._url, content=content, timeout=HEARTBEAT_TIMEOUT, follow_redirects=False,
+                                         headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json"})
+        except httpx.HTTPError as exc:
+            return self._failed(_transport_code(exc))
+        if response.status_code != 200:
+            return self._failed(f"http_{response.status_code}")
+        try:
+            server_ms = parse_utc(response.json()["server_time_utc"]).timestamp() * 1000.0
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return self._failed("bad_body")
+        sampled = self.offset.add(sent, server_ms)
+        if self._failing is not None:
+            log.info("heartbeat recovered")
+            self._failing = None
+        return HeartbeatResult(sent=True, ok=True, sampled=sampled)
+
+    def _failed(self, code: str, *, sent: bool = True, detail: str = "") -> HeartbeatResult:
+        if code != self._failing:                                    # on change only: it repeats every 30 s
+            log.warning("heartbeat failed: code=%s %s", code, detail)
+            self._failing = code
+        return HeartbeatResult(sent=sent, code=code)

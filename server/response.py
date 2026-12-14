@@ -154,6 +154,10 @@ class ResponseSettings:
     def from_env(cls, env: Any = None) -> ResponseSettings:
         e = os.environ if env is None else env
         gateways = e.get("NEXUS_GATEWAY_IPS", "192.168.10.1,192.168.20.1")
+        if not gateways.strip():
+            raise RuntimeError(
+                "NEXUS_GATEWAY_IPS is empty: the gateway must never be blockable"
+            )
         return cls(
             force_dry_run=_bool_env(e, "NEXUS_RESPONSE_DRY_RUN", True),
             allowed_cidrs=_cidrs(
@@ -202,6 +206,10 @@ def check_ip(value: str, cfg: ResponseSettings) -> str:
     for net in cfg.protected_cidrs:
         if ip in net:
             raise PolicyError(f"{text} is in the protected network {net}")
+    if text.endswith((".0", ".255")):
+        # Lab nets are /24: refuse their network/broadcast addresses even when an
+        # allowed CIDR is broader (review on #39).
+        raise PolicyError(f"{text} is not a host address")
     for net in cfg.allowed_cidrs:
         if ip in net:
             if (
@@ -290,6 +298,8 @@ def _terminate_params(
         raise PolicyError("process_instance_id is not a process of that incident")
     if node.get("placeholder") or node.get("pid") is None or not node.get("binary"):
         raise PolicyError("that process node has no observed pid and binary")
+    if node["pid"] <= 4:  # the endpoint gate stays authoritative; refuse early too
+        raise PolicyError("protected pid")
     for key in ("pid", "binary"):
         if key in params and params[key] != node[key]:
             raise PolicyError(f"params.{key} does not match the incident")
@@ -340,12 +350,20 @@ def active_blocks(conn: Connection, now: Any) -> int:
     """Live (not dry-run) block commands whose timeout has not run out, that no unblock
     names and that did not end denied/failed."""
     rc, rr = db.response_commands, db.response_results
+    # Only a live unblock that did not end denied/failed frees a slot (review on #39).
+    un, unr = rc.alias("un"), rr.alias("unr")
     unblocks = (
-        select(rc.c.params["block_id"].astext)
-        .where(rc.c.action == "unblock")
+        select(un.c.params["block_id"].astext)
+        .select_from(un.outerjoin(unr, unr.c.command_id == un.c.command_id))
+        .where(
+            un.c.action == "unblock",
+            un.c.dry_run.is_(False),
+            unr.c.status.is_(None) | unr.c.status.not_in(["denied", "failed"]),
+        )
         .scalar_subquery()
     )
-    ends = rc.c.created_utc + func.make_interval(
+    # A block lives from its execution (result time); until then from its creation.
+    ends = func.coalesce(rr.c.executed_utc, rc.c.created_utc) + func.make_interval(
         0, 0, 0, 0, 0, 0, rc.c.params["timeout_seconds"].as_integer()
     )
     return conn.execute(
