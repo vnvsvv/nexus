@@ -349,8 +349,9 @@ def lock(conn: Connection) -> None:
 
 
 def active_blocks(conn: Connection, now: Any) -> int:
-    """Live (not dry-run) block commands whose timeout has not run out, that no unblock
-    names and that did not end denied/failed."""
+    """Live (not dry-run) block commands whose timeout has not run out, that did not
+    expire in the queue or end denied/failed, and that no live unblock frees (one that
+    did not expire or end denied/failed)."""
     rc, rr = db.response_commands, db.response_results
     # Only a live unblock that did not end denied/failed frees a slot (review on #39).
     un, unr = rc.alias("un"), rr.alias("unr")
@@ -360,6 +361,8 @@ def active_blocks(conn: Connection, now: Any) -> int:
         .where(
             un.c.action == "unblock",
             un.c.dry_run.is_(False),
+            # An unblock that expired in the queue never ran: the block stays.
+            un.c.status != "expired",
             unr.c.status.is_(None) | unr.c.status.not_in(["denied", "failed"]),
         )
         .scalar_subquery()
@@ -374,6 +377,7 @@ def active_blocks(conn: Connection, now: Any) -> int:
         .where(
             rc.c.action.in_(sorted(BLOCK_ACTIONS)),
             rc.c.dry_run.is_(False),
+            rc.c.status != "expired",  # expired in the queue: never applied
             ends > now,
             rc.c.command_id.not_in(unblocks),
             (rr.c.status.is_(None)) | (rr.c.status.not_in(["denied", "failed"])),

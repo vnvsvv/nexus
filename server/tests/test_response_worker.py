@@ -276,6 +276,42 @@ def test_stale_queued_commands_expire_and_never_run(api, engine) -> None:
 
 
 @requires_db
+def test_expired_commands_do_not_change_the_block_cap(api, engine) -> None:
+    """Follow-up from Anas's review of #39: an unblock that expires in the queue never
+    ran, so its block still holds a slot; a block that expired never holds one."""
+
+    def active() -> int:
+        with engine.connect() as conn:
+            return response.active_blocks(conn, datetime.now(UTC))
+
+    def age(cid: str) -> None:
+        rc = db.response_commands
+        with engine.begin() as conn:
+            conn.execute(
+                update(rc)
+                .where(rc.c.command_id == cid)
+                .values(created_utc=rc.c.created_utc - timedelta(seconds=301))
+            )
+
+    block = _post(api, _block())
+    response.sweep(engine, LIVE, FakeRunner())
+    assert active() == 1
+    un = _unblock(api, block)
+    age(un)
+    assert response.sweep(engine, LIVE, FakeRunner()) == {"expired": 1}
+    assert _history(api)[un]["command"]["status"] == "expired"
+    assert active() == 1  # the block is still in nft, so it still counts
+    other = _block()
+    other["params"]["dst_port"] = 9003
+    stale = _post(api, other)
+    assert active() == 2
+    age(stale)
+    response.sweep(engine, LIVE, FakeRunner())
+    assert _history(api)[stale]["command"]["status"] == "expired"
+    assert active() == 1  # never applied, so no slot
+
+
+@requires_db
 def test_reconcile_restores_active_blocks_only(api, engine) -> None:
     active = _post(api, _block())
     other = _block()
