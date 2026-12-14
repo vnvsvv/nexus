@@ -74,7 +74,7 @@ pip install -e "./endpoint-core[dev]"
 
 ## Run
 There is nothing to start: this is a library with no executable (see the engine's [usage example](#usage-example)).
-Configuration (`.env.example`) arrives with `config.py` (A8).
+The library reads its configuration from the environment (`.env.example`).
 
 ## Test with fixtures
 ```powershell
@@ -1211,8 +1211,10 @@ the blocks are built). **Nothing here has run against a live server or sensor; n
 **Configuration.** Every variable is listed in [`.env.example`](.env.example). The agent reads the process environment and
 loads no file. A missing or malformed value, or an unknown `NEXUS_STORE_*` name, raises `ConfigError`, which names the
 variable and never quotes its value. The token variable is `NEXUS_ENDPOINT_TOKEN_FILE` (preferred) or
-`NEXUS_ENDPOINT_TOKEN`; **`NEXUS_TOKEN` and `NEXUS_CA_FILE`, which `endpoint-linux/` uses today, are not read.** A token
-file that group or others can read is used with a warning (POSIX only; on Windows protect it with the ACL).
+`NEXUS_ENDPOINT_TOKEN`. These names and `NEXUS_CA_BUNDLE` are **the standard for both endpoint agents**. `endpoint-linux/`
+still uses `NEXUS_TOKEN` and `NEXUS_CA_FILE`, which are **not read** here, and moves to the standard names with A8.
+On POSIX a token file that group or others can access is **refused**: it must be owned by the agent's user, mode 600 or
+400. On Windows nothing is checked, so protect it with the ACL.
 
 **TLS.** HTTPS with certificate and hostname verification; there is no switch that turns it off and no fallback to HTTP.
 `NEXUS_CA_BUNDLE` replaces the system trust store. Proxy and certificate variables of the host are ignored. `http://` needs
@@ -1235,7 +1237,8 @@ endpoint is ahead), from `(t0 + t1) / 2 - server_time_utc` with the round trip t
 value is that of the smallest round trip among at most 8 samples younger than 5 minutes; round trips over 1000 ms are
 discarded; a wall-clock step over 200 ms (checked at every `tick()`) discards every sample. With no sample the field is
 omitted. **No precision is claimed.** The value in a heartbeat comes from earlier round trips, so the first one has none.
-The heartbeat and delivery share no state: neither pauses or blocks the other.
+The heartbeat and delivery share no state: a failure or pause of one does not stop the other. On one thread a request in
+flight still delays the next step (see "For the runtime").
 
 **Telemetry.** `Telemetry.tick()` logs one JSON object every 60 s and at once on a state change, with four separate
 categories: `delivery_failures`, `quarantine`, `rejection` and `data_loss`. It holds counts and fixed codes only.
@@ -1244,9 +1247,16 @@ pending rows or bytes are above 80 % of their cap, rows have waited 10 min witho
 corrupt rows exist, this run moved an unreadable store aside, or the files are larger than 150 % of the logical cap.
 Rejected rows and builder drop counters are logged but do not change the status.
 
-**For the runtime (A8).** Give the builder `clock=` (UTC now), or incident windows close only when a later event arrives.
-Call the heartbeat, telemetry and delivery from one I/O thread and do not let a long delivery round starve the heartbeat.
-Pass the host's addresses as `ip_addresses`: the correlator scores a connection against them.
+**For the runtime (A8).** The `runtime.py` docstring is the reference for the wiring. In short:
+* Three threads: a reader for the adapter feeding a bounded queue, a loop thread (graph, engine, builder, publisher;
+  `on_events` and `tick`) and an I/O thread (delivery, telemetry, heartbeat) with `Deliverer(..., max_per_tick=1)` so that
+  a backlog cannot starve the heartbeat.
+* The Linux adapter's `events()` blocks and yields nothing while idle, so it cannot share a thread with `tick()`.
+* `events_per_minute` and `dropped_events` stay unset until the adapter has real counters.
+* Give the graph, engine and builder `clock=` (UTC now, the endpoint's own clock, not corrected by the heartbeat offset),
+  or incident windows close only when a later event arrives. Keep that clock synchronized: a step closes windows early or
+  late.
+* Pass the host's addresses as `ip_addresses`: the correlator scores a connection against them.
 
 **Test.**
 ```powershell
@@ -1256,7 +1266,8 @@ pytest endpoint-core/tests/test_config_a5.py endpoint-core/tests/test_heartbeat_
   loopback** (they need the `openssl` command and are skipped without it).
 * `test_heartbeat_a5.py`: clock offset with injected clocks, the heartbeat document, independence from delivery, status mapping.
 * `test_server_a5.py`: the **real API, registry and correlator on PostgreSQL** (delivery answers, stored offset, L1 fixture
-  to `matched`). **It is skipped without the server packages and `NEXUS_TEST_DB_URL`, and no CI job runs it yet.** To run it:
+  to `matched`). **It is skipped without the server packages and `NEXUS_TEST_DB_URL`**; the CI `server` job runs it. To run
+  it locally:
   ```bash
   pip install -e . && pip install -r server/requirements.txt && pip install -e ./endpoint-core
   NEXUS_TEST_DB_URL=postgresql+psycopg://<user>:<password>@localhost:5432/nexus_test pytest endpoint-core/tests/test_server_a5.py -rs

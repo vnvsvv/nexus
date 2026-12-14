@@ -93,18 +93,20 @@ def _check_token(token: str) -> None:
 
 
 def read_token_file(path: str | os.PathLike[str], *, posix: bool = os.name != "nt") -> str:
-    """The token in ``path`` (surrounding whitespace removed). On POSIX a group/other-accessible file is used but warned
-    about; Windows mode bits say nothing about the ACL, so nothing is checked there."""
+    """The token in ``path`` (surrounding whitespace removed). On POSIX a file that group or others can access in any way
+    is refused without being read (the token lets its holder speak for this endpoint, and the endpoint is the machine an
+    attacker is expected to be on); Windows mode bits say nothing about the ACL, so nothing is checked there."""
     try:
         info = os.stat(path)
         if not stat.S_ISREG(info.st_mode):
             raise ConfigError("NEXUS_ENDPOINT_TOKEN_FILE is not a regular file")
+        if posix and info.st_mode & 0o077:
+            raise ConfigError("NEXUS_ENDPOINT_TOKEN_FILE is accessible to group or other users: make it owned by the "
+                              "agent's user with mode 600 (and issue a new token if others may have read it)")
         with open(path, "rb") as handle:
             raw = handle.read(MAX_TOKEN_CHARS + 3)
     except OSError:
         raise ConfigError("NEXUS_ENDPOINT_TOKEN_FILE cannot be read") from None
-    if posix and info.st_mode & 0o077:
-        log.warning("the token file is accessible to group or other users: restrict it (chmod 600)")
     try:
         token = raw.decode("ascii").strip()
     except UnicodeDecodeError:                    # also a UTF-16 file written by a Windows shell redirect

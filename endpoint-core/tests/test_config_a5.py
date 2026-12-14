@@ -163,35 +163,35 @@ def test_a_token_that_could_break_the_header_is_refused(tmp_path):
     assert "Injected" not in str(caught.value)
 
 
-def test_a_group_or_other_readable_token_file_is_warned_about(tmp_path, caplog, monkeypatch):
+@pytest.mark.parametrize("bits", [0o040, 0o004, 0o020, 0o002, 0o010, 0o044])
+def test_a_token_file_that_group_or_others_can_access_is_refused(tmp_path, caplog, monkeypatch, bits):
     path = token_file(tmp_path, b"file-token")
     real = os.stat
 
     def loose(target, *args, **kwargs):                       # SYNTHETIC mode bits: the same on every host
         info = list(real(target, *args, **kwargs))
-        info[0] |= 0o044
+        info[0] = (info[0] & ~0o077) | bits
         return os.stat_result(info)
 
     monkeypatch.setattr(os, "stat", loose)
     with caplog.at_level(logging.WARNING, logger=CONFIG_LOG):
-        assert read_token_file(path, posix=True) == "file-token"      # used, but warned
-    assert any("group or other" in r.getMessage() for r in caplog.records)
+        with pytest.raises(ConfigError, match="group or other") as caught:
+            read_token_file(path, posix=True)
+    assert "file-token" not in str(caught.value) and str(path) not in str(caught.value)
     assert "file-token" not in caplog.text
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger=CONFIG_LOG):
-        read_token_file(path, posix=False)                            # Windows: mode bits mean nothing, say nothing
-    assert caplog.records == []
+    assert read_token_file(path, posix=False) == "file-token"         # Windows: mode bits mean nothing
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
-def test_real_posix_permissions(tmp_path, caplog):
+def test_real_posix_permissions(tmp_path):
     path = token_file(tmp_path, b"file-token")
-    with caplog.at_level(logging.WARNING, logger=CONFIG_LOG):
-        read_token_file(path)
-        assert caplog.records == []
-        path.chmod(0o640)
-        read_token_file(path)
-    assert len(caplog.records) == 1
+    for mode in (0o600, 0o400):
+        path.chmod(mode)
+        assert read_token_file(path) == "file-token"
+    for mode in (0o640, 0o604):
+        path.chmod(mode)
+        with pytest.raises(ConfigError, match="group or other"):
+            load(tmp_path, NEXUS_ENDPOINT_TOKEN_FILE=str(path))       # no fallback to NEXUS_ENDPOINT_TOKEN
 
 
 # ------------------------------------------------------------------ the client

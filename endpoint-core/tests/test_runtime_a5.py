@@ -20,12 +20,12 @@ from test_incident_a4a import shipped  # noqa: F401 - pytest fixture
 class Composition:
     def __init__(self, config, rules, client) -> None:
         self.store = open_store(config)
-        self.engine = RuleEngine(rules, endpoint_id=config.endpoint_id)
+        self.engine = RuleEngine(rules, endpoint_id=config.endpoint_id)   # no clock: the L1 events carry fixed times
         self.graph = ProcessGraph()
         self.builder = IncidentBuilder(self.engine, os=config.os_name, id_factory=self.store.new_incident_id,
                                        clock=lambda: datetime.now(timezone.utc), strict=False)
         self.publisher = Publisher(self.builder, self.store)
-        self.deliverer = Deliverer(self.store, client, config.server_url, config.token)
+        self.deliverer = Deliverer(self.store, client, config.server_url, config.token, max_per_tick=1)
         self.offset = ClockOffset()
         self.telemetry = Telemetry(self.store, delivery_totals=lambda: self.deliverer.totals,
                                    paused_until_ms=lambda: self.deliverer.paused_until_ms, builder_stats=self.builder.stats)
@@ -40,6 +40,8 @@ class Composition:
 
     def tick(self, now: datetime) -> None:
         self.publisher.publish()
+
+    def io_round(self) -> None:                               # the body of the I/O thread
         self.deliverer.tick()
         self.telemetry.tick()
         self.heartbeat.tick()
@@ -60,6 +62,8 @@ def test_the_described_wiring_delivers_the_l1_incident_and_a_heartbeat(tmp_path,
     runtime: AgentRuntime = Composition(config, shipped, mock_client(module))
     runtime.on_events(l1_events())
     runtime.tick(datetime.now(timezone.utc))
+    assert runtime.stats().store.pending == 1                 # tick() is the loop thread: no network I/O
+    runtime.io_round()
     stats = runtime.stats()
     assert (stats.store.delivered, stats.store.pending) == (1, 0) and stats.builder.versions_acked >= 1
     assert stats.clock_offset_ms is not None and stats.last_success_ms is not None
