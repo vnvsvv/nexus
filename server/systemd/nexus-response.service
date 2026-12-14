@@ -1,6 +1,6 @@
 # nexus-response: the only NEXUS process that changes the firewall (server/response.py, R8c).
-# Least privilege: its own system user, only CAP_NET_ADMIN (nft and conntrack talk to the
-# kernel over netlink), no new privileges, read-only system. nexus-api has no caps at all.
+# Least privilege: its own system user, only CAP_NET_ADMIN (nft talks to the kernel over
+# netlink), no new privileges, read-only system. nexus-api has no caps at all.
 # Install (on the gateway, after init-db; see server/README.md "Response worker"):
 #   useradd --system --no-create-home --shell /usr/sbin/nologin --gid nexus nexus-response
 #   cp server/systemd/nexus-response.service /etc/systemd/system/
@@ -35,7 +35,7 @@ PrivateDevices=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
-# AF_NETLINK for nft/conntrack, AF_INET/AF_INET6/AF_UNIX for PostgreSQL.
+# AF_NETLINK for nft, AF_INET/AF_INET6/AF_UNIX for PostgreSQL.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 RestrictNamespaces=true
 LockPersonality=true

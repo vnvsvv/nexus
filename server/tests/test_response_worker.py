@@ -16,12 +16,14 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
 from nexus_contracts import validate_against_schema
-from server import db, response
+from server import auth, db, response
 from server.api import create_app, hash_token
 from server.config import Settings
 from server.response import ResponseSettings
 
 DASH = "dashtoken"
+ORIGIN = "https://nexus-server:8443"
+PW = "correct horse battery"
 CMDS = "/api/v1/response/commands"
 LIVE = ResponseSettings(force_dry_run=False)
 DRY = ResponseSettings()
@@ -30,10 +32,6 @@ NFT_ADD = ["nft", "add", "element", "inet", "nexus", "nexus_block_dst", ELEMENT]
 NFT_DEL = [
     "nft", "delete", "element", "inet", "nexus", "nexus_block_dst",
     "{ 192.168.20.10 . tcp . 8443 }",
-]  # fmt: skip
-CT_DEL = [
-    "conntrack", "-D", "-p", "tcp", "-s", "192.168.10.10", "-d", "192.168.20.10",
-    "--sport", "45512", "--dport", "8443",
 ]  # fmt: skip
 
 
@@ -63,6 +61,12 @@ def _block(action: str = "block_destination", dry_run: bool = False) -> dict[str
     return body
 
 
+@pytest.fixture(autouse=True)
+def fast_scrypt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(auth, "SCRYPT_N", 2**10)
+    auth._dummy_hash.cache_clear()
+
+
 @pytest.fixture()
 def api(engine) -> TestClient:
     with engine.begin() as conn:
@@ -71,13 +75,33 @@ def api(engine) -> TestClient:
                 endpoint_id="linux-vm-01", os="linux", token_hash=hash_token("lin")
             )
         )
-    c = TestClient(
-        create_app(
-            engine, Settings(db_url="unused", dashboard_token=DASH, response=LIVE)
+    now = datetime.now(UTC)
+    with engine.begin() as conn:
+        conn.execute(
+            db.analysts.insert().values(
+                username="bob",
+                password_hash=auth.hash_password(PW),
+                role="responder",
+                created_utc=now,
+                password_changed_utc=now,
+            )
         )
+    settings = Settings(
+        db_url="unused",
+        dashboard_token=DASH,
+        allowed_origins=(ORIGIN,),
+        response=LIVE,
     )
+    c = TestClient(create_app(engine, settings), base_url="https://testserver")
     inc = load_fixture("incident_linux_l1.json")
     assert c.post("/api/v1/incidents", json=inc, headers=_h("lin")).status_code == 200
+    r = c.post(
+        "/auth/login",
+        json={"username": "bob", "password": PW},
+        headers={"Origin": ORIGIN},
+    )
+    assert r.status_code == 200
+    c.headers.update({"X-CSRF-Token": r.json()["csrf_token"], "Origin": ORIGIN})
     return c
 
 
@@ -86,7 +110,7 @@ def _h(token: str = DASH) -> dict[str, str]:
 
 
 def _post(api: TestClient, body: dict[str, Any]) -> str:
-    r = api.post(CMDS, json=body, headers=_h())
+    r = api.post(CMDS, json=body)  # as responder bob (session cookie + CSRF)
     assert r.status_code == 201, r.text
     return r.json()["command_id"]
 
@@ -108,7 +132,6 @@ def test_argv_builders() -> None:
     p = _block("block_connection")["params"]
     assert response.nft_add_argv(p, 600) == NFT_ADD
     assert response.nft_delete_argv(p) == NFT_DEL
-    assert response.conntrack_delete_argv(p) == CT_DEL
     assert response.check_argv(NFT_ADD) == ["nft", "--check", *NFT_ADD[1:]]
 
 
@@ -147,15 +170,14 @@ def test_block_destination_live(api, engine) -> None:
 
 
 @requires_db
-def test_block_connection_also_cuts_live_flow(api, engine) -> None:
+def test_block_connection_blocks_the_destination(api, engine) -> None:
+    """Review on #39 (answer 2): same element as block_destination, no conntrack."""
     cid = _post(api, _block("block_connection"))
-    run = FakeRunner({"-D": (1, "0 flow entries have been deleted.")})
+    run = FakeRunner()
     response.sweep(engine, LIVE, run)
-    assert run.calls == [NFT_ADD, CT_DEL]
-    detail = _history(api)[cid]["result"]["detail"]
-    assert detail["conntrack_argv"] == CT_DEL
-    assert "0 flow entries" in detail["conntrack"]  # flow already gone: still executed
-    assert _history(api)[cid]["result"]["status"] == "executed"
+    assert run.calls == [NFT_ADD]
+    res = _history(api)[cid]["result"]
+    assert res["status"] == "executed" and res["detail"]["block_id"] == cid
 
 
 @requires_db
@@ -163,9 +185,7 @@ def test_dry_run_only_checks(api, engine) -> None:
     cid = _post(api, _block("block_connection", dry_run=True))
     run = FakeRunner()
     response.sweep(engine, LIVE, run)
-    assert run.calls == [
-        ["nft", "--check", *NFT_ADD[1:]]
-    ]  # never a real add, never conntrack
+    assert run.calls == [["nft", "--check", *NFT_ADD[1:]]]  # never a real add
     res = _history(api)[cid]["result"]
     assert res["status"] == "dry_run" and res["detail"]["check"] == "ok"
     # A gateway in forced dry-run mode overrides a stored live command.
@@ -232,20 +252,27 @@ def test_recheck_denies_row_written_around_the_api(api, engine) -> None:
 
 
 @requires_db
-def test_endpoint_commands_are_not_run_but_expire(api, engine) -> None:
-    cid = _post(api, load_fixture("response_command_example.json"))
+def test_stale_queued_commands_expire_and_never_run(api, engine) -> None:
+    """Review on #39 (answer 4): gateway and endpoint commands both expire after the
+    TTL, so a worker that was down never applies an old block."""
+    endpoint_cmd = _post(api, load_fixture("response_command_example.json"))
+    gateway_cmd = _post(api, _block())
     run = FakeRunner()
-    assert response.sweep(engine, LIVE, run) == {}
-    assert run.calls == []
     with engine.begin() as conn:
         conn.execute(
             update(db.response_commands).values(
                 created_utc=db.response_commands.c.created_utc - timedelta(seconds=301)
             )
         )
-    assert response.sweep(engine, LIVE, run) == {"expired": 1}
-    assert _history(api)[cid]["command"]["status"] == "expired"
-    assert "result" not in _history(api)[cid]
+    assert response.sweep(engine, LIVE, run) == {"expired": 2}
+    assert run.calls == []
+    h = _history(api)
+    for cid in (endpoint_cmd, gateway_cmd):
+        assert h[cid]["command"]["status"] == "expired" and "result" not in h[cid]
+    # A fresh endpoint command is left for the agent to poll.
+    fresh = _post(api, load_fixture("response_command_example.json"))
+    assert response.sweep(engine, LIVE, run) == {} and run.calls == []
+    assert _history(api)[fresh]["command"]["status"] == "queued"
 
 
 @requires_db

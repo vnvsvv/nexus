@@ -27,14 +27,16 @@ Worker (R8c):
 - Sweep (on NOTIFY nexus_response, else every 30 s): each queued gateway command is
   claimed FOR UPDATE SKIP LOCKED, re-validated (denied with the reason if it fails),
   executed, and gets a ResponseResult(executor="gateway"); the command becomes
-  completed. Endpoint commands still queued after NEXUS_COMMAND_TTL_SECONDS become
-  expired.
-- Execution: nft / conntrack with fixed argument lists, values only after the checks
-  above, never a shell, 5 s timeout. dry_run runs `nft --check` (validates against the
-  live ruleset, applies nothing) and never conntrack.
-  block_destination: add {dst_ip . proto . dst_port timeout Ns} to nexus_block_dst.
-  block_connection: the same element, then `conntrack -D` of the 5-tuple, because
-  lab/gateway/gateway-setup.sh accepts established flows before the block rules.
+  completed. Any command (gateway or endpoint) still queued after
+  NEXUS_COMMAND_TTL_SECONDS becomes expired and is never run, so a restarted worker
+  never applies an hours-old block (review on #39, answer 4).
+- Execution: nft with fixed argument lists, values only after the checks above, never
+  a shell, 5 s timeout. dry_run runs `nft --check` (validates against the live
+  ruleset, applies nothing).
+  block_destination and block_connection: add {dst_ip . proto . dst_port timeout Ns}
+  to nexus_block_dst, so both block that destination for every source (review on #39,
+  answer 2). Whether an established flow stops too depends on the rule order in
+  lab/gateway/gateway-setup.sh (drop rules above `ct state established`).
   unblock: delete that element; "No such file" = executed, "already expired".
 - Survives a database outage: logs, backs off, reconnects.
 Runs as its own user with only CAP_NET_ADMIN (systemd/nexus-response.service).
@@ -443,23 +445,6 @@ def nft_delete_argv(params: dict[str, Any]) -> list[str]:
     return ["nft", "delete", "element", *NFT_TABLE, NFT_SET, _element(params, None)]
 
 
-def conntrack_delete_argv(params: dict[str, Any]) -> list[str]:
-    return [
-        "conntrack",
-        "-D",
-        "-p",
-        params["protocol"].lower(),
-        "-s",
-        params["src_ip"],
-        "-d",
-        params["dst_ip"],
-        "--sport",
-        str(params["src_port"]),
-        "--dport",
-        str(params["dst_port"]),
-    ]
-
-
 def check_argv(argv: list[str]) -> list[str]:
     """`nft --check`: parse and validate against the live ruleset, apply nothing."""
     return [argv[0], "--check", *argv[1:]]
@@ -543,12 +528,6 @@ def execute(
             return "executed", detail
         detail["error"] = _err(proc)
         return "failed", detail
-    if action == "block_connection":
-        ct = conntrack_delete_argv(params)
-        detail["conntrack_argv"] = ct
-        cproc = _safe(run, ct)
-        # conntrack -D exits 1 with "0 flow entries" when the flow is already gone.
-        detail["conntrack"] = "deleted" if cproc.returncode == 0 else _err(cproc)
     return "executed", detail
 
 
@@ -589,7 +568,12 @@ def process_one(engine: Engine, cfg: ResponseSettings, run: Runner) -> str | Non
     with engine.begin() as conn:
         row = conn.execute(
             select(rc)
-            .where(rc.c.target_kind == "gateway", rc.c.status == "queued")
+            .where(
+                rc.c.target_kind == "gateway",
+                rc.c.status == "queued",
+                rc.c.created_utc
+                > datetime.now(UTC) - timedelta(seconds=cfg.command_ttl_s),
+            )
             .order_by(rc.c.created_utc, rc.c.command_id)
             .limit(1)
             .with_for_update(skip_locked=True)
@@ -625,17 +609,17 @@ def process_one(engine: Engine, cfg: ResponseSettings, run: Runner) -> str | Non
     return row.command_id
 
 
-def expire_endpoint_commands(
+def expire_queued_commands(
     engine: Engine, cfg: ResponseSettings, now: datetime
 ) -> list[str]:
-    """Endpoint commands nobody polled within the TTL become expired."""
+    """Commands still queued after the TTL (gateway or endpoint) become expired and
+    are never run or delivered later."""
     rc = db.response_commands
     with engine.begin() as conn:
         ids = list(
             conn.execute(
                 rc.update()
                 .where(
-                    rc.c.target_kind == "endpoint",
                     rc.c.status == "queued",
                     rc.c.created_utc <= now - timedelta(seconds=cfg.command_ttl_s),
                 )
@@ -646,15 +630,16 @@ def expire_endpoint_commands(
         for cid in ids:
             notify_updated(conn, cid, {"status": "expired"})
     if ids:
-        log.info("endpoint commands expired", extra={"fields": {"command_ids": ids}})
+        log.info("queued commands expired", extra={"fields": {"command_ids": ids}})
     return ids
 
 
 def sweep(engine: Engine, cfg: ResponseSettings, run: Runner) -> dict[str, int]:
+    # Expire first: a worker that was down never runs what is now stale.
+    expired = len(expire_queued_commands(engine, cfg, datetime.now(UTC)))
     done = 0
     while process_one(engine, cfg, run) is not None:
         done += 1
-    expired = len(expire_endpoint_commands(engine, cfg, datetime.now(UTC)))
     return {k: v for k, v in {"gateway": done, "expired": expired}.items() if v}
 
 
