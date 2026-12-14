@@ -635,7 +635,9 @@ def create_app(
 NOTIFY_ALERT = "nexus_alert"  # flows.NOTIFY_ALERT: payload alert_id
 NOTIFY_EVENT = "nexus_event"  # ti.NOTIFY_EVENT: payload {type, id, payload_summary}
 SSE_CHANNELS = (NOTIFY_INCIDENT, NOTIFY_ALERT, NOTIFY_EVENT)
-SSE_FORWARDED_TYPES = frozenset({"incident.updated"})  # accepted from nexus_event
+# Accepted from nexus_event: incident.updated (nexus-ti, R7) and response.updated
+# (nexus-api command routes and the nexus-response worker, R8).
+SSE_FORWARDED_TYPES = frozenset({"incident.updated", "response.updated"})
 SSE_MAX_STREAMS = 10
 SSE_KEEPALIVE_SECONDS = 15.0
 
