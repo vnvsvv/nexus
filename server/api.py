@@ -11,7 +11,10 @@ incident.created, incident.updated, network_alert.created).
 R7: GET /ti/hashes (hash list for NX-ANY-001, ETag/If-None-Match), the real
 ti_hashes_version in the heartbeat answer, and server.enrichment in the incident view
 (rows written by nexus-ti, server/ti.py).
-TODO (R3b): commands, response, /endpoints, /network/connections, /stats,
+R8a: POST /response/commands (responder; server sets requested_by, created_utc,
+command_id, status and the analyst_id audit column; policy in server/response.py) and
+GET /response/commands (history).
+TODO (R3b): /endpoints, /network/connections, /stats,
 /export/correlations, /health; SSE endpoint.heartbeat and response.updated (R8).
 
 Boundaries (see server/README.md, "Processes"):
@@ -34,6 +37,7 @@ import hashlib
 import hmac
 import json
 import logging
+import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -57,8 +61,13 @@ from sqlalchemy import Engine, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from starlette.background import BackgroundTask
 
-from nexus_contracts import Heartbeat, Incident, validate_against_schema
-from server import auth, db, ti
+from nexus_contracts import (
+    Heartbeat,
+    Incident,
+    ResponseCommand,
+    validate_against_schema,
+)
+from server import auth, db, response, ti
 from server.config import Settings, load_settings
 from server.payload import check_document, check_incident
 
@@ -522,6 +531,35 @@ def create_app(
             raise ApiError(404, "incident not found")
         return JSONResponse(content=view)
 
+    @app.post(f"{PREFIX}/response/commands", status_code=201)
+    def create_command(body: JsonBody, principal: Auth) -> JSONResponse:
+        """Manual response command (R8a). Stored as queued + NOTIFY; never executed here."""
+        require_responder(principal)
+        cmd: ResponseCommand = _validate("response_command", ResponseCommand, body)
+        errors = check_document(body)  # NUL, id length, timestamps -> 400, not 500
+        if errors:
+            raise ApiError(400, "payload rejected", errors[:20])
+        out = _create_command(engine, settings.response, principal, cmd)
+        return JSONResponse(status_code=201, content=out)
+
+    @app.get(f"{PREFIX}/response/commands")
+    def list_commands(
+        principal: Auth, limit: Annotated[int, Query(ge=1, le=500)] = 100
+    ) -> list[dict[str, Any]]:
+        require_reader(principal)
+        rc = db.response_commands
+        with engine.connect() as conn:
+            history = response_history(
+                conn,
+                None,
+                [rc.c.created_utc.desc(), rc.c.command_id.desc()],
+                limit,
+            )
+        # openapi: result is a ResponseResult object, so leave it out until one exists.
+        return [
+            h if h["result"] is not None else {"command": h["command"]} for h in history
+        ]
+
     # ---------- network (R6 V5c) ----------
     @app.get(f"{PREFIX}/network/alerts")
     def list_network_alerts(
@@ -794,6 +832,157 @@ def _store_incident(engine: Engine, document: dict[str, Any], inc: Incident) -> 
         conn.execute(select(func.pg_notify(NOTIFY_INCIDENT, payload)))
     # TODO (R3b): emit SSE incident.created / incident.updated
     return "stored"
+
+
+def _create_command(
+    engine: Engine,
+    cfg: response.ResponseSettings,
+    principal: Principal,
+    cmd: ResponseCommand,
+) -> dict[str, Any]:
+    """Check, store (status queued) and NOTIFY one manual command. Returns the stored
+    ResponseCommand. The client's command_id, requested_by, created_utc and status are
+    ignored: the server sets them (Anas, R8 requirement)."""
+    who = requested_by(principal)
+    analyst_id = principal.session.analyst_id if principal.session else None
+    now = _now()
+    with engine.begin() as conn:
+        # Deploy check: an analyst account named like the shared token would make its
+        # requested_by indistinguishable from the token's. Checked on every request, so
+        # an account created after start-up also blocks the route.
+        if response.dashboard_token_accounts(conn):
+            log.error(
+                "response disabled: an analyst account is named dashboard-token",
+                extra={"fields": {"check": "python -m server.manage check-response"}},
+            )
+            raise ApiError(503, "response commands disabled: deploy check failed")
+        try:
+            params = response.prepare(conn, cmd, cfg)
+            response.lock(conn)
+            if response.recent_by(conn, who, now - timedelta(minutes=1)) >= (
+                cfg.rate_per_minute
+            ):
+                raise response.PolicyError("rate limit: too many commands", 429)
+            dry_run = cmd.dry_run or cfg.force_dry_run
+            if principal.kind == "dashboard" and not dry_run:
+                # The shared token names no person: live actions need a session.
+                raise response.PolicyError(
+                    "the dashboard token may only create dry runs", 403
+                )
+            if (
+                cmd.action in response.BLOCK_ACTIONS
+                and not dry_run
+                and response.active_blocks(conn, now) >= cfg.max_active_blocks
+            ):
+                raise response.PolicyError("too many active blocks", 429)
+        except response.PolicyError as exc:
+            log.info(
+                "response command rejected",
+                extra={
+                    "fields": {
+                        "action": cmd.action,
+                        "requested_by": who,
+                        "reason": exc.reason,
+                    }
+                },
+            )
+            raise ApiError(
+                exc.status, "response command rejected", [exc.reason]
+            ) from None
+        stored = ResponseCommand.model_validate(
+            {
+                "command_id": f"cmd-{uuid.uuid4().hex}",
+                "target_kind": cmd.target_kind,
+                "endpoint_id": cmd.endpoint_id,
+                "incident_id": cmd.incident_id,
+                "action": cmd.action,
+                "params": params,
+                "requested_by": who,
+                "created_utc": db.iso_utc(now),
+                "dry_run": dry_run,
+                "status": "queued",
+            }
+        )
+        conn.execute(
+            db.response_commands.insert().values(
+                command_id=stored.command_id,
+                target_kind=stored.target_kind,
+                endpoint_id=stored.endpoint_id,
+                incident_id=stored.incident_id,
+                action=stored.action,
+                params=params,
+                requested_by=who,
+                created_utc=now,
+                status="queued",
+                dry_run=dry_run,
+                analyst_id=analyst_id,
+            )
+        )
+        conn.execute(
+            select(func.pg_notify(response.NOTIFY_RESPONSE, stored.command_id))
+        )
+    log.info(
+        "response command queued",
+        extra={
+            "fields": {
+                "command_id": stored.command_id,
+                "action": stored.action,
+                "requested_by": who,
+                "analyst_id": analyst_id,
+                "dry_run": dry_run,
+            }
+        },
+    )
+    return stored.model_dump(exclude_none=True)
+
+
+def response_history(
+    conn: Any, where: Any, order_by: list[Any], limit: int | None = None
+) -> list[dict[str, Any]]:
+    """[{command, result|None}] from response_commands + response_results."""
+    rc, rr = db.response_commands, db.response_results
+    stmt = (
+        select(
+            rc,
+            rr.c.executed_utc,
+            rr.c.status.label("result_status"),
+            rr.c.detail,
+            rr.c.executor,
+        )
+        .outerjoin(rr, rr.c.command_id == rc.c.command_id)
+        .order_by(*order_by)
+    )
+    if where is not None:
+        stmt = stmt.where(where)
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    history = []
+    for r in conn.execute(stmt).all():
+        command = _clean(
+            {
+                "command_id": r.command_id,
+                "target_kind": r.target_kind,
+                "endpoint_id": r.endpoint_id,
+                "incident_id": r.incident_id,
+                "action": r.action,
+                "params": r.params,
+                "requested_by": r.requested_by,
+                "created_utc": _ts(r.created_utc),
+                "dry_run": r.dry_run,
+                "status": r.status,
+            }
+        )
+        result = None
+        if r.executor is not None:
+            result = {
+                "command_id": r.command_id,
+                "executed_utc": _ts(r.executed_utc),
+                "status": r.result_status,
+                "executor": r.executor,
+                "detail": r.detail or {},
+            }
+        history.append({"command": command, "result": result})
+    return history
 
 
 def _ti_version(conn: Any) -> str:
@@ -1093,44 +1282,10 @@ def assemble_view(conn: Any, incident_id: str) -> dict[str, Any] | None:
             }
         )
 
-    rc, rr = db.response_commands, db.response_results
-    history = []
-    for r in conn.execute(
-        select(
-            rc,
-            rr.c.executed_utc,
-            rr.c.status.label("result_status"),
-            rr.c.detail,
-            rr.c.executor,
-        )
-        .outerjoin(rr, rr.c.command_id == rc.c.command_id)
-        .where(rc.c.incident_id == incident_id)
-        .order_by(rc.c.created_utc, rc.c.command_id)
-    ).all():
-        command = _clean(
-            {
-                "command_id": r.command_id,
-                "target_kind": r.target_kind,
-                "endpoint_id": r.endpoint_id,
-                "incident_id": r.incident_id,
-                "action": r.action,
-                "params": r.params,
-                "requested_by": r.requested_by,
-                "created_utc": _ts(r.created_utc),
-                "dry_run": r.dry_run,
-                "status": r.status,
-            }
-        )
-        result = None
-        if r.executor is not None:
-            result = {
-                "command_id": r.command_id,
-                "executed_utc": _ts(r.executed_utc),
-                "status": r.result_status,
-                "executor": r.executor,
-                "detail": r.detail or {},
-            }
-        history.append({"command": command, "result": result})
+    rc = db.response_commands
+    history = response_history(
+        conn, rc.c.incident_id == incident_id, [rc.c.created_utc, rc.c.command_id]
+    )
 
     alert_ids = list(
         conn.execute(
