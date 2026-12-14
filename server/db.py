@@ -163,6 +163,8 @@ gateway_flows = Table(
     Column("model_version", Text),
     Column("application_name", Text),
     Column("scope", Text, nullable=False, server_default="routed"),  # ADD: FlowRecord
+    # Dedupe (flows.dedupe) and the incident view look flows up by connection.
+    Index("ix_gwflows_conn", "gateway_connection_id", "first_seen_utc"),
 )
 
 incident_correlations = Table(
@@ -219,7 +221,15 @@ network_alerts = Table(
     Column("ml_score", Float),
     Column("created_utc", TS),
     Column("incident_id", Text, nullable=True),
+    # The correlator links alerts by connection (link_alerts); the list orders by time.
+    Index("ix_netalerts_conn", "gateway_connection_id"),
 )
+# GET /network/alerts orders by created_utc DESC NULLS LAST: a matching index order.
+Index("ix_netalerts_created", network_alerts.c.created_utc.desc().nulls_last())
+
+# Indexes added after their table shipped (R6 V5c). metadata.create_all skips a table that
+# exists, and its indexes with it, so create_all adds these one by one.
+LATE_INDEXES = ("ix_gwflows_conn", "ix_netalerts_conn", "ix_netalerts_created")
 
 ti_indicators = Table(
     "ti_indicators",
@@ -392,11 +402,16 @@ _UPGRADES = (
 
 
 def create_all(engine: Engine) -> None:
-    """Create missing tables and indexes, add missing columns. Safe to run repeatedly."""
+    """Create missing tables and indexes, add missing columns. Safe to run repeatedly,
+    also on a database created before an index in LATE_INDEXES existed."""
     metadata.create_all(engine, checkfirst=True)
     with engine.begin() as conn:
         for stmt in _UPGRADES:
             conn.execute(text(stmt))
+    for table in (gateway_flows, network_alerts):
+        for index in table.indexes:
+            if index.name in LATE_INDEXES:
+                index.create(engine, checkfirst=True)
 
 
 def parse_utc(value: str) -> datetime:
