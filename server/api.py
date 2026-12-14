@@ -55,6 +55,7 @@ from fastapi.responses import (
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import Engine, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from starlette.background import BackgroundTask
 
 from nexus_contracts import Heartbeat, Incident, validate_against_schema
 from server import auth, db, ti
@@ -460,10 +461,13 @@ def create_app(
         if _etag_matches(if_none_match, etag):
             conn.close()
             return Response(status_code=304, headers=headers)
+        # The background task closes the snapshot connection even if the body is never
+        # iterated (closing twice is harmless).
         return StreamingResponse(
             _iter_hashes(conn),
             media_type="text/plain; charset=utf-8",
             headers=headers,
+            background=BackgroundTask(conn.close),
         )
 
     @app.get(f"{PREFIX}/incidents")

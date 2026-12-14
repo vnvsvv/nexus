@@ -9,6 +9,7 @@
     python -m server.manage ti-import <source> <file>
     python -m server.manage ti-refresh [--source <source>]
     python -m server.manage ti-status
+    python -m server.manage ti-check [--online]
 
 gen-token prints the new token once on stdout (put it in the agent's .env as NEXUS_TOKEN)
 and stores only its sha256 in endpoints.token_hash. Running it again replaces the token.
@@ -207,6 +208,14 @@ def ti_status(engine: Engine | None = None) -> str:
     return ti.format_status(ti.status(engine, ti.TiConfig.from_env()))
 
 
+def ti_check(online: bool, engine: Engine | None = None) -> tuple[str, bool]:
+    """Preflight report and whether nothing failed (warnings are fine)."""
+    checks = ti.preflight(
+        engine or db.get_engine(), ti.TiConfig.from_env(), online=online
+    )
+    return ti.format_checks(checks), all(c.ok is not False for c in checks)
+
+
 def main(argv: list[str] | None = None) -> None:
     setup_logging()
     p = argparse.ArgumentParser(prog="python -m server.manage")
@@ -232,6 +241,12 @@ def main(argv: list[str] | None = None) -> None:
     ti_ref = sub.add_parser("ti-refresh", help="download TI feeds now")
     ti_ref.add_argument("--source", choices=TI_SOURCES[1:])
     sub.add_parser("ti-status", help="TI feed health, VirusTotal budget, hash list")
+    tc = sub.add_parser("ti-check", help="preflight: DB, lab file, keys, feeds")
+    tc.add_argument(
+        "--online",
+        action="store_true",
+        help="also fetch each feed and look up EICAR on VirusTotal (1 request)",
+    )
     args = p.parse_args(argv)
     if args.cmd == "init-db":
         init_db()
@@ -250,6 +265,10 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1 if ti_refresh(args.source) else 0)
     elif args.cmd == "ti-status":
         sys.stdout.write(ti_status() + "\n")
+    elif args.cmd == "ti-check":
+        report, ok = ti_check(args.online)
+        sys.stdout.write(report + "\n")
+        sys.exit(0 if ok else 1)
     else:
         revoke_sessions(args.username)
 
