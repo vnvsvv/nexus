@@ -56,6 +56,8 @@ Correlator (R5), second terminal with the same `NEXUS_DB_URL`, plus `NEXUS_ENDPO
 ```bash
 python -m server.correlator     # sweeps on start, then on every NOTIFY nexus_incident / nexus_registry and every 60 s
 ```
+**Existing database created before R6 V5c:** `init-db` adds the flow and alert indexes (`ix_gwflows_conn`, `ix_netalerts_conn`, `ix_netalerts_created`) to existing tables; run it once after pulling.
+
 **Existing database created before R5:** `init-db` does not alter existing tables. Add the correlator's unique key once (fails if duplicate rows already exist; delete them first):
 ```sql
 ALTER TABLE incident_correlations ADD CONSTRAINT uq_inccorr_item
@@ -65,7 +67,7 @@ Rollback: `ALTER TABLE incident_correlations DROP CONSTRAINT uq_inccorr_item;`
 
 Final `unmatched` rows say why in `note`: `NO_QUALIFYING_GATEWAY_RECORD` (only weak candidates, listed with scores in `candidates`), `NO_GATEWAY_RECORD` (no candidate and registry coverage known healthy), `REGISTRY_COVERAGE_UNKNOWN` (no candidate, coverage not known; always the case until the registry has a health marker). Clock offset convention: `offset_ms = endpoint_clock - server_clock`, applied as `server_time = endpoint_time - offset_ms` when `|offset_ms| > 250`.
 
-Endpoints so far: `POST /api/v1/incidents`, `POST /api/v1/endpoints/{id}/heartbeat`, `GET /api/v1/incidents` (list, filters `status`/`endpoint_id`/`severity`, `limit` 1-500, `offset`) and `GET /api/v1/incidents/{id}` (both dashboard token). The rest of `openapi.yaml` is TODO (R3b).
+Endpoints so far: `POST /api/v1/incidents`, `POST /api/v1/endpoints/{id}/heartbeat`, `GET /api/v1/incidents` (list, filters `status`/`endpoint_id`/`severity`, `limit` 1-500, `offset`) and `GET /api/v1/incidents/{id}` (both dashboard token). R6: `GET /api/v1/network/alerts` (newest first, `linked` true/false, `limit` 1-500, default 100; each alert carries its flow), `GET /api/v1/network/flows/{flow_id}` (FlowRecord or 404) and `GET /api/v1/stream` (server-sent events `incident.created`, `incident.updated`, `network_alert.created`, named so the client listens per type; `data` is JSON `{type, id, payload_summary}`, a `: keep-alive` comment every 15 s, at most 10 open streams, 503 above). The stream also forwards `incident.updated` events that nexus-ti publishes on `NOTIFY nexus_event` after enrichment. A browser `EventSource` cannot send a bearer header, so the dashboard opens the stream with its session cookie; the stream ends (`: session ended`) once that session is logged out, revoked, disabled, expired or idle (it is re-checked every 15 s and does not count as activity). `EventSource` does not reconnect after a 401 or 503, so the dashboard must handle both. Behind a reverse proxy, turn response buffering off for `/api/v1/stream`. The rest of `openapi.yaml` is TODO (R3b).
 
 Threat intel (R7), third terminal with the same `NEXUS_DB_URL` (keys optional, see `.env.example`):
 ```bash
