@@ -168,3 +168,20 @@ def test_incident_document_verbatim_and_cascade(engine) -> None:
             select(func.count()).select_from(db.incident_connections)
         ).scalar_one()
     assert left == 0
+
+
+@requires_db
+def test_create_all_adds_late_indexes_to_an_existing_database(engine) -> None:
+    """A lab database created before R6 V5c gets the new indexes from init-db."""
+    with engine.begin() as conn:
+        for name in db.LATE_INDEXES:
+            conn.exec_driver_sql(f"DROP INDEX {name}")
+    db.create_all(engine)
+    db.create_all(engine)
+    with engine.connect() as conn:
+        names = set(
+            conn.exec_driver_sql(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()"
+            ).scalars()
+        )
+    assert set(db.LATE_INDEXES) <= names
