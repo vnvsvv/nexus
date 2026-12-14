@@ -41,9 +41,11 @@ table inet nexus {
   chain input   { type filter hook input priority 0; policy accept; }
   chain forward {
     type filter hook forward priority 0; policy drop;
-    ct state established,related accept
+    # NEXUS blocks first, so a block also stops a flow that is already established
+    # (server/response.py adds {dst_ip . proto . dst_port timeout Ns} elements).
     ip saddr @nexus_block_src drop
     ip daddr . ip protocol . th dport @nexus_block_dst drop
+    ct state established,related accept
     iifname "${IF_LIN}" oifname "${IF_WIN}" accept
     iifname "${IF_WIN}" oifname "${IF_LIN}" accept
     iifname { "${IF_LIN}", "${IF_WIN}" } oifname "${IF_EXT}" accept
