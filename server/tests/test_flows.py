@@ -542,6 +542,9 @@ def test_alert_notifies_once_despite_replay_and_duplicate(engine, tmp_path):
             ]
         finally:
             raw.execute("UNLISTEN *")
+            raw.autocommit = (
+                False  # back to the pool as it came: engine.begin() needs it
+            )
     assert payloads == [flows_mod.make_alert_id(gid)]
     assert len(alerts(engine)) == 1
 

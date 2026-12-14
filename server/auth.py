@@ -211,10 +211,17 @@ def login(
 
 
 def lookup_session(
-    conn: Connection, token: str, now: datetime, idle: timedelta
+    conn: Connection,
+    token: str,
+    now: datetime,
+    idle: timedelta,
+    *,
+    touch: bool = True,
 ) -> SessionInfo | None:
     """Valid session for this cookie value, or None. Refreshes last_seen_utc at most
-    once per TOUCH_EVERY so a page full of requests is not a page full of writes."""
+    once per TOUCH_EVERY so a page full of requests is not a page full of writes.
+    touch=False only checks: an open SSE stream re-checks its session without keeping
+    it alive, so the idle timeout still ends it."""
     s, a = db.analyst_sessions, db.analysts
     row = conn.execute(
         select(
@@ -239,7 +246,7 @@ def lookup_session(
         or now - row.last_seen_utc >= idle
     ):
         return None
-    if now - row.last_seen_utc >= TOUCH_EVERY:
+    if touch and now - row.last_seen_utc >= TOUCH_EVERY:
         conn.execute(
             s.update()
             .where(s.c.session_hash == row.session_hash)

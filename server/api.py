@@ -6,14 +6,16 @@ POST /endpoints/{endpoint_id}/heartbeat, GET /incidents/{incident_id}
 R3c: browser sessions for the dashboard (server/auth.py): /auth/login, /auth/logout,
 /auth/session, cookie authentication on /api/v1 as an alternative to the dashboard
 bearer token, CSRF + Origin checks, roles, security headers, optional /ui static files.
+R6 V5c: GET /network/alerts, GET /network/flows/{flow_id}, GET /stream (SSE:
+incident.created, incident.updated, network_alert.created).
 R7: GET /ti/hashes (hash list for NX-ANY-001, ETag/If-None-Match), the real
 ti_hashes_version in the heartbeat answer, and server.enrichment in the incident view
 (rows written by nexus-ti, server/ti.py).
 R8a: POST /response/commands (responder; server sets requested_by, created_utc,
 command_id, status and the analyst_id audit column; policy in server/response.py) and
 GET /response/commands (history).
-TODO (R3b): agent command routes (R8b), /endpoints, /network/*, /stream (SSE), /stats,
-/export/correlations, /health.
+TODO (R3b): /endpoints, /network/connections, /stats,
+/export/correlations, /health; SSE endpoint.heartbeat and response.updated (R8).
 
 Boundaries (see server/README.md, "Processes"):
 - Runs with NO Linux capabilities. It never calls nft, conntrack or packet capture.
@@ -25,7 +27,8 @@ Boundaries (see server/README.md, "Processes"):
 Run: uvicorn --factory server.api:create_app (needs NEXUS_DB_URL; see server/README.md
 for HTTPS and the session settings).
 Route handlers are plain `def`: FastAPI runs them in its I/O thread pool, which is only
-used for the blocking database calls.
+used for the blocking database calls. The one exception is /stream, which is async and waits
+on its own psycopg LISTEN connection.
 """
 
 from __future__ import annotations
@@ -35,12 +38,16 @@ import hmac
 import json
 import logging
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
+import psycopg
 from fastapi import Body, Depends, FastAPI, Header, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (
     FileResponse,
@@ -546,7 +553,182 @@ def create_app(
             h if h["result"] is not None else {"command": h["command"]} for h in history
         ]
 
+    # ---------- network (R6 V5c) ----------
+    @app.get(f"{PREFIX}/network/alerts")
+    def list_network_alerts(
+        principal: Auth,
+        linked: bool | None = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ) -> JSONResponse:
+        require_reader(principal)
+        na, gf = db.network_alerts, db.gateway_flows
+        query = (
+            select(na, *[c.label(f"flow__{c.name}") for c in gf.c])
+            .select_from(na.outerjoin(gf, gf.c.flow_id == na.c.flow_id))
+            .order_by(na.c.created_utc.desc().nulls_last(), na.c.alert_id)
+            .limit(limit)
+        )
+        if linked is not None:
+            query = query.where(
+                na.c.incident_id.is_not(None) if linked else na.c.incident_id.is_(None)
+            )
+        with engine.connect() as conn:
+            rows = conn.execute(query).all()
+        return JSONResponse(content=[_network_alert(r) for r in rows])
+
+    @app.get(f"{PREFIX}/network/flows/{{flow_id}}")
+    def get_flow(flow_id: str, principal: Auth) -> JSONResponse:
+        require_reader(principal)
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(db.gateway_flows).where(db.gateway_flows.c.flow_id == flow_id)
+            ).first()
+        if row is None:
+            raise ApiError(404, "flow not found")
+        return JSONResponse(content=_flow(row))
+
+    # ---------- server-sent events (R6 V5c) ----------
+    app.state.open_streams = 0
+
+    @app.get(f"{PREFIX}/stream")
+    async def stream(request: Request, principal: Auth) -> Response:
+        require_reader(principal)
+        if app.state.open_streams >= SSE_MAX_STREAMS:
+            raise ApiError(503, "too many open streams")
+        app.state.open_streams += 1
+        listener = None
+        try:
+            listener = await psycopg.AsyncConnection.connect(
+                _libpq_url(engine), autocommit=True
+            )
+            for channel in SSE_CHANNELS:
+                await listener.execute(f"LISTEN {channel}")
+        except BaseException:
+            app.state.open_streams -= 1
+            if listener is not None:
+                await listener.close()
+            raise
+        cookie = (
+            request.cookies.get(auth.COOKIE_NAME)
+            if principal.kind == "analyst"
+            else None
+        )
+        log.info("stream opened", extra={"fields": {"principal": principal.kind}})
+        return StreamingResponse(
+            _events(request, listener, engine, app, cookie),
+            media_type="text/event-stream",
+            headers={"x-accel-buffering": "no"},
+        )
+
     return app
+
+
+# Server-sent events. One LISTEN connection per open stream: the lab has a handful of
+# dashboards, so a broker or a shared fan-out is not needed (AGENTS.md: simplest working).
+NOTIFY_ALERT = "nexus_alert"  # flows.NOTIFY_ALERT: payload alert_id
+NOTIFY_EVENT = "nexus_event"  # ti.NOTIFY_EVENT: payload {type, id, payload_summary}
+SSE_CHANNELS = (NOTIFY_INCIDENT, NOTIFY_ALERT, NOTIFY_EVENT)
+SSE_FORWARDED_TYPES = frozenset({"incident.updated"})  # accepted from nexus_event
+SSE_MAX_STREAMS = 10
+SSE_KEEPALIVE_SECONDS = 15.0
+
+
+def _libpq_url(engine: Engine) -> str:
+    return engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+
+
+async def _events(
+    request: Request,
+    listener: Any,
+    engine: Engine,
+    app: FastAPI,
+    cookie: str | None,
+) -> AsyncIterator[str]:
+    """text/event-stream body: one event per NOTIFY, a comment line as keep-alive.
+    data is JSON {type, id, payload_summary} (openapi /stream). A stream opened with a
+    session cookie ends once that session is no longer valid (logout, revoke, disable,
+    expiry or idle timeout): it is re-checked every keep-alive period, without refreshing
+    last_seen_utc."""
+    try:
+        yield ": connected\n\n"
+        while not await request.is_disconnected():
+            if cookie is not None and not await run_in_threadpool(
+                _session_alive, engine, request.app.state.settings, cookie
+            ):
+                yield ": session ended\n\n"
+                return
+            quiet = True
+            # notifies() yields each NOTIFY as it arrives and ends after the timeout.
+            async for n in listener.notifies(timeout=SSE_KEEPALIVE_SECONDS):
+                quiet = False
+                event = await run_in_threadpool(_event, engine, n.channel, n.payload)
+                if event is not None:
+                    yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+            if quiet:
+                yield ": keep-alive\n\n"
+    finally:
+        app.state.open_streams -= 1
+        await listener.close()
+
+
+def _session_alive(engine: Engine, settings: Settings, cookie: str) -> bool:
+    idle = timedelta(minutes=settings.session_idle_minutes)
+    with engine.connect() as conn:
+        return auth.lookup_session(conn, cookie, _now(), idle, touch=False) is not None
+
+
+def _event(engine: Engine, channel: str, payload: str) -> dict[str, Any] | None:
+    """Event for one NOTIFY, or None when its row is gone or the payload is not ours."""
+    if channel == NOTIFY_EVENT:
+        try:
+            p = json.loads(payload)
+        except ValueError:
+            return None
+        if (
+            not isinstance(p, dict)
+            or p.get("type") not in SSE_FORWARDED_TYPES
+            or not isinstance(p.get("id"), str)
+            or not isinstance(p.get("payload_summary"), dict)
+        ):
+            return None
+        return {
+            "type": p["type"],
+            "id": p["id"],
+            "payload_summary": p["payload_summary"],
+        }
+    if channel == NOTIFY_INCIDENT:
+        try:
+            p = json.loads(payload)
+            version = int(p["incident_version"])
+            incident_id, endpoint_id = str(p["incident_id"]), str(p["endpoint_id"])
+        except (ValueError, KeyError, TypeError):
+            return None
+        return {
+            "type": "incident.created" if version == 1 else "incident.updated",
+            "id": incident_id,
+            "payload_summary": {
+                "endpoint_id": endpoint_id,
+                "incident_version": version,
+            },
+        }
+    if channel != NOTIFY_ALERT:
+        return None
+    na = db.network_alerts
+    with engine.connect() as conn:
+        row = conn.execute(select(na).where(na.c.alert_id == payload)).first()
+    if row is None:
+        return None
+    return {
+        "type": "network_alert.created",
+        "id": row.alert_id,
+        "payload_summary": _clean(
+            {
+                "gateway_connection_id": row.gateway_connection_id,
+                "ml_score": row.ml_score,
+                "incident_id": row.incident_id,
+            }
+        ),
+    }
 
 
 def _mount_dashboard(app: FastAPI, dist: str | None) -> None:
@@ -888,6 +1070,21 @@ def _gateway_connection(row: Any, flow_ids: list[str]) -> dict[str, Any]:
             "flow_ids": flow_ids,
         }
     )
+
+
+def _network_alert(row: Any) -> dict[str, Any]:
+    """NetworkAlert (openapi) from a network_alerts row joined with its flow."""
+    out = {
+        "alert_id": row.alert_id,
+        "gateway_connection_id": row.gateway_connection_id,
+        "created_utc": _ts(row.created_utc),
+        "incident_id": row.incident_id,  # null is allowed and meaningful (not linked)
+    }
+    out = {k: v for k, v in out.items() if v is not None or k == "incident_id"}
+    if row.flow__flow_id is not None:
+        fields = {c.name: getattr(row, f"flow__{c.name}") for c in db.gateway_flows.c}
+        out["flow"] = _flow(SimpleNamespace(**fields))
+    return out
 
 
 def _flow(row: Any) -> dict[str, Any]:
