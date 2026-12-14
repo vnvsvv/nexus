@@ -1,4 +1,5 @@
-"""A5-2 agent configuration: the ``NEXUS_*`` environment variables of the store, delivery and heartbeat (see ``.env.example``).
+"""A5-2 agent configuration: the ``NEXUS_*`` environment variables of the store, delivery, heartbeat and (A8) the agent
+runtime (see ``.env.example``).
 
 Fail closed: a missing or malformed value raises ``ConfigError``, which names the variable and NEVER quotes its value (a URL
 may embed credentials, a token is a secret). HTTPS with certificate and hostname verification is the only default; ``http://``
@@ -6,6 +7,7 @@ needs ``NEXUS_ALLOW_INSECURE_HTTP=1`` and warns at start. There is no switch tha
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
@@ -54,6 +56,8 @@ class AgentConfig:
     requeue_quarantined: bool = False
     limits: StoreLimits = field(default_factory=StoreLimits)
     dry_run: bool = True
+    rules_dir: Path | None = None                 # the agent runtime refuses to start without it
+    host_ips: tuple[str, ...] = ()                # reported in the heartbeat instead of the discovered ones
 
     def __post_init__(self) -> None:
         if not isinstance(self.endpoint_id, str) or not _ENDPOINT.fullmatch(self.endpoint_id):
@@ -64,6 +68,22 @@ class AgentConfig:
         _check_token(self.token)
         if self.ca_bundle is not None and not Path(self.ca_bundle).is_file():
             raise ConfigError("NEXUS_CA_BUNDLE is not a readable file")
+        if self.rules_dir is not None and not Path(self.rules_dir).is_dir():
+            raise ConfigError("NEXUS_RULES_DIR is not a directory")
+        if not isinstance(self.host_ips, tuple) or not all(usable_host_ip(ip) for ip in self.host_ips):
+            raise ConfigError("NEXUS_HOST_IPS must be IP addresses of this host (no loopback, link-local or zone id)")
+        object.__setattr__(self, "host_ips", tuple(str(ipaddress.ip_address(ip)) for ip in self.host_ips))   # one spelling
+
+
+def usable_host_ip(text: str) -> bool:
+    """An address the server can score a connection against: a literal, not loopback, link-local, multicast or unset."""
+    if not isinstance(text, str) or "%" in text:
+        return False
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return not (ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified)
 
 
 def _check_url(url: str, allow_insecure_http: bool) -> None:
@@ -174,6 +194,8 @@ def load_config(env: Mapping[str, str] | None = None, *, os_name: str) -> AgentC
         requeue_quarantined=_flag(env, "NEXUS_REQUEUE_QUARANTINED_ON_START", False),
         limits=_limits(env),
         dry_run=_flag(env, "NEXUS_DRY_RUN", True),
+        rules_dir=Path(get("NEXUS_RULES_DIR")) if get("NEXUS_RULES_DIR") else None,
+        host_ips=tuple(part.strip() for part in get("NEXUS_HOST_IPS").split(",") if part.strip()),
     )
 
 
