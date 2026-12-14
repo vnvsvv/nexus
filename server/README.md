@@ -166,6 +166,17 @@ Agent side (R8b, endpoint token only):
 - `POST /api/v1/commands/{id}/result`: a contract `ResponseResult`; `command_id` must match the URL and `executor` must be the caller's endpoint_id (else 400). Unknown or another endpoint's command = 404. The first result is stored and the command becomes `completed`; the same result again = 200 `duplicate`; a different one = 409; a command not yet delivered (or expired) = 409.
 - Both send `NOTIFY nexus_event` `{type: "response.updated", id: command_id, payload_summary}` for the SSE stream.
 
+### Response worker (R8c)
+`python -m server.response` (systemd: `server/systemd/nexus-response.service`) is the only process that changes nftables. It needs `CAP_NET_ADMIN` and the sets from `lab/gateway/gateway-setup.sh` (`table inet nexus`, `nexus_block_dst`).
+- Wakes on `NOTIFY nexus_response` or every 30 s. Each queued gateway command is re-checked with the same policy as the API (denied with the reason if it fails now), executed, and gets a `ResponseResult` with `executor="gateway"`; the command becomes `completed`.
+- `block_destination`: `nft add element inet nexus nexus_block_dst { <dst_ip> . <tcp|udp> . <dst_port> timeout <n>s }`. `block_connection`: the same element, then `conntrack -D -p <proto> -s <src> -d <dst> --sport <sp> --dport <dp>` so the live flow stops too (the ruleset accepts established flows before the block rules). `unblock`: `nft delete element ...`; an element that already timed out = `executed`, `already expired`. An unblock removes the destination element, so it also lifts another block on the same destination.
+- Dry run (command `dry_run`, or `NEXUS_RESPONSE_DRY_RUN=true`): runs `nft --check` with the same arguments (validated against the live ruleset, nothing applied), never conntrack; result `dry_run` with `detail.argv` and `detail.check`.
+- Argument lists only, never a shell, 5 s timeout; a missing binary or timeout = `failed`.
+- Start-up: re-adds every executed live block still in force with its remaining timeout (after a reboot or `systemctl restart nftables`, which empties the set). The unit is `PartOf=nftables.service`, so restarting nftables restarts it.
+- Endpoint commands still `queued` after `NEXUS_COMMAND_TTL_SECONDS` become `expired`.
+- Survives a database outage (logs, backs off up to 60 s, reconnects).
+- Emergency: `sudo nft flush set inet nexus nexus_block_dst`. Every element has a timeout anyway (default 600 s, max 86400 s).
+
 **Existing database created before R8:** run `python -m server.manage init-db` once before restarting `nexus-api`; it adds `response_commands.analyst_id` (`ADD COLUMN IF NOT EXISTS`, safe to repeat). Rollback: `ALTER TABLE response_commands DROP COLUMN analyst_id;`
 
 ### With the dashboard (development)

@@ -1,8 +1,9 @@
-"""Response commands: policy shared by nexus-api and nexus-response (R8).
+"""Response commands: policy shared by nexus-api and the nexus-response worker (R8).
 
-R8a (this file today): the checks nexus-api runs before it stores a manual command.
-The nexus-response worker (R8c) will import the same functions and run them again
-before it touches nftables, so a row written by anything else is still re-checked.
+R8a: the checks nexus-api runs before it stores a manual command.
+R8c: the nexus-response process (`python -m server.response`), the only process that
+changes nftables. It runs the same checks again on the stored row before it touches
+the firewall, so a row written by anything else is still re-checked.
 
 Plan: /mnt/project-files/server-r8/R8-plan.md. Rules (docs/04 §3, prompts/RAKAN §6):
 - Closed set of actions with typed params (contract ResponseCommand / ResponseParams).
@@ -19,23 +20,48 @@ Plan: /mnt/project-files/server-r8/R8-plan.md. Rules (docs/04 §3, prompts/RAKAN
 - Never automatic in v1: nothing here creates commands; only POST /response/commands
   does, for a responder.
 
-Worker (R8c, not written yet): wakes on NOTIFY nexus_response plus a sweep, runs nft
-with fixed argument lists (never a shell string), records ResponseResult with
-executor="gateway". Runs as its own user with only CAP_NET_ADMIN.
+Worker (R8c):
+- Start-up: re-add every live block that is still active in the database with its
+  remaining timeout (a reboot or `systemctl restart nftables` empties the set; adding
+  an element that exists is a no-op), then sweep.
+- Sweep (on NOTIFY nexus_response, else every 30 s): each queued gateway command is
+  claimed FOR UPDATE SKIP LOCKED, re-validated (denied with the reason if it fails),
+  executed, and gets a ResponseResult(executor="gateway"); the command becomes
+  completed. Endpoint commands still queued after NEXUS_COMMAND_TTL_SECONDS become
+  expired.
+- Execution: nft / conntrack with fixed argument lists, values only after the checks
+  above, never a shell, 5 s timeout. dry_run runs `nft --check` (validates against the
+  live ruleset, applies nothing) and never conntrack.
+  block_destination: add {dst_ip . proto . dst_port timeout Ns} to nexus_block_dst.
+  block_connection: the same element, then `conntrack -D` of the 5-tuple, because
+  lab/gateway/gateway-setup.sh accepts established flows before the block rules.
+  unblock: delete that element; "No such file" = executed, "already expired".
+- Survives a database outage: logs, backs off, reconnects.
+Runs as its own user with only CAP_NET_ADMIN (systemd/nexus-response.service).
 """
 
 from __future__ import annotations
 
 import ipaddress
 import json
+import logging
+import math
 import os
+import subprocess
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Connection, func, select
+import psycopg
+from sqlalchemy import Connection, Engine, func, select
+from sqlalchemy.exc import DBAPIError
 
-from nexus_contracts import ResponseCommand
+from nexus_contracts import ResponseCommand, ResponseResult
 from server import db
+
+log = logging.getLogger("nexus.response")
 
 NOTIFY_RESPONSE = "nexus_response"  # payload: command_id; LISTENed by nexus-response
 NOTIFY_EVENT = "nexus_event"  # SSE bus (ti.NOTIFY_EVENT): {type, id, payload_summary}
@@ -361,3 +387,382 @@ def dashboard_token_accounts(conn: Connection) -> list[tuple[int, str]]:
             )
         )
     ]
+
+
+# ---------- worker (R8c) ----------
+
+NFT_TABLE = ("inet", "nexus")
+NFT_SET = "nexus_block_dst"  # lab/gateway/gateway-setup.sh: ipv4_addr . inet_proto . inet_service
+SUBPROCESS_TIMEOUT_S = 5.0
+SWEEP_INTERVAL_S = 30.0
+
+Runner = Callable[[list[str]], subprocess.CompletedProcess]
+
+
+def run_argv(argv: list[str]) -> subprocess.CompletedProcess:
+    """The only place a command is executed: a fixed list, no shell, bounded time."""
+    return subprocess.run(  # noqa: S603 - argv built from checked values only
+        argv,
+        capture_output=True,
+        text=True,
+        timeout=SUBPROCESS_TIMEOUT_S,
+        check=False,
+    )
+
+
+def _element(params: dict[str, Any], timeout_s: int | None) -> str:
+    out = f"{{ {params['dst_ip']} . {params['protocol'].lower()} . {params['dst_port']}"
+    if timeout_s is not None:
+        out += f" timeout {timeout_s}s"
+    return out + " }"
+
+
+def nft_add_argv(params: dict[str, Any], timeout_s: int) -> list[str]:
+    return ["nft", "add", "element", *NFT_TABLE, NFT_SET, _element(params, timeout_s)]
+
+
+def nft_delete_argv(params: dict[str, Any]) -> list[str]:
+    return ["nft", "delete", "element", *NFT_TABLE, NFT_SET, _element(params, None)]
+
+
+def conntrack_delete_argv(params: dict[str, Any]) -> list[str]:
+    return [
+        "conntrack",
+        "-D",
+        "-p",
+        params["protocol"].lower(),
+        "-s",
+        params["src_ip"],
+        "-d",
+        params["dst_ip"],
+        "--sport",
+        str(params["src_port"]),
+        "--dport",
+        str(params["dst_port"]),
+    ]
+
+
+def check_argv(argv: list[str]) -> list[str]:
+    """`nft --check`: parse and validate against the live ruleset, apply nothing."""
+    return [argv[0], "--check", *argv[1:]]
+
+
+def _safe(run: Runner, argv: list[str]) -> subprocess.CompletedProcess:
+    """A missing binary or a hung nft becomes a failed result, never a crash loop."""
+    try:
+        return run(argv)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(
+            argv, 127, "", f"{type(exc).__name__}: {exc}"
+        )
+
+
+def _err(proc: subprocess.CompletedProcess) -> str:
+    return (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:500]
+
+
+def _row_command(row: Any) -> ResponseCommand:
+    return ResponseCommand.model_validate(
+        {
+            "command_id": row.command_id,
+            "target_kind": row.target_kind,
+            "endpoint_id": row.endpoint_id,
+            "incident_id": row.incident_id,
+            "action": row.action,
+            "params": row.params,
+            "requested_by": row.requested_by,
+            "created_utc": db.iso_utc(row.created_utc),
+            "dry_run": row.dry_run,
+        }
+    )
+
+
+def recheck(row: Any, cfg: ResponseSettings) -> dict[str, Any]:
+    """Re-validate a stored gateway command. Returns the params to act on."""
+    try:
+        cmd = _row_command(row)
+    except ValueError as exc:
+        raise PolicyError(
+            f"stored command is not a valid ResponseCommand: {exc}"
+        ) from None
+    if cmd.action == "unblock":
+        if cmd.target_kind != "gateway" or cmd.endpoint_id:
+            raise PolicyError("unblock needs target_kind=gateway")
+        params = cmd.params.model_dump(exclude_none=True)
+        if "block_id" not in params:
+            raise PolicyError("unblock needs params block_id")
+        action = "block_connection" if "src_ip" in params else "block_destination"
+        for key in ("protocol", "dst_ip", "dst_port"):
+            if key not in params:
+                raise PolicyError(f"unblock is missing the block's {key}")
+        checked = check_block_params(action, {**params, "timeout_seconds": 10}, cfg)
+        checked.pop("timeout_seconds")
+        return {**checked, "block_id": params["block_id"]}
+    if cmd.action not in BLOCK_ACTIONS:
+        raise PolicyError(f"{cmd.action} is not a gateway action")
+    check_shape(cmd)
+    return check_block_params(cmd.action, cmd.params.model_dump(exclude_none=True), cfg)
+
+
+def execute(
+    action: str, params: dict[str, Any], dry_run: bool, run: Runner
+) -> tuple[str, dict[str, Any]]:
+    """Run one checked gateway action. Returns (ResponseResult.status, detail)."""
+    if action == "unblock":
+        argv = nft_delete_argv(params)
+    else:
+        argv = nft_add_argv(params, params["timeout_seconds"])
+    detail: dict[str, Any] = {"argv": argv}
+    if dry_run:
+        proc = _safe(run, check_argv(argv))
+        detail["check"] = "ok" if proc.returncode == 0 else _err(proc)
+        detail["reason"] = "dry run: nft --check only, nothing applied"
+        return "dry_run", detail
+    proc = _safe(run, argv)
+    if proc.returncode != 0:
+        if action == "unblock" and "No such file" in _err(proc):
+            detail["reason"] = "already expired"
+            return "executed", detail
+        detail["error"] = _err(proc)
+        return "failed", detail
+    if action == "block_connection":
+        ct = conntrack_delete_argv(params)
+        detail["conntrack_argv"] = ct
+        cproc = _safe(run, ct)
+        # conntrack -D exits 1 with "0 flow entries" when the flow is already gone.
+        detail["conntrack"] = "deleted" if cproc.returncode == 0 else _err(cproc)
+    return "executed", detail
+
+
+def _finish(
+    conn: Connection,
+    command_id: str,
+    status: str,
+    detail: dict[str, Any],
+    now: datetime,
+) -> None:
+    result = ResponseResult(
+        command_id=command_id,
+        executed_utc=db.iso_utc(now),
+        status=status,
+        executor="gateway",
+        detail=detail,
+    )
+    conn.execute(
+        db.response_results.insert().values(
+            command_id=command_id,
+            executed_utc=now,
+            status=result.status,
+            detail=result.detail,
+            executor=result.executor,
+        )
+    )
+    conn.execute(
+        db.response_commands.update()
+        .where(db.response_commands.c.command_id == command_id)
+        .values(status="completed")
+    )
+    notify_updated(conn, command_id, {"status": "completed", "result": status})
+
+
+def process_one(engine: Engine, cfg: ResponseSettings, run: Runner) -> str | None:
+    """Claim and run the oldest queued gateway command. Returns its id, or None."""
+    rc = db.response_commands
+    with engine.begin() as conn:
+        row = conn.execute(
+            select(rc)
+            .where(rc.c.target_kind == "gateway", rc.c.status == "queued")
+            .order_by(rc.c.created_utc, rc.c.command_id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        ).first()
+        if row is None:
+            return None
+        try:
+            params = recheck(row, cfg)
+        except PolicyError as exc:
+            status, detail = "denied", {"reason": exc.reason}
+        else:
+            # The gateway's own switch wins over what was stored.
+            dry_run = bool(row.dry_run) or cfg.force_dry_run
+            status, detail = execute(row.action, params, dry_run, run)
+            if row.action in BLOCK_ACTIONS:
+                detail["block_id"] = row.command_id
+            else:
+                detail["block_id"] = params["block_id"]
+        _finish(conn, row.command_id, status, detail, datetime.now(UTC))
+    log.info(
+        "gateway command done",
+        extra={
+            "fields": {
+                "command_id": row.command_id,
+                "action": row.action,
+                "status": status,
+                "argv": detail.get("argv"),
+                "reason": detail.get("reason"),
+                "error": detail.get("error"),
+            }
+        },
+    )
+    return row.command_id
+
+
+def expire_endpoint_commands(
+    engine: Engine, cfg: ResponseSettings, now: datetime
+) -> list[str]:
+    """Endpoint commands nobody polled within the TTL become expired."""
+    rc = db.response_commands
+    with engine.begin() as conn:
+        ids = list(
+            conn.execute(
+                rc.update()
+                .where(
+                    rc.c.target_kind == "endpoint",
+                    rc.c.status == "queued",
+                    rc.c.created_utc <= now - timedelta(seconds=cfg.command_ttl_s),
+                )
+                .values(status="expired")
+                .returning(rc.c.command_id)
+            ).scalars()
+        )
+        for cid in ids:
+            notify_updated(conn, cid, {"status": "expired"})
+    if ids:
+        log.info("endpoint commands expired", extra={"fields": {"command_ids": ids}})
+    return ids
+
+
+def sweep(engine: Engine, cfg: ResponseSettings, run: Runner) -> dict[str, int]:
+    done = 0
+    while process_one(engine, cfg, run) is not None:
+        done += 1
+    expired = len(expire_endpoint_commands(engine, cfg, datetime.now(UTC)))
+    return {k: v for k, v in {"gateway": done, "expired": expired}.items() if v}
+
+
+def active_live_blocks(
+    conn: Connection, now: datetime
+) -> list[tuple[str, dict[str, Any], int]]:
+    """(command_id, params, remaining seconds) of executed live blocks still in force:
+    executed, timeout not run out, no executed unblock names them."""
+    rc, rr = db.response_commands, db.response_results
+    unblocked = (
+        select(rc.c.params["block_id"].astext)
+        .join(rr, rr.c.command_id == rc.c.command_id)
+        .where(rc.c.action == "unblock", rr.c.status == "executed")
+        .scalar_subquery()
+    )
+    rows = conn.execute(
+        select(rc.c.command_id, rc.c.params, rr.c.executed_utc)
+        .join(rr, rr.c.command_id == rc.c.command_id)
+        .where(
+            rc.c.action.in_(sorted(BLOCK_ACTIONS)),
+            rr.c.status == "executed",
+            rc.c.command_id.not_in(unblocked),
+        )
+        .order_by(rr.c.executed_utc)
+    ).all()
+    out = []
+    for r in rows:
+        ends = r.executed_utc + timedelta(seconds=r.params["timeout_seconds"])
+        remaining = math.ceil((ends - now).total_seconds())
+        if remaining > 0:
+            out.append((r.command_id, r.params, remaining))
+    return out
+
+
+def reconcile(engine: Engine, cfg: ResponseSettings, run: Runner) -> int:
+    """Start-up: put active live blocks back with their remaining timeout. Adding an
+    element that is still there changes nothing, so this needs no nft listing."""
+    if cfg.force_dry_run:
+        return 0
+    with engine.connect() as conn:
+        blocks = active_live_blocks(conn, datetime.now(UTC))
+    restored = 0
+    for command_id, params, remaining in blocks:
+        try:
+            checked = check_block_params(
+                "block_destination", {**params, "timeout_seconds": 10}, cfg
+            )
+        except PolicyError as exc:
+            log.warning(
+                "block not restored: policy changed",
+                extra={"fields": {"command_id": command_id, "reason": exc.reason}},
+            )
+            continue
+        argv = nft_add_argv(checked, remaining)
+        proc = _safe(run, argv)
+        fields = {"command_id": command_id, "argv": argv, "remaining_s": remaining}
+        if proc.returncode == 0:
+            restored += 1
+            log.info("block restored", extra={"fields": fields})
+        else:
+            log.error(
+                "block not restored", extra={"fields": {**fields, "error": _err(proc)}}
+            )
+    return restored
+
+
+def run(
+    engine: Engine,
+    db_url: str,
+    cfg: ResponseSettings,
+    *,
+    runner: Runner = run_argv,
+    max_loops: int | None = None,
+) -> None:
+    """The nexus-response process."""
+    from server.correlator import _psycopg_dsn, wait_for_notify
+
+    log.info(
+        "response worker starting",
+        extra={
+            "fields": {
+                "force_dry_run": cfg.force_dry_run,
+                "allowed_cidrs": [str(n) for n in cfg.allowed_cidrs],
+            }
+        },
+    )
+    loops, backoff, reconciled = 0, 5.0, False
+    listener: psycopg.Connection | None = None
+    while max_loops is None or loops < max_loops:
+        try:
+            if listener is None:
+                listener = psycopg.connect(_psycopg_dsn(db_url), autocommit=True)
+                listener.execute(f"LISTEN {NOTIFY_RESPONSE}")
+            if not reconciled:
+                n = reconcile(engine, cfg, runner)
+                reconciled = True
+                log.info("reconcile done", extra={"fields": {"restored": n}})
+            counts = sweep(engine, cfg, runner)
+            if counts:
+                log.info("sweep done", extra={"fields": counts})
+            backoff = 5.0
+            loops += 1
+            if max_loops is not None and loops >= max_loops:
+                break
+            wait_for_notify(listener, SWEEP_INTERVAL_S)
+        except (DBAPIError, psycopg.Error) as exc:
+            log.error("database unavailable, retrying in %.0f s: %s", backoff, exc)
+            if listener is not None:
+                try:
+                    listener.close()
+                except psycopg.Error:
+                    log.debug("listener close failed")
+                listener = None
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60.0)
+    if listener is not None:
+        listener.close()
+
+
+def main() -> None:
+    from server.config import load_settings, setup_logging
+
+    setup_logging()
+    settings = load_settings()
+    run(db.get_engine(settings.db_url), settings.db_url, settings.response)
+
+
+if __name__ == "__main__":
+    main()
