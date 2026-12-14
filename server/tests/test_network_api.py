@@ -343,6 +343,20 @@ def test_stream_forwards_enrichment_events_from_nexus_ti(app, engine) -> None:
         }
 
 
+def test_stream_forwards_response_updated(app, engine) -> None:
+    """R8d: command state changes (queued -> delivered -> completed/expired) reach the
+    dashboard. Same payload shape as server.response.notify_updated."""
+    payload = {
+        "type": "response.updated",
+        "id": "cmd-0001",
+        "payload_summary": {"status": "completed", "result": "dry_run"},
+    }
+    with live(app) as base, open_stream(base) as lines:
+        with engine.begin() as conn:
+            conn.execute(select(func.pg_notify(api.NOTIFY_EVENT, json.dumps(payload))))
+        assert next_event(lines) == payload
+
+
 @pytest.mark.parametrize(
     "payload",
     [
