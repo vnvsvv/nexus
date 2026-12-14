@@ -536,6 +536,9 @@ def create_app(
         """Manual response command (R8a). Stored as queued + NOTIFY; never executed here."""
         require_responder(principal)
         cmd: ResponseCommand = _validate("response_command", ResponseCommand, body)
+        errors = check_document(body)  # NUL, id length, timestamps -> 400, not 500
+        if errors:
+            raise ApiError(400, "payload rejected", errors[:20])
         out = _create_command(engine, settings.response, principal, cmd)
         return JSONResponse(status_code=201, content=out)
 
@@ -861,6 +864,11 @@ def _create_command(
             ):
                 raise response.PolicyError("rate limit: too many commands", 429)
             dry_run = cmd.dry_run or cfg.force_dry_run
+            if principal.kind == "dashboard" and not dry_run:
+                # The shared token names no person: live actions need a session.
+                raise response.PolicyError(
+                    "the dashboard token may only create dry runs", 403
+                )
             if (
                 cmd.action in response.BLOCK_ACTIONS
                 and not dry_run

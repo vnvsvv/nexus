@@ -7,6 +7,7 @@ requests; nothing here runs nft (that is the R8c worker).
 from __future__ import annotations
 
 import copy
+import ipaddress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -139,6 +140,18 @@ def test_check_ip_refuses(ip: str, reason: str) -> None:
     assert reason in exc.value.reason
 
 
+def test_broad_cidr_still_refuses_lab_broadcast() -> None:
+    cfg = ResponseSettings(allowed_cidrs=(ipaddress.IPv4Network("192.168.0.0/16"),))
+    for ip in ("192.168.20.255", "192.168.10.0"):
+        with pytest.raises(PolicyError, match="not a host address"):
+            response.check_ip(ip, cfg)
+
+
+def test_empty_gateway_ips_refused() -> None:
+    with pytest.raises(RuntimeError, match="NEXUS_GATEWAY_IPS"):
+        ResponseSettings.from_env({"NEXUS_GATEWAY_IPS": " "})
+
+
 def test_check_ip_accepts_lab_hosts() -> None:
     assert response.check_ip("192.168.20.10", ResponseSettings()) == "192.168.20.10"
     assert response.check_ip("192.168.10.10", ResponseSettings()) == "192.168.10.10"
@@ -269,15 +282,54 @@ def test_schema_violation_is_400(setup) -> None:
 
 @requires_db
 def test_dry_run_forced_by_gateway(setup) -> None:
+    _add(setup, "bob", "responder")
     body = _block()
     body["dry_run"] = False
     r = _client(setup).post(CMDS, json=body, headers=_h())
     assert r.status_code == 201 and r.json()["dry_run"] is True
-    r = _client(setup, LIVE).post(CMDS, json=body, headers=_h())
-    assert r.json()["dry_run"] is False
+    live = _client(setup, LIVE)
+    r = live.post(CMDS, json=body, headers=_login(live, "bob"))
+    assert r.status_code == 201 and r.json()["dry_run"] is False
     body["dry_run"] = True  # a client may always ask for a dry run
-    r = _client(setup, LIVE).post(CMDS, json=body, headers=_h())
+    r = live.post(CMDS, json=body, headers=_login(live, "bob"))
     assert r.json()["dry_run"] is True
+
+
+@requires_db
+def test_dashboard_token_may_only_create_dry_runs(setup) -> None:
+    """Review on #39 (answer 7): the shared token names no person."""
+    body = {**_block(), "dry_run": False}
+    r = _client(setup, LIVE).post(CMDS, json=body, headers=_h())
+    assert r.status_code == 403 and "only create dry runs" in r.json()["details"][0]
+    assert _rows(setup) == []
+    body["dry_run"] = True
+    assert _client(setup, LIVE).post(CMDS, json=body, headers=_h()).status_code == 201
+
+
+@requires_db
+def test_nul_in_ids_is_400_not_500(setup) -> None:
+    body = _block()
+    body["incident_id"] = "linux-vm-01:INC\u0000x"
+    r = _client(setup).post(CMDS, json=body, headers=_h())
+    assert r.status_code == 400 and r.json()["error"] == "payload rejected"
+    body = _block("unblock")
+    body["params"] = {"block_id": "cmd-a\u0000"}
+    r = _client(setup).post(CMDS, json=body, headers=_h())
+    assert r.status_code == 400
+
+
+@requires_db
+def test_terminate_refuses_protected_pid(setup) -> None:
+    with setup.begin() as conn:
+        doc = conn.execute(select(db.incidents.c.document)).scalar_one()
+        for n in doc["process_nodes"]:
+            if n["process_instance_id"] == "linux-vm-01:exec-curl01":
+                n["pid"] = 1
+        conn.execute(update(db.incidents).values(document=doc))
+    body = _terminate()
+    del body["params"]["pid"], body["params"]["binary"]
+    r = _client(setup).post(CMDS, json=body, headers=_h())
+    assert r.status_code == 400 and "protected pid" in r.json()["details"][0]
 
 
 @requires_db
@@ -427,25 +479,50 @@ def test_rate_limit_per_requester(setup) -> None:
 
 @requires_db
 def test_active_block_cap(setup) -> None:
-    cfg = ResponseSettings(force_dry_run=False, max_active_blocks=2)
+    cfg = ResponseSettings(
+        force_dry_run=False, max_active_blocks=2, rate_per_minute=100
+    )
+    _add(setup, "bob", "responder")
     c = _client(setup, cfg)
+    h = _login(c, "bob")
 
     def live(port: int) -> dict[str, Any]:
         return {**_block(dst_port=port), "dry_run": False}
 
+    def unblock(block_id: str, dry_run: bool) -> str:
+        body = {**_block("unblock"), "dry_run": dry_run}
+        body["params"] = {"block_id": block_id}
+        r = c.post(CMDS, json=body, headers=h)
+        assert r.status_code == 201, r.text
+        return r.json()["command_id"]
+
     ids = [
-        c.post(CMDS, json=live(p), headers=_h()).json()["command_id"]
-        for p in (1001, 1002)
+        c.post(CMDS, json=live(p), headers=h).json()["command_id"] for p in (1001, 1002)
     ]
-    r = c.post(CMDS, json=live(1003), headers=_h())
+    r = c.post(CMDS, json=live(1003), headers=h)
     assert r.status_code == 429 and "too many active blocks" in r.json()["details"][0]
     dry = _block(dst_port=1003)  # fixture dry_run=true: not counted, not capped
-    assert c.post(CMDS, json=dry, headers=_h()).status_code == 201
-    # Unblocking one frees a slot.
-    unblock = _block("unblock")
-    unblock["params"] = {"block_id": ids[0]}
-    assert c.post(CMDS, json=unblock, headers=_h()).status_code == 201
-    assert c.post(CMDS, json=live(1003), headers=_h()).status_code == 201
+    assert c.post(CMDS, json=dry, headers=h).status_code == 201
+    # Review on #39: a dry-run unblock unblocks nothing, so it frees nothing.
+    unblock(ids[0], dry_run=True)
+    assert c.post(CMDS, json=live(1003), headers=h).status_code == 429
+    # Nor does a live unblock that ended denied or failed.
+    for end in ("denied", "failed"):
+        un = unblock(ids[0], dry_run=False)
+        with setup.begin() as conn:
+            conn.execute(
+                db.response_results.insert().values(
+                    command_id=un,
+                    executed_utc=datetime.now(timezone.utc),
+                    status=end,
+                    detail={"reason": "test"},
+                    executor="gateway",
+                )
+            )
+        assert c.post(CMDS, json=live(1003), headers=h).status_code == 429
+    # A live unblock (pending or executed) frees the slot.
+    unblock(ids[0], dry_run=False)
+    assert c.post(CMDS, json=live(1003), headers=h).status_code == 201
     # A denied block and an expired one do not count either.
     with setup.begin() as conn:
         conn.execute(
@@ -457,16 +534,31 @@ def test_active_block_cap(setup) -> None:
                 executor="gateway",
             )
         )
-    assert c.post(CMDS, json=live(1004), headers=_h()).status_code == 201
-    assert c.post(CMDS, json=live(1005), headers=_h()).status_code == 429
+    assert c.post(CMDS, json=live(1004), headers=h).status_code == 201
+    assert c.post(CMDS, json=live(1005), headers=h).status_code == 429
+    # Lifetime counts from execution: an old block executed just now still counts.
     with setup.begin() as conn:
         conn.execute(
-            update(db.response_commands).values(
-                created_utc=db.response_commands.c.created_utc - timedelta(hours=1)
+            update(db.response_commands)
+            .where(db.response_commands.c.dry_run.is_(False))
+            .values(created_utc=db.response_commands.c.created_utc - timedelta(hours=1))
+        )
+        last = conn.execute(
+            select(db.response_commands.c.command_id).where(
+                db.response_commands.c.params["dst_port"].as_integer() == 1004
+            )
+        ).scalar_one()
+        conn.execute(
+            db.response_results.insert().values(
+                command_id=last,
+                executed_utc=datetime.now(timezone.utc),
+                status="executed",
+                detail={},
+                executor="gateway",
             )
         )
     with setup.connect() as conn:
-        assert response.active_blocks(conn, datetime.now(timezone.utc)) == 0
+        assert response.active_blocks(conn, datetime.now(timezone.utc)) == 1
 
 
 @requires_db
