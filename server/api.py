@@ -9,10 +9,13 @@ bearer token, CSRF + Origin checks, roles, security headers, optional /ui static
 R7: GET /ti/hashes (hash list for NX-ANY-001, ETag/If-None-Match), the real
 ti_hashes_version in the heartbeat answer, and server.enrichment in the incident view
 (rows written by nexus-ti, server/ti.py).
+R8b: agent command queue: GET /endpoints/{id}/commands (queued -> delivered, oldest
+first, commands older than NEXUS_COMMAND_TTL_SECONDS are not delivered) and
+POST /commands/{id}/result (the command's own endpoint only; first result wins).
 R8a: POST /response/commands (responder; server sets requested_by, created_utc,
 command_id, status and the analyst_id audit column; policy in server/response.py) and
 GET /response/commands (history).
-TODO (R3b): agent command routes (R8b), /endpoints, /network/*, /stream (SSE), /stats,
+TODO (R3b): /endpoints, /network/*, /stream (SSE), /stats,
 /export/correlations, /health.
 
 Boundaries (see server/README.md, "Processes"):
@@ -57,6 +60,7 @@ from nexus_contracts import (
     Heartbeat,
     Incident,
     ResponseCommand,
+    ResponseResult,
     validate_against_schema,
 )
 from server import auth, db, response, ti
@@ -520,6 +524,31 @@ def create_app(
             raise ApiError(404, "incident not found")
         return JSONResponse(content=view)
 
+    @app.get(f"{PREFIX}/endpoints/{{endpoint_id}}/commands")
+    def poll_commands(endpoint_id: str, principal: Auth) -> list[dict[str, Any]]:
+        """Agent poll (every 5 s): queued commands for this endpoint become delivered."""
+        require_endpoint(principal, endpoint_id)
+        return _deliver_commands(engine, settings.response, endpoint_id)
+
+    @app.post(f"{PREFIX}/commands/{{command_id}}/result")
+    def post_result(command_id: str, body: JsonBody, principal: Auth) -> dict[str, Any]:
+        if principal.kind != "endpoint" or principal.endpoint_id is None:
+            raise ApiError(401, "endpoint token required")
+        res: ResponseResult = _validate("response_result", ResponseResult, body)
+        errors = check_document(body)
+        if errors:
+            raise ApiError(400, "payload rejected", errors[:20])
+        if res.command_id != command_id:
+            raise ApiError(
+                400, "schema validation failed", ["command_id: does not match the URL"]
+            )
+        if res.executor != principal.endpoint_id:
+            raise ApiError(
+                400, "schema validation failed", ["executor: must be your endpoint_id"]
+            )
+        status = _store_result(engine, principal.endpoint_id, res)
+        return {"status": status, "command_id": command_id}
+
     @app.post(f"{PREFIX}/response/commands", status_code=201)
     def create_command(body: JsonBody, principal: Auth) -> JSONResponse:
         """Manual response command (R8a). Stored as queued + NOTIFY; never executed here."""
@@ -740,6 +769,132 @@ def _create_command(
         },
     )
     return stored.model_dump(exclude_none=True)
+
+
+def _command_doc(r: Any) -> dict[str, Any]:
+    """A response_commands row -> contract ResponseCommand (validated, no None)."""
+    return ResponseCommand.model_validate(
+        {
+            "command_id": r.command_id,
+            "target_kind": r.target_kind,
+            "endpoint_id": r.endpoint_id,
+            "incident_id": r.incident_id,
+            "action": r.action,
+            "params": r.params,
+            "requested_by": r.requested_by,
+            "created_utc": _ts(r.created_utc),
+            "dry_run": r.dry_run,
+            "status": r.status,
+        }
+    ).model_dump(exclude_none=True)
+
+
+def _deliver_commands(
+    engine: Engine, cfg: response.ResponseSettings, endpoint_id: str
+) -> list[dict[str, Any]]:
+    """Mark this endpoint's queued, unexpired commands delivered and return them.
+    SKIP LOCKED: two overlapping polls never get the same command."""
+    rc = db.response_commands
+    cutoff = _now() - timedelta(seconds=cfg.command_ttl_s)
+    pick = (
+        select(rc.c.command_id)
+        .where(
+            rc.c.target_kind == "endpoint",
+            rc.c.endpoint_id == endpoint_id,
+            rc.c.status == "queued",
+            rc.c.created_utc > cutoff,
+        )
+        .order_by(rc.c.created_utc, rc.c.command_id)
+        .limit(50)
+        .with_for_update(skip_locked=True)
+    )
+    with engine.begin() as conn:
+        rows = conn.execute(
+            rc.update()
+            .where(rc.c.command_id.in_(pick.scalar_subquery()))
+            .values(status="delivered")
+            .returning(*rc.c)
+        ).all()
+        rows = sorted(rows, key=lambda r: (r.created_utc, r.command_id))
+        for r in rows:
+            response.notify_updated(conn, r.command_id, {"status": "delivered"})
+    if rows:
+        log.info(
+            "commands delivered",
+            extra={
+                "fields": {
+                    "endpoint_id": endpoint_id,
+                    "command_ids": [r.command_id for r in rows],
+                }
+            },
+        )
+    return [_command_doc(r) for r in rows]
+
+
+def _store_result(engine: Engine, endpoint_id: str, res: ResponseResult) -> str:
+    """Store the first result of a delivered command. 'recorded' or 'duplicate'.
+    Unknown or another endpoint's command = 404; a different second result = 409."""
+    rc, rr = db.response_commands, db.response_results
+    doc = res.model_dump(exclude_none=True)
+    doc["executed_utc"] = db.iso_utc(db.parse_utc(res.executed_utc))
+    with engine.begin() as conn:
+        cmd = conn.execute(
+            select(rc.c.status, rc.c.endpoint_id, rc.c.target_kind)
+            .where(rc.c.command_id == res.command_id)
+            .with_for_update()
+        ).first()
+        if (
+            cmd is None
+            or cmd.target_kind != "endpoint"
+            or cmd.endpoint_id != endpoint_id
+        ):
+            raise ApiError(404, "command not found")
+        old = conn.execute(
+            select(rr.c.executed_utc, rr.c.status, rr.c.executor, rr.c.detail).where(
+                rr.c.command_id == res.command_id
+            )
+        ).first()
+        if old is not None:
+            same = {
+                "command_id": res.command_id,
+                "executed_utc": _ts(old.executed_utc),
+                "status": old.status,
+                "executor": old.executor,
+                "detail": old.detail or {},
+            } == doc
+            if same:
+                return "duplicate"
+            raise ApiError(409, "a different result is already recorded")
+        if cmd.status != "delivered":
+            raise ApiError(409, f"command is {cmd.status}, not delivered")
+        conn.execute(
+            rr.insert().values(
+                command_id=res.command_id,
+                executed_utc=db.parse_utc(res.executed_utc),
+                status=res.status,
+                detail=res.detail,
+                executor=res.executor,
+            )
+        )
+        conn.execute(
+            rc.update()
+            .where(rc.c.command_id == res.command_id)
+            .values(status="completed")
+        )
+        response.notify_updated(
+            conn, res.command_id, {"status": "completed", "result": res.status}
+        )
+    log.info(
+        "command result recorded",
+        extra={
+            "fields": {
+                "command_id": res.command_id,
+                "endpoint_id": endpoint_id,
+                "result": res.status,
+            }
+        },
+    )
+    return "recorded"
 
 
 def response_history(
