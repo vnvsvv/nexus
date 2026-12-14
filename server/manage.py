@@ -9,6 +9,8 @@
     python -m server.manage ti-import <source> <file>
     python -m server.manage ti-refresh [--source <source>]
     python -m server.manage ti-status
+    python -m server.manage ti-check [--online]
+    python -m server.manage check-response
 
 gen-token prints the new token once on stdout (put it in the agent's .env as NEXUS_TOKEN)
 and stores only its sha256 in endpoints.token_hash. Running it again replaces the token.
@@ -20,6 +22,11 @@ live session of that analyst; revoke-sessions only logs them out everywhere.
 TI commands (R7, server/ti.py): ti-import loads a feed file you copied by hand (isolated
 lab; .csv, .txt or the .zip export); ti-refresh downloads feeds now instead of waiting
 for nexus-ti's timer; ti-status prints feed health, VirusTotal budget and the hash list.
+
+check-response (R8 deploy check): runs
+SELECT analyst_id, username FROM analysts WHERE username='dashboard-token'
+and exits 1 if it returns a row (nexus-api then answers 503 on POST /response/commands).
+It also prints the response policy the gateway will apply.
 """
 
 from __future__ import annotations
@@ -36,7 +43,7 @@ from pathlib import Path
 from sqlalchemy import Connection, Engine, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from server import auth, db, ti
+from server import auth, db, response, ti
 from server.api import hash_token
 from server.config import setup_logging
 
@@ -207,6 +214,38 @@ def ti_status(engine: Engine | None = None) -> str:
     return ti.format_status(ti.status(engine, ti.TiConfig.from_env()))
 
 
+def ti_check(online: bool, engine: Engine | None = None) -> tuple[str, bool]:
+    """Preflight report and whether nothing failed (warnings are fine)."""
+    checks = ti.preflight(
+        engine or db.get_engine(), ti.TiConfig.from_env(), online=online
+    )
+    return ti.format_checks(checks), all(c.ok is not False for c in checks)
+
+
+def check_response(engine: Engine | None = None) -> tuple[bool, str]:
+    """(ok, report) for the R8 deploy check."""
+    engine = engine or db.get_engine()
+    with engine.connect() as conn:
+        rows = response.dashboard_token_accounts(conn)
+    cfg = response.ResponseSettings.from_env()
+    lines = [
+        f"dashboard-token analyst rows: {len(rows)}"
+        + "".join(f"\n  analyst_id={aid} username={name}" for aid, name in rows),
+        f"forced dry-run: {cfg.force_dry_run}",
+        "allowed cidrs: " + ",".join(str(n) for n in cfg.allowed_cidrs),
+        "protected cidrs: " + ",".join(str(n) for n in cfg.protected_cidrs),
+        "gateway ips: " + ",".join(sorted(cfg.gateway_ips)),
+        f"default timeout: {cfg.default_timeout_s}s, max active blocks: "
+        f"{cfg.max_active_blocks}, rate: {cfg.rate_per_minute}/min per requester",
+        (
+            "OK"
+            if not rows
+            else "FAIL: rename or delete that analyst before using response"
+        ),
+    ]
+    return not rows, "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> None:
     setup_logging()
     p = argparse.ArgumentParser(prog="python -m server.manage")
@@ -232,6 +271,13 @@ def main(argv: list[str] | None = None) -> None:
     ti_ref = sub.add_parser("ti-refresh", help="download TI feeds now")
     ti_ref.add_argument("--source", choices=TI_SOURCES[1:])
     sub.add_parser("ti-status", help="TI feed health, VirusTotal budget, hash list")
+    tc = sub.add_parser("ti-check", help="preflight: DB, lab file, keys, feeds")
+    tc.add_argument(
+        "--online",
+        action="store_true",
+        help="also fetch each feed and look up EICAR on VirusTotal (1 request)",
+    )
+    sub.add_parser("check-response", help="R8 deploy check and response policy")
     args = p.parse_args(argv)
     if args.cmd == "init-db":
         init_db()
@@ -250,6 +296,14 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1 if ti_refresh(args.source) else 0)
     elif args.cmd == "ti-status":
         sys.stdout.write(ti_status() + "\n")
+    elif args.cmd == "ti-check":
+        report, ok = ti_check(args.online)
+        sys.stdout.write(report + "\n")
+        sys.exit(0 if ok else 1)
+    elif args.cmd == "check-response":
+        ok, report = check_response()
+        sys.stdout.write(report + "\n")
+        sys.exit(0 if ok else 1)
     else:
         revoke_sessions(args.username)
 
