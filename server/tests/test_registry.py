@@ -316,6 +316,9 @@ def test_db_new_sends_notify(engine: Engine) -> None:
             ]
         finally:
             raw.execute("UNLISTEN *")
+            raw.autocommit = (
+                False  # back to the pool as it came: engine.begin() needs it
+            )
     ev = registry.parse_line(L1_NEW)
     assert ev is not None
     assert payloads == [registry.connection_id(ev)]
@@ -338,6 +341,9 @@ def test_db_replayed_new_does_not_notify_again(engine: Engine) -> None:
             ]
         finally:
             raw.execute("UNLISTEN *")
+            raw.autocommit = (
+                False  # back to the pool as it came: engine.begin() needs it
+            )
     assert len(payloads) == 1
 
 
