@@ -62,6 +62,7 @@ from fastapi.responses import (
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import Engine, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from starlette.background import BackgroundTask
 
 from nexus_contracts import (
     Heartbeat,
@@ -473,10 +474,13 @@ def create_app(
         if _etag_matches(if_none_match, etag):
             conn.close()
             return Response(status_code=304, headers=headers)
+        # The background task closes the snapshot connection even if the body is never
+        # iterated (closing twice is harmless).
         return StreamingResponse(
             _iter_hashes(conn),
             media_type="text/plain; charset=utf-8",
             headers=headers,
+            background=BackgroundTask(conn.close),
         )
 
     @app.get(f"{PREFIX}/incidents")
@@ -561,6 +565,9 @@ def create_app(
         """Manual response command (R8a). Stored as queued + NOTIFY; never executed here."""
         require_responder(principal)
         cmd: ResponseCommand = _validate("response_command", ResponseCommand, body)
+        errors = check_document(body)  # NUL, id length, timestamps -> 400, not 500
+        if errors:
+            raise ApiError(400, "payload rejected", errors[:20])
         out = _create_command(engine, settings.response, principal, cmd)
         return JSONResponse(status_code=201, content=out)
 
@@ -886,6 +893,11 @@ def _create_command(
             ):
                 raise response.PolicyError("rate limit: too many commands", 429)
             dry_run = cmd.dry_run or cfg.force_dry_run
+            if principal.kind == "dashboard" and not dry_run:
+                # The shared token names no person: live actions need a session.
+                raise response.PolicyError(
+                    "the dashboard token may only create dry runs", 403
+                )
             if (
                 cmd.action in response.BLOCK_ACTIONS
                 and not dry_run
