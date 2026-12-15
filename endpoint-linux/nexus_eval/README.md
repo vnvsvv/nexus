@@ -31,7 +31,9 @@ Add `--suppression-records records.jsonl` only for a lab evaluation run whose Co
 recorder was enabled (see "Context-only runs (M7)").
 
 Use `--provenance synthetic` for test data. The default is `unspecified`.
-`measured` is a caller declaration for inputs from a genuine recorded run.
+`measured` is a caller declaration for incidents that a running agent produced.
+`replayed` is a caller-declared offline replay of a recorded lab capture. Not a
+live agent run.
 Keep the reports with their original inputs when archiving a comparison.
 
 ### Input and output formats
@@ -418,7 +420,8 @@ in `context.py`.
 **Metric annotations.** Each figure is calculated once; these add a label, no second value.
 - `provisional_rows`: the number of provisional rows (present with a record file).
 - `detection_rate_context_only_excluded.provisional`: a provisional run stayed in this
-  denominator. `provisional_context_only_runs` gives how many, per session and scenario.
+  denominator. `provisional_context_only_runs` gives how many, per session and scenario;
+  the excluded-rate object carries the same count next to `provisional: true`.
 - `edge_precision.provisional` (and `shared_incident_precision.provisional`) of a detected
   run: its incident holds a provisional context-only run, which was not allowed to share
   it. The label is set whether or not sharing would have changed the figure.
@@ -534,7 +537,7 @@ two rates side by side with their counts:
   the strict rate, labelled "recommended official (pending team confirmation)".
 - `detection_rate_context_only_excluded`, detected / (supplied − context-only). This is
   informational. Provisional context-only runs are not subtracted; they are counted in
-  `provisional_context_only_runs`.
+  `provisional_context_only_runs`, also inside this object when it is non-zero.
 
 Detected means `EVALUATED`. `status_counts` sums to the supplied runs.
 
@@ -640,3 +643,30 @@ The current writer sometimes omits socket data and does not provide a
 wall-clock conversion for `start_ticks`.
 
 Report format 3.0 records caller-declared provenance and acquisition verification separately. Live measurements require retained independent manifest and sensor acquisitions, run-to-export linkage, endpoint and clock records, and capture hashes with a trusted acquisition record. M7 computes input hashes and does not authenticate the acquisition.
+
+### Recorder harness output
+
+A [recorder harness](../README.md#recorder-harness) run folder holds
+everything M7 needs. Give it to M7 after the run has finished:
+
+```bash
+mkdir "$RUN/m7"   # M7 does not create output folders
+PYTHONPATH=endpoint-linux python3.11 -m nexus_eval compare \
+  --incidents "$RUN/incidents.json" \
+  --manifests "$RUN/manifests" \
+  --suppression-records "$RUN/records.jsonl" \
+  --out "$RUN/m7/report.md" --json-out "$RUN/m7/report.json" \
+  --provenance replayed
+```
+
+- `--incidents` takes ONE JSON file: one `Incident` object or a JSON list of
+  them. The harness's `incidents.json` is that list.
+- `--provenance` is one of `replayed`, `measured`, `synthetic` or
+  `unspecified` (the default). Use `replayed` for a measured lab capture
+  replayed through the harness and `synthetic` for synthetic events; `run.json`
+  names the value for its run (`run.m7_provenance`). `measured` is for
+  incidents a running agent produced.
+- Provenance is what the caller declares. The report always says
+  `acquisition_verified: false`.
+- If the run's `run-status.json` says INCOMPLETE, quote the M7 report together
+  with that label and its reasons.

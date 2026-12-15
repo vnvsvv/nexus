@@ -1432,6 +1432,7 @@ def test_incomplete_file_gives_provisional_context_only_without_any_credit(tmp_p
     assert session[strict] == before[strict]
     excluded = dict(session["detection_rate_context_only_excluded"])
     assert excluded.pop("provisional") is True
+    assert excluded.pop("provisional_context_only_runs") == 1
     assert excluded == before["detection_rate_context_only_excluded"]
     assert report["provisional_rows"] == 1
     assert (session["context_only_runs"], session["provisional_context_only_runs"]) == (1, 1)
@@ -1439,6 +1440,44 @@ def test_incomplete_file_gives_provisional_context_only_without_any_credit(tmp_p
     (row,) = report["suppression_record_breakdown"]
     assert (row["reason_code"], row["uniqueness_certified"]) == ("CONTEXT_ONLY_PROVISIONAL", False)
     assert "provisional" in report["markdown"]
+
+
+@pytest.mark.parametrize("tail", INCOMPLETE.values(), ids=INCOMPLETE)
+def test_excluded_rate_carries_its_provisional_count(tmp_path, case, tail):
+    """The excluded rate says how many provisional runs it kept in its denominator, next to
+    `provisional: true`, so the rate object can be read alone. Numbers do not change."""
+    host, second, m1, m2 = case
+    without = compare(tmp_path / "a", [host], [m1, m2])
+    report = compare(tmp_path / "b", [host], [m1, m2], [record(second, host), *tail])
+    rates = report["detection_rates"]
+    blocks = [rates["session"], *rates["per_scenario"].values()]
+    assert report["provisional_rows"] == 1
+    for block in blocks:
+        excluded = block["detection_rate_context_only_excluded"]
+        assert excluded["provisional"] is True
+        # Equal to the block count; across the one scenario here, also to the report count.
+        count = excluded["provisional_context_only_runs"]
+        assert count == block["provisional_context_only_runs"]
+        assert count == report["provisional_rows"]
+    # Numerator and denominator are those of the run without records.
+    for name, block in [("session", rates["session"]), *rates["per_scenario"].items()]:
+        before = (
+            without["detection_rates"]["session"]
+            if name == "session"
+            else without["detection_rates"]["per_scenario"][name]
+        )
+        got, was = block[EXCLUDED], before[EXCLUDED]
+        assert (got["numerator"], got["denominator"]) == (was["numerator"], was["denominator"])
+
+
+def test_excluded_rate_has_no_provisional_count_for_a_complete_file(tmp_path, case):
+    host, second, m1, m2 = case
+    report = compare(tmp_path, [host], [m1, m2], [record(second, host), summary(1)])
+    rates = report["detection_rates"]
+    for block in [rates["session"], *rates["per_scenario"].values()]:
+        assert "provisional_context_only_runs" not in block
+        assert "provisional_context_only_runs" not in block[EXCLUDED]
+        assert "provisional" not in block[EXCLUDED]
 
 
 def test_complete_file_context_only_is_not_provisional(tmp_path, case):

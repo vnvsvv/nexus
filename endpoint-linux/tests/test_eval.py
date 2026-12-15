@@ -700,6 +700,34 @@ def test_declared_provenance_and_supported_coverage(tmp_path, incident, manifest
     }
 
 
+def test_replayed_provenance_is_declared_and_never_verified(
+    tmp_path, incident, manifest
+):
+    """`replayed`: an offline replay of a recorded lab capture, not a live agent run."""
+    run(tmp_path, incident, manifest)  # writes incidents.json and manifest.json
+    md, data = tmp_path / "replayed.md", tmp_path / "replayed.json"
+    args = ["compare", "--incidents", str(tmp_path / "incidents.json")]
+    args += ["--manifests", str(tmp_path / "manifest.json"), "--out", str(md)]
+    args += ["--json-out", str(data), "--provenance", "replayed"]
+    assert main(args) == 0
+    report = json.loads(data.read_text())
+    assert report["provenance"] == {
+        "caller_declared": "replayed",
+        "acquisition_verified": False,
+    }
+    assert (
+        "Caller-declared offline replay of a recorded lab capture. Not a live agent run."
+        " Acquisition provenance is unverified."
+    ) in md.read_text()
+
+
+def test_measured_provenance_is_kept_for_incidents_a_running_agent_produced():
+    from nexus_eval.report import PROVENANCE
+
+    assert set(PROVENANCE) == {"synthetic", "measured", "replayed", "unspecified"}
+    assert PROVENANCE["measured"] != PROVENANCE["replayed"]
+
+
 def test_unknown_rule_version_is_disclosed(tmp_path, incident, manifest):
     incident["rule_matches"][0]["rule_version"] = "unavailable"
     run(tmp_path, incident, manifest)
