@@ -8,6 +8,7 @@
 ## Omar — endpoint-linux / lab / eval harness
 - 🟡 lab VMs
 - 🟡 WP1 adapter verified with exec, exit, file permission and IPv4 loopback captures. Sanitized replays are in `endpoint-linux/tests/data/`. Routed TCP and live reader recovery remain unverified.
+- 🟡 M7 recorder harness (`endpoint-linux/tools/recorder_harness.py`): offline replay through real Core, tested with synthetic events only; local commits on `feature/omar-m7-recorder-harness`, not yet reviewed or merged; no lab capture run yet
 ## Rakan — server
 - 🟡 gateway bootstrap
 ## Bashar — ml / dashboard
