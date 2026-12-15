@@ -304,7 +304,7 @@ def complete_facts():
             "engine": zeros(EngineStats) | {"events_received": 40, "rules_enabled": 3},
             "builder": zeros(BuilderStats) | {"versions_frozen": 3},
             "harness": {name: 0 for name in harness.HARNESS_COUNTERS}
-            | {"input_lines": 40},
+            | {"input_lines": 40, "events_processed": 40},
             "publish": zeros(PublishResult) | {"flushed": 3, "inserted": 3, "acked": 3},
             "store": zeros(StoreStats) | {"rows": 3, "pending": 3},
             "export": zeros(ExportReport) | {"written": 3},
@@ -321,6 +321,31 @@ def test_all_checks_passing_is_complete():
         "detection_losses": [],
         "evidence_truncation_and_housekeeping": {},
     }
+
+
+def test_zero_events_processed_is_incomplete_with_empty_input():
+    facts = complete_facts()
+    facts["counters"]["harness"]["events_processed"] = 0
+    verdict = harness.judge(facts)
+    assert verdict["evidence_set"] == "INCOMPLETE"
+    assert verdict["reasons"] == ["EMPTY_INPUT"]
+
+
+@pytest.mark.parametrize(
+    "key,value,reason",
+    [
+        ("interrupted", True, "INTERRUPTED"),
+        ("harness_error", "ValueError", "HARNESS_ERROR"),
+        ("builder_error", "IncidentBuilderError", "BUILDER_ERROR"),
+    ],
+)
+def test_a_loop_that_stopped_before_any_event_names_its_own_reason_not_empty_input(
+    key, value, reason
+):
+    facts = complete_facts()
+    facts["counters"]["harness"]["events_processed"] = 0
+    facts[key] = value
+    assert harness.judge(facts)["reasons"] == [reason]
 
 
 def change(path, value):
@@ -1006,6 +1031,47 @@ def test_l3_end_to_end_is_complete_and_m7_reads_it(tmp_path):
     code, report = m7(run_dir)
     assert code == 0
     assert [r["status"] for r in report["runs"]] == ["EVALUATED"]
+
+
+def one_event_story():
+    """SYNTHETIC: one process start and nothing else (no incident can form)."""
+    s = Story()
+    s.proc("solo", 900, PYTHON, 0.0)
+    s.start("solo")
+    return s, []
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [[], ["", "", ""], ["   ", "\t"]],
+    ids=["empty_file", "blank_lines", "blank_whitespace"],
+)
+def test_a_replay_with_zero_events_is_incomplete_with_empty_input(tmp_path, lines):
+    code, run_dir = run_harness(tmp_path, l3_story(), lines=lines)
+    assert code == 4
+    shown = status(run_dir)
+    assert shown["status"] == "FINISHED"
+    assert shown["evidence_set"] == "INCOMPLETE"
+    assert shown["reasons"] == ["EMPTY_INPUT"]
+    record = run_json(run_dir)
+    assert record["counters"]["harness"]["events_processed"] == 0
+    # Unchanged behaviour: the harness counts each blank line as an invalid input line,
+    # and that counter is a detection loss. An empty file has no lines to count.
+    assert record["counters"]["harness"]["input_lines"] == len(lines)
+    assert shown["detection_loss"] is bool(lines)
+    assert record["verdict"]["reasons"] == ["EMPTY_INPUT"]
+    # The status and end steps still ran: nothing was invented.
+    assert record["end_step_failures"] == {}
+    assert record["combine"]["manifest_keys"] == 0
+    assert (run_dir / "incidents.json").read_text().strip() == "[]"
+
+
+def test_a_replay_with_one_valid_event_is_still_complete(tmp_path):
+    code, run_dir = run_harness(tmp_path, one_event_story())
+    assert code == 0
+    assert status(run_dir)["evidence_set"] == "COMPLETE"
+    assert status(run_dir)["reasons"] == []
+    assert run_json(run_dir)["counters"]["harness"]["events_processed"] == 1
 
 
 def test_run_json_records_provenance_limits_and_hashes(tmp_path):

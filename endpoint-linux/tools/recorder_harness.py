@@ -529,6 +529,19 @@ def judge(facts: Mapping[str, Any]) -> dict[str, Any]:
         reasons.add("RECORD_FILE_INCOMPLETE")
 
     counters = facts.get("counters") or {}
+    # A replay that processed no event proves nothing, so it is never COMPLETE. When the
+    # loop stopped early, its own reason above already says why; EMPTY_INPUT is only for
+    # a run that read to the end of the file and found no event.
+    stopped_early = (
+        facts.get("interrupted")
+        or facts.get("harness_error")
+        or facts.get("builder_error")
+    )
+    if (
+        not stopped_early
+        and (counters.get("harness") or {}).get("events_processed") == 0
+    ):
+        reasons.add("EMPTY_INPUT")
     exported = counters.get("export")
     if exported is None:
         reasons.add("END_STEP_FAILED:export")
