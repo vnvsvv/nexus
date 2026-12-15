@@ -15,8 +15,16 @@ For each expired flow (step V5a):
    dst_port 8443, 123 or 53 -> gateway-internal: stored, not scored.
 4. Score routed flows with the classifier loaded once at start-up (server.model), one flow at
    a time (TODO: batch when nexus_ml has predict_many).
-5. Insert gateway_flows. flow_id comes from interface + oriented tuple + first-seen, with
-   ON CONFLICT DO NOTHING, so replaying the same pcap never duplicates a row.
+5. Insert gateway_flows. flow_id comes from interface + the tuple with its two endpoints
+   sorted (so it does not depend on the orientation) + first-seen, with ON CONFLICT DO
+   NOTHING, so replaying the same pcap never duplicates a row (and runs steps 6-7 once).
+6. Interface dedupe (V5b, section 5.5), linked flows only: a routed connection crosses both
+   internal interfaces, so each nexus-flows process stores a copy. The copy on the
+   connection's ingress interface is the primary; the others get duplicate_of. Same
+   transaction, under an advisory lock on the gateway_connection_id.
+7. Network alert (V5b, section 5.4): a suspicious, routed, primary, linked flow inserts one
+   network_alerts row per connection and NOTIFYs nexus_alert. incident_id comes from the
+   correlator's matched row for that connection, or is filled by the correlator later.
 A flow whose features or record are invalid is counted and logged; the loop continues.
 
 Limits (Anas's review of #30, to respect in V5b and later):
@@ -29,9 +37,17 @@ Limits (Anas's review of #30, to respect in V5b and later):
   open after a lost DESTROY overlaps every later flow on that tuple. No response action may
   rest on the link alone.
 - A flow whose lookup or insert fails (database down) is counted as failed and lost.
+- Unlinked flows are never deduplicated and never alert (counted as suspicious_unlinked).
+- Copies are matched on first_seen within 2 s: a copy whose capture started mid-connection
+  on one interface only is not recognised and stays a second primary.
+- One alert per connection: later suspicious segments of a long connection add no alert.
+  When the ingress copy arrives after the other copy raised the alert, the alert moves to
+  it only if it is suspicious too; a benign ingress copy leaves the alert on the duplicate.
+- Several incidents can match one connection (both endpoints report it); the alert keeps
+  the first one (lowest correlation row id). The rest are reachable through the incidents.
 A failed model bundle stops the process at start-up (no fallback to DummyClassifier).
 
-TODO (V5b): interface dedupe (duplicate_of), section 5.4 network_alerts, SSE.
+TODO (next step): GET /network/alerts, GET /network/flows/{id} and SSE /stream in api.py.
 
 Run:  python -m server.flows --interface ens-lin                 (needs CAP_NET_RAW)
 Test: python -m server.flows --interface ens-lin --pcap file.pcap
@@ -45,12 +61,13 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
 from nexus_ml.features import FEATURE_ORDER, from_nflow
 from nfstream import NFPlugin, NFStreamer
-from sqlalchemy import Engine, and_, func, or_, select
+from sqlalchemy import Connection, Engine, and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from nexus_contracts import FlowRecord, NfLite1, validate_against_schema
@@ -75,6 +92,7 @@ GATEWAY_SERVICE_PORTS = frozenset({8443, 123, 53})  # flow-features.md, scope ex
 PROTOCOLS = {1: "ICMP", 6: "TCP", 17: "UDP"}  # gateway_connections.protocol is text
 STATS_EVERY_SECONDS = 60.0
 RESTART_DELAY_SECONDS = 2.0
+NOTIFY_ALERT = "nexus_alert"  # payload: alert_id (for the SSE step)
 
 
 class PacketSizeBins(NFPlugin):
@@ -246,8 +264,20 @@ def build_record(
     return record
 
 
-def insert_flow(engine: Engine, record: FlowRecord) -> bool:
-    """Insert one flow. Returns False when the flow_id is already stored (replay)."""
+@dataclass(frozen=True)
+class Stored:
+    """What insert_flow did with a new flow."""
+
+    duplicate_of: str | None = None  # primary copy, when this flow is a duplicate
+    took_over: tuple[str, ...] = ()  # copies this flow (ingress) just marked duplicate
+    alert_id: str | None = None  # network alert raised now (new row, NOTIFY sent)
+    suspicious_unlinked: bool = False
+
+
+def insert_flow(engine: Engine, record: FlowRecord) -> Stored | None:
+    """Insert one flow, dedupe it across interfaces and raise its network alert, all in one
+    transaction. Returns None when the flow_id is already stored (replay: nothing else runs).
+    """
     row: dict[str, Any] = {
         "flow_id": record.flow_id,
         "gateway_connection_id": record.gateway_connection_id,
@@ -272,14 +302,138 @@ def insert_flow(engine: Engine, record: FlowRecord) -> bool:
             "ml_predicted_utc": db.parse_utc(record.ml.predicted_at_utc),
             "model_version": record.ml.model_version,
         }
+    gid = record.gateway_connection_id
+    suspicious = (
+        record.scope == "routed"
+        and record.ml is not None
+        and record.ml.label == "suspicious"
+    )
     with engine.begin() as c:
+        if gid is not None:
+            db.lock_connection(c, gid)  # the other interface's process may race us
         inserted = c.execute(
             insert(db.gateway_flows)
             .values(**row)
             .on_conflict_do_nothing(index_elements=["flow_id"])
             .returning(db.gateway_flows.c.flow_id)
         ).scalar_one_or_none()
-    return inserted is not None
+        if inserted is None:
+            return None
+        if gid is None:
+            # Direction and scope unconfirmed (Anas P1): stored, never deduped, no alert.
+            return Stored(suspicious_unlinked=suspicious)
+        primary, took_over = dedupe(c, record, row["first_seen_utc"])
+        alert_id = None
+        if primary is None and suspicious:
+            alert_id = raise_alert(c, record, took_over)
+        return Stored(duplicate_of=primary, took_over=took_over, alert_id=alert_id)
+
+
+def dedupe(
+    c: Connection, record: FlowRecord, first_seen: datetime
+) -> tuple[str | None, tuple[str, ...]]:
+    """02-CORRELATION section 5.5: one connection crossing two internal interfaces is
+    captured twice. Copies = same gateway_connection_id, another interface, first_seen
+    within 2 s (a long connection split by the active timeout gives segments 60 s apart,
+    which are separate flows, not copies). The copy on gateway_connections.ingress_interface
+    (the initiator's side) is the primary; when the gateway originated the connection
+    (ingress unknown), the first stored copy is. Runs under lock_connection.
+
+    Returns (primary flow_id when this flow is a duplicate, else None; copies this flow
+    just took over as the ingress copy)."""
+    gf, gc = db.gateway_flows, db.gateway_connections
+    gid = record.gateway_connection_id
+    ingress = c.execute(
+        select(gc.c.ingress_interface).where(gc.c.gateway_connection_id == gid)
+    ).scalar_one_or_none()
+    copies = c.execute(
+        select(gf.c.flow_id, gf.c.capture_interface, gf.c.duplicate_of)
+        .where(
+            (gf.c.gateway_connection_id == gid)
+            & (gf.c.capture_interface != record.capture_interface)
+            & gf.c.first_seen_utc.between(
+                first_seen - LINK_SLACK, first_seen + LINK_SLACK
+            )
+        )
+        .order_by(
+            func.abs(func.extract("epoch", gf.c.first_seen_utc - first_seen)),
+            gf.c.flow_id,
+        )
+    ).all()
+    if not copies:
+        return None, ()
+    if ingress is not None and record.capture_interface == ingress:
+        ids = tuple(r.flow_id for r in copies)
+        c.execute(
+            update(gf)
+            .where(gf.c.flow_id.in_(ids) | gf.c.duplicate_of.in_(ids))
+            .values(duplicate_of=record.flow_id)
+        )
+        return None, ids
+    on_ingress = [r for r in copies if r.capture_interface == ingress]
+    primaries = on_ingress or [r for r in copies if r.duplicate_of is None]
+    if not primaries:
+        return None, ()
+    primary = primaries[0].flow_id
+    c.execute(
+        update(gf).where(gf.c.flow_id == record.flow_id).values(duplicate_of=primary)
+    )
+    return primary, ()
+
+
+def make_alert_id(gateway_connection_id: str) -> str:
+    """One alert per gateway connection, whatever the number of suspicious segments."""
+    digest = hashlib.sha256(gateway_connection_id.encode()).hexdigest()[:16]
+    return "gw:alert-" + digest
+
+
+def raise_alert(
+    c: Connection, record: FlowRecord, took_over: tuple[str, ...]
+) -> str | None:
+    """02-CORRELATION section 5.4 for a suspicious, routed, linked primary flow. The incident
+    comes from the correlator's decision (incident_correlations matched on this connection),
+    not from a second tuple lookup; when the correlator matches later it fills incident_id
+    (correlator.process_item). Returns the alert_id when a new alert row was inserted.
+    """
+    assert record.ml is not None and record.gateway_connection_id is not None
+    gid = record.gateway_connection_id
+    ic, na = db.incident_correlations, db.network_alerts
+    aid = make_alert_id(gid)
+    incident = c.execute(
+        select(ic.c.incident_id)
+        .where((ic.c.gateway_connection_id == gid) & (ic.c.state == "matched"))
+        .order_by(ic.c.id)
+        .limit(1)
+    ).scalar_one_or_none()
+    new = c.execute(
+        insert(na)
+        .values(
+            alert_id=aid,
+            flow_id=record.flow_id,
+            gateway_connection_id=gid,
+            ml_label=record.ml.label,
+            ml_score=record.ml.score,
+            created_utc=datetime.now(UTC),
+            incident_id=incident,
+        )
+        .on_conflict_do_nothing(index_elements=["alert_id"])
+        .returning(na.c.alert_id)
+    ).scalar_one_or_none()
+    if new is not None:
+        c.execute(select(func.pg_notify(NOTIFY_ALERT, aid)))
+        return aid
+    if took_over:
+        # The other interface's copy raised the alert first; show the ingress copy instead.
+        c.execute(
+            update(na)
+            .where((na.c.alert_id == aid) & na.c.flow_id.in_(took_over))
+            .values(
+                flow_id=record.flow_id,
+                ml_label=record.ml.label,
+                ml_score=record.ml.score,
+            )
+        )
+    return None
 
 
 def process_flows(
@@ -297,13 +451,24 @@ def process_flows(
         stats["seen"] += 1
         try:
             record = build_record(engine, nflow, interface, classifier, s)
-            if not insert_flow(engine, record):
-                stats["duplicate"] += 1
+            result = insert_flow(engine, record)
+            if result is None:
+                stats["duplicate"] += 1  # replay: flow_id already stored
             else:
                 stats["stored"] += 1
                 stats["linked" if record.gateway_connection_id else "unlinked"] += 1
                 if record.ml is not None:
                     stats[record.ml.label] += 1
+                if result.duplicate_of is not None:
+                    stats["deduplicated"] += 1
+                if result.alert_id is not None:
+                    stats["alerts"] += 1
+                if result.suspicious_unlinked:
+                    stats["suspicious_unlinked"] += 1
+                    log.info(
+                        "suspicious flow not linked to a connection: no alert",
+                        extra={"fields": {"flow_id": record.flow_id} | _tag(nflow)},
+                    )
         except ValueError:
             stats["invalid"] += 1
             log.warning(

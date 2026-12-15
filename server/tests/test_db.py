@@ -28,14 +28,22 @@ SESSION_PK = {
     "analysts": ["analyst_id"],
     "analyst_sessions": ["session_hash"],
 }
+# Server-only threat intel tables (R7), not part of §6.
+TI_PK = {
+    "incident_enrichment": ["id"],
+    "ti_enriched": ["endpoint_id", "incident_id", "incident_version"],
+    "ti_state": ["key"],
+}
 
 
 # ---------- no database needed ----------
 def test_all_eleven_tables_exist() -> None:
-    assert set(db.metadata.tables) == set(EXPECTED_PK) | set(SESSION_PK)
+    assert set(db.metadata.tables) == set(EXPECTED_PK) | set(SESSION_PK) | set(TI_PK)
 
 
-@pytest.mark.parametrize("table,pk", sorted({**EXPECTED_PK, **SESSION_PK}.items()))
+@pytest.mark.parametrize(
+    "table,pk", sorted({**EXPECTED_PK, **SESSION_PK, **TI_PK}.items())
+)
 def test_primary_keys(table: str, pk: list[str]) -> None:
     assert [c.name for c in db.metadata.tables[table].primary_key.columns] == pk
 
@@ -160,3 +168,20 @@ def test_incident_document_verbatim_and_cascade(engine) -> None:
             select(func.count()).select_from(db.incident_connections)
         ).scalar_one()
     assert left == 0
+
+
+@requires_db
+def test_create_all_adds_late_indexes_to_an_existing_database(engine) -> None:
+    """A lab database created before R6 V5c gets the new indexes from init-db."""
+    with engine.begin() as conn:
+        for name in db.LATE_INDEXES:
+            conn.exec_driver_sql(f"DROP INDEX {name}")
+    db.create_all(engine)
+    db.create_all(engine)
+    with engine.connect() as conn:
+        names = set(
+            conn.exec_driver_sql(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()"
+            ).scalars()
+        )
+    assert set(db.LATE_INDEXES) <= names

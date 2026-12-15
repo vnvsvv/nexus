@@ -94,3 +94,6 @@ jobs:
           if not cases or skipped:
               sys.exit("server tests did not all run")
           PY
+      - run: pip install -e ./endpoint-core
+      - name: Endpoint against the real server (T11, T12, T14)
+        run: pytest -q endpoint-core/tests/test_server_a5.py -rs

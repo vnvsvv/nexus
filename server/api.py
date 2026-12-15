@@ -6,8 +6,16 @@ POST /endpoints/{endpoint_id}/heartbeat, GET /incidents/{incident_id}
 R3c: browser sessions for the dashboard (server/auth.py): /auth/login, /auth/logout,
 /auth/session, cookie authentication on /api/v1 as an alternative to the dashboard
 bearer token, CSRF + Origin checks, roles, security headers, optional /ui static files.
-TODO (R3b): commands, response, /endpoints, /network/*, /ti/hashes,
-/stream (SSE), /stats, /export/correlations, /health.
+R6 V5c: GET /network/alerts, GET /network/flows/{flow_id}, GET /stream (SSE:
+incident.created, incident.updated, network_alert.created).
+R7: GET /ti/hashes (hash list for NX-ANY-001, ETag/If-None-Match), the real
+ti_hashes_version in the heartbeat answer, and server.enrichment in the incident view
+(rows written by nexus-ti, server/ti.py).
+R8a: POST /response/commands (responder; server sets requested_by, created_utc,
+command_id, status and the analyst_id audit column; policy in server/response.py) and
+GET /response/commands (history).
+TODO (R3b): /endpoints, /network/connections, /stats,
+/export/correlations, /health; SSE endpoint.heartbeat and response.updated (R8).
 
 Boundaries (see server/README.md, "Processes"):
 - Runs with NO Linux capabilities. It never calls nft, conntrack or packet capture.
@@ -19,7 +27,8 @@ Boundaries (see server/README.md, "Processes"):
 Run: uvicorn --factory server.api:create_app (needs NEXUS_DB_URL; see server/README.md
 for HTTPS and the session settings).
 Route handlers are plain `def`: FastAPI runs them in its I/O thread pool, which is only
-used for the blocking database calls.
+used for the blocking database calls. The one exception is /stream, which is async and waits
+on its own psycopg LISTEN connection.
 """
 
 from __future__ import annotations
@@ -28,20 +37,37 @@ import hashlib
 import hmac
 import json
 import logging
+import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
+import psycopg
 from fastapi import Body, Depends, FastAPI, Header, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import Engine, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from starlette.background import BackgroundTask
 
-from nexus_contracts import Heartbeat, Incident, validate_against_schema
-from server import auth, db
+from nexus_contracts import (
+    Heartbeat,
+    Incident,
+    ResponseCommand,
+    validate_against_schema,
+)
+from server import auth, db, response, ti
 from server.config import Settings, load_settings
 from server.payload import check_document, check_incident
 
@@ -49,7 +75,7 @@ log = logging.getLogger("nexus.api")
 
 PREFIX = "/api/v1"
 NOTIFY_INCIDENT = "nexus_incident"
-TI_HASHES_VERSION_NONE = "none"  # TODO (R7): real version of the /ti/hashes list
+TI_HASHES_BATCH = 5000
 
 
 JsonBody = Annotated[Any, Body()]
@@ -412,12 +438,46 @@ def create_app(
                     dry_run=hb.dry_run,
                 )
             )
+            version = _ti_version(conn)
         # TODO (R3b): emit SSE endpoint.heartbeat
         return {
             "server_time_utc": db.iso_utc(now),
-            "ti_hashes_version": TI_HASHES_VERSION_NONE,
+            "ti_hashes_version": version,
             "config_hints": {},
         }
+
+    @app.get(f"{PREFIX}/ti/hashes")
+    def ti_hashes(
+        principal: Auth,
+        if_none_match: Annotated[str, Header()] = "",
+    ) -> Response:
+        """Newline-separated lowercase sha256 for NX-ANY-001 (MalwareBazaar + lab).
+        Endpoint agents and dashboard readers may fetch it."""
+        if principal.kind != "endpoint":
+            require_reader(principal)
+        # Version and body come from one REPEATABLE READ snapshot, so a feed load that
+        # commits meanwhile cannot put a newer body under the older ETag.
+        conn = engine.connect().execution_options(
+            isolation_level="REPEATABLE READ", postgresql_readonly=True
+        )
+        try:
+            conn.begin()
+            etag = f'"{_ti_version(conn)}"'
+        except Exception:
+            conn.close()
+            raise
+        headers = {"ETag": etag, "Cache-Control": "no-cache"}
+        if _etag_matches(if_none_match, etag):
+            conn.close()
+            return Response(status_code=304, headers=headers)
+        # The background task closes the snapshot connection even if the body is never
+        # iterated (closing twice is harmless).
+        return StreamingResponse(
+            _iter_hashes(conn),
+            media_type="text/plain; charset=utf-8",
+            headers=headers,
+            background=BackgroundTask(conn.close),
+        )
 
     @app.get(f"{PREFIX}/incidents")
     def list_incidents(
@@ -471,7 +531,213 @@ def create_app(
             raise ApiError(404, "incident not found")
         return JSONResponse(content=view)
 
+    @app.post(f"{PREFIX}/response/commands", status_code=201)
+    def create_command(body: JsonBody, principal: Auth) -> JSONResponse:
+        """Manual response command (R8a). Stored as queued + NOTIFY; never executed here."""
+        require_responder(principal)
+        cmd: ResponseCommand = _validate("response_command", ResponseCommand, body)
+        errors = check_document(body)  # NUL, id length, timestamps -> 400, not 500
+        if errors:
+            raise ApiError(400, "payload rejected", errors[:20])
+        out = _create_command(engine, settings.response, principal, cmd)
+        return JSONResponse(status_code=201, content=out)
+
+    @app.get(f"{PREFIX}/response/commands")
+    def list_commands(
+        principal: Auth, limit: Annotated[int, Query(ge=1, le=500)] = 100
+    ) -> list[dict[str, Any]]:
+        require_reader(principal)
+        rc = db.response_commands
+        with engine.connect() as conn:
+            history = response_history(
+                conn,
+                None,
+                [rc.c.created_utc.desc(), rc.c.command_id.desc()],
+                limit,
+            )
+        # openapi: result is a ResponseResult object, so leave it out until one exists.
+        return [
+            h if h["result"] is not None else {"command": h["command"]} for h in history
+        ]
+
+    # ---------- network (R6 V5c) ----------
+    @app.get(f"{PREFIX}/network/alerts")
+    def list_network_alerts(
+        principal: Auth,
+        linked: bool | None = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ) -> JSONResponse:
+        require_reader(principal)
+        na, gf = db.network_alerts, db.gateway_flows
+        query = (
+            select(na, *[c.label(f"flow__{c.name}") for c in gf.c])
+            .select_from(na.outerjoin(gf, gf.c.flow_id == na.c.flow_id))
+            .order_by(na.c.created_utc.desc().nulls_last(), na.c.alert_id)
+            .limit(limit)
+        )
+        if linked is not None:
+            query = query.where(
+                na.c.incident_id.is_not(None) if linked else na.c.incident_id.is_(None)
+            )
+        with engine.connect() as conn:
+            rows = conn.execute(query).all()
+        return JSONResponse(content=[_network_alert(r) for r in rows])
+
+    @app.get(f"{PREFIX}/network/flows/{{flow_id}}")
+    def get_flow(flow_id: str, principal: Auth) -> JSONResponse:
+        require_reader(principal)
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(db.gateway_flows).where(db.gateway_flows.c.flow_id == flow_id)
+            ).first()
+        if row is None:
+            raise ApiError(404, "flow not found")
+        return JSONResponse(content=_flow(row))
+
+    # ---------- server-sent events (R6 V5c) ----------
+    app.state.open_streams = 0
+
+    @app.get(f"{PREFIX}/stream")
+    async def stream(request: Request, principal: Auth) -> Response:
+        require_reader(principal)
+        if app.state.open_streams >= SSE_MAX_STREAMS:
+            raise ApiError(503, "too many open streams")
+        app.state.open_streams += 1
+        listener = None
+        try:
+            listener = await psycopg.AsyncConnection.connect(
+                _libpq_url(engine), autocommit=True
+            )
+            for channel in SSE_CHANNELS:
+                await listener.execute(f"LISTEN {channel}")
+        except BaseException:
+            app.state.open_streams -= 1
+            if listener is not None:
+                await listener.close()
+            raise
+        cookie = (
+            request.cookies.get(auth.COOKIE_NAME)
+            if principal.kind == "analyst"
+            else None
+        )
+        log.info("stream opened", extra={"fields": {"principal": principal.kind}})
+        return StreamingResponse(
+            _events(request, listener, engine, app, cookie),
+            media_type="text/event-stream",
+            headers={"x-accel-buffering": "no"},
+        )
+
     return app
+
+
+# Server-sent events. One LISTEN connection per open stream: the lab has a handful of
+# dashboards, so a broker or a shared fan-out is not needed (AGENTS.md: simplest working).
+NOTIFY_ALERT = "nexus_alert"  # flows.NOTIFY_ALERT: payload alert_id
+NOTIFY_EVENT = "nexus_event"  # ti.NOTIFY_EVENT: payload {type, id, payload_summary}
+SSE_CHANNELS = (NOTIFY_INCIDENT, NOTIFY_ALERT, NOTIFY_EVENT)
+# Accepted from nexus_event: incident.updated (nexus-ti, R7) and response.updated
+# (nexus-api command routes and the nexus-response worker, R8).
+SSE_FORWARDED_TYPES = frozenset({"incident.updated", "response.updated"})
+SSE_MAX_STREAMS = 10
+SSE_KEEPALIVE_SECONDS = 15.0
+
+
+def _libpq_url(engine: Engine) -> str:
+    return engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+
+
+async def _events(
+    request: Request,
+    listener: Any,
+    engine: Engine,
+    app: FastAPI,
+    cookie: str | None,
+) -> AsyncIterator[str]:
+    """text/event-stream body: one event per NOTIFY, a comment line as keep-alive.
+    data is JSON {type, id, payload_summary} (openapi /stream). A stream opened with a
+    session cookie ends once that session is no longer valid (logout, revoke, disable,
+    expiry or idle timeout): it is re-checked every keep-alive period, without refreshing
+    last_seen_utc."""
+    try:
+        yield ": connected\n\n"
+        while not await request.is_disconnected():
+            if cookie is not None and not await run_in_threadpool(
+                _session_alive, engine, request.app.state.settings, cookie
+            ):
+                yield ": session ended\n\n"
+                return
+            quiet = True
+            # notifies() yields each NOTIFY as it arrives and ends after the timeout.
+            async for n in listener.notifies(timeout=SSE_KEEPALIVE_SECONDS):
+                quiet = False
+                event = await run_in_threadpool(_event, engine, n.channel, n.payload)
+                if event is not None:
+                    yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+            if quiet:
+                yield ": keep-alive\n\n"
+    finally:
+        app.state.open_streams -= 1
+        await listener.close()
+
+
+def _session_alive(engine: Engine, settings: Settings, cookie: str) -> bool:
+    idle = timedelta(minutes=settings.session_idle_minutes)
+    with engine.connect() as conn:
+        return auth.lookup_session(conn, cookie, _now(), idle, touch=False) is not None
+
+
+def _event(engine: Engine, channel: str, payload: str) -> dict[str, Any] | None:
+    """Event for one NOTIFY, or None when its row is gone or the payload is not ours."""
+    if channel == NOTIFY_EVENT:
+        try:
+            p = json.loads(payload)
+        except ValueError:
+            return None
+        if (
+            not isinstance(p, dict)
+            or p.get("type") not in SSE_FORWARDED_TYPES
+            or not isinstance(p.get("id"), str)
+            or not isinstance(p.get("payload_summary"), dict)
+        ):
+            return None
+        return {
+            "type": p["type"],
+            "id": p["id"],
+            "payload_summary": p["payload_summary"],
+        }
+    if channel == NOTIFY_INCIDENT:
+        try:
+            p = json.loads(payload)
+            version = int(p["incident_version"])
+            incident_id, endpoint_id = str(p["incident_id"]), str(p["endpoint_id"])
+        except (ValueError, KeyError, TypeError):
+            return None
+        return {
+            "type": "incident.created" if version == 1 else "incident.updated",
+            "id": incident_id,
+            "payload_summary": {
+                "endpoint_id": endpoint_id,
+                "incident_version": version,
+            },
+        }
+    if channel != NOTIFY_ALERT:
+        return None
+    na = db.network_alerts
+    with engine.connect() as conn:
+        row = conn.execute(select(na).where(na.c.alert_id == payload)).first()
+    if row is None:
+        return None
+    return {
+        "type": "network_alert.created",
+        "id": row.alert_id,
+        "payload_summary": _clean(
+            {
+                "gateway_connection_id": row.gateway_connection_id,
+                "ml_score": row.ml_score,
+                "incident_id": row.incident_id,
+            }
+        ),
+    }
 
 
 def _mount_dashboard(app: FastAPI, dist: str | None) -> None:
@@ -570,6 +836,218 @@ def _store_incident(engine: Engine, document: dict[str, Any], inc: Incident) -> 
     return "stored"
 
 
+def _create_command(
+    engine: Engine,
+    cfg: response.ResponseSettings,
+    principal: Principal,
+    cmd: ResponseCommand,
+) -> dict[str, Any]:
+    """Check, store (status queued) and NOTIFY one manual command. Returns the stored
+    ResponseCommand. The client's command_id, requested_by, created_utc and status are
+    ignored: the server sets them (Anas, R8 requirement)."""
+    who = requested_by(principal)
+    analyst_id = principal.session.analyst_id if principal.session else None
+    now = _now()
+    with engine.begin() as conn:
+        # Deploy check: an analyst account named like the shared token would make its
+        # requested_by indistinguishable from the token's. Checked on every request, so
+        # an account created after start-up also blocks the route.
+        if response.dashboard_token_accounts(conn):
+            log.error(
+                "response disabled: an analyst account is named dashboard-token",
+                extra={"fields": {"check": "python -m server.manage check-response"}},
+            )
+            raise ApiError(503, "response commands disabled: deploy check failed")
+        try:
+            params = response.prepare(conn, cmd, cfg)
+            response.lock(conn)
+            if response.recent_by(conn, who, now - timedelta(minutes=1)) >= (
+                cfg.rate_per_minute
+            ):
+                raise response.PolicyError("rate limit: too many commands", 429)
+            dry_run = cmd.dry_run or cfg.force_dry_run
+            if principal.kind == "dashboard" and not dry_run:
+                # The shared token names no person: live actions need a session.
+                raise response.PolicyError(
+                    "the dashboard token may only create dry runs", 403
+                )
+            if (
+                cmd.action in response.BLOCK_ACTIONS
+                and not dry_run
+                and response.active_blocks(conn, now) >= cfg.max_active_blocks
+            ):
+                raise response.PolicyError("too many active blocks", 429)
+        except response.PolicyError as exc:
+            log.info(
+                "response command rejected",
+                extra={
+                    "fields": {
+                        "action": cmd.action,
+                        "requested_by": who,
+                        "reason": exc.reason,
+                    }
+                },
+            )
+            raise ApiError(
+                exc.status, "response command rejected", [exc.reason]
+            ) from None
+        stored = ResponseCommand.model_validate(
+            {
+                "command_id": f"cmd-{uuid.uuid4().hex}",
+                "target_kind": cmd.target_kind,
+                "endpoint_id": cmd.endpoint_id,
+                "incident_id": cmd.incident_id,
+                "action": cmd.action,
+                "params": params,
+                "requested_by": who,
+                "created_utc": db.iso_utc(now),
+                "dry_run": dry_run,
+                "status": "queued",
+            }
+        )
+        conn.execute(
+            db.response_commands.insert().values(
+                command_id=stored.command_id,
+                target_kind=stored.target_kind,
+                endpoint_id=stored.endpoint_id,
+                incident_id=stored.incident_id,
+                action=stored.action,
+                params=params,
+                requested_by=who,
+                created_utc=now,
+                status="queued",
+                dry_run=dry_run,
+                analyst_id=analyst_id,
+            )
+        )
+        conn.execute(
+            select(func.pg_notify(response.NOTIFY_RESPONSE, stored.command_id))
+        )
+    log.info(
+        "response command queued",
+        extra={
+            "fields": {
+                "command_id": stored.command_id,
+                "action": stored.action,
+                "requested_by": who,
+                "analyst_id": analyst_id,
+                "dry_run": dry_run,
+            }
+        },
+    )
+    return stored.model_dump(exclude_none=True)
+
+
+def response_history(
+    conn: Any, where: Any, order_by: list[Any], limit: int | None = None
+) -> list[dict[str, Any]]:
+    """[{command, result|None}] from response_commands + response_results."""
+    rc, rr = db.response_commands, db.response_results
+    stmt = (
+        select(
+            rc,
+            rr.c.executed_utc,
+            rr.c.status.label("result_status"),
+            rr.c.detail,
+            rr.c.executor,
+        )
+        .outerjoin(rr, rr.c.command_id == rc.c.command_id)
+        .order_by(*order_by)
+    )
+    if where is not None:
+        stmt = stmt.where(where)
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    history = []
+    for r in conn.execute(stmt).all():
+        command = _clean(
+            {
+                "command_id": r.command_id,
+                "target_kind": r.target_kind,
+                "endpoint_id": r.endpoint_id,
+                "incident_id": r.incident_id,
+                "action": r.action,
+                "params": r.params,
+                "requested_by": r.requested_by,
+                "created_utc": _ts(r.created_utc),
+                "dry_run": r.dry_run,
+                "status": r.status,
+            }
+        )
+        result = None
+        if r.executor is not None:
+            result = {
+                "command_id": r.command_id,
+                "executed_utc": _ts(r.executed_utc),
+                "status": r.result_status,
+                "executor": r.executor,
+                "detail": r.detail or {},
+            }
+        history.append({"command": command, "result": result})
+    return history
+
+
+def _ti_version(conn: Any) -> str:
+    return ti.hashlist_version(conn)
+
+
+def _etag_matches(header: str, etag: str) -> bool:
+    """If-None-Match: '*', or a list of (possibly weak) ETags."""
+    tags = [t.strip() for t in header.split(",") if t.strip()]
+    return "*" in tags or any(t.removeprefix("W/") == etag for t in tags)
+
+
+def _iter_hashes(conn: Any) -> Any:
+    """Stream the list from a server-side cursor in the caller's snapshot: constant
+    memory even for the full MalwareBazaar export. Closes the connection at the end
+    or when the client goes away."""
+    t = db.ti_indicators
+    try:
+        result = conn.execute(
+            select(t.c.value)
+            .where(t.c.type == "sha256")
+            .order_by(t.c.value)
+            .execution_options(yield_per=TI_HASHES_BATCH)
+        )
+        for part in result.scalars().partitions():
+            yield "".join(f"{v}\n" for v in part)
+    finally:
+        conn.close()
+
+
+def _enrichment(conn: Any, inc: Any) -> list[dict[str, Any]]:
+    """server.enrichment of the current version, most important verdict first."""
+    e = db.incident_enrichment
+    rows = conn.execute(
+        select(e).where(
+            (e.c.endpoint_id == inc.endpoint_id)
+            & (e.c.incident_id == inc.incident_id)
+            & (e.c.incident_version == inc.incident_version)
+        )
+    ).all()
+    rows = sorted(
+        rows,
+        key=lambda r: (
+            ti.VERDICT_ORDER.get(r.verdict, 9),
+            ti.TYPE_ORDER.get(r.indicator_type, 9),
+            r.value,
+            r.source,
+        ),
+    )
+    return [
+        {
+            "indicator_type": r.indicator_type,
+            "value": r.value,
+            "source": r.source,
+            "verdict": r.verdict,
+            "tags": list(r.tags or []),
+            "detail": r.detail or {},
+            "fetched_utc": _ts(r.fetched_utc),
+        }
+        for r in rows
+    ]
+
+
 def _clean(d: dict[str, Any]) -> dict[str, Any]:
     """exclude_none for rows read back from the database."""
     return {k: v for k, v in d.items() if v is not None}
@@ -606,6 +1084,21 @@ def _gateway_connection(row: Any, flow_ids: list[str]) -> dict[str, Any]:
             "flow_ids": flow_ids,
         }
     )
+
+
+def _network_alert(row: Any) -> dict[str, Any]:
+    """NetworkAlert (openapi) from a network_alerts row joined with its flow."""
+    out = {
+        "alert_id": row.alert_id,
+        "gateway_connection_id": row.gateway_connection_id,
+        "created_utc": _ts(row.created_utc),
+        "incident_id": row.incident_id,  # null is allowed and meaningful (not linked)
+    }
+    out = {k: v for k, v in out.items() if v is not None or k == "incident_id"}
+    if row.flow__flow_id is not None:
+        fields = {c.name: getattr(row, f"flow__{c.name}") for c in db.gateway_flows.c}
+        out["flow"] = _flow(SimpleNamespace(**fields))
+    return out
 
 
 def _flow(row: Any) -> dict[str, Any]:
@@ -791,44 +1284,10 @@ def assemble_view(conn: Any, incident_id: str) -> dict[str, Any] | None:
             }
         )
 
-    rc, rr = db.response_commands, db.response_results
-    history = []
-    for r in conn.execute(
-        select(
-            rc,
-            rr.c.executed_utc,
-            rr.c.status.label("result_status"),
-            rr.c.detail,
-            rr.c.executor,
-        )
-        .outerjoin(rr, rr.c.command_id == rc.c.command_id)
-        .where(rc.c.incident_id == incident_id)
-        .order_by(rc.c.created_utc, rc.c.command_id)
-    ).all():
-        command = _clean(
-            {
-                "command_id": r.command_id,
-                "target_kind": r.target_kind,
-                "endpoint_id": r.endpoint_id,
-                "incident_id": r.incident_id,
-                "action": r.action,
-                "params": r.params,
-                "requested_by": r.requested_by,
-                "created_utc": _ts(r.created_utc),
-                "dry_run": r.dry_run,
-                "status": r.status,
-            }
-        )
-        result = None
-        if r.executor is not None:
-            result = {
-                "command_id": r.command_id,
-                "executed_utc": _ts(r.executed_utc),
-                "status": r.result_status,
-                "executor": r.executor,
-                "detail": r.detail or {},
-            }
-        history.append({"command": command, "result": result})
+    rc = db.response_commands
+    history = response_history(
+        conn, rc.c.incident_id == incident_id, [rc.c.created_utc, rc.c.command_id]
+    )
 
     alert_ids = list(
         conn.execute(
@@ -845,7 +1304,7 @@ def assemble_view(conn: Any, incident_id: str) -> dict[str, Any] | None:
         {
             "correlations": correlations,
             "network_evidence": network_evidence,
-            "enrichment": [],  # TODO (R7): no section 6 table links enrichment to an incident yet
+            "enrichment": _enrichment(conn, inc),
             "response_history": history,
             "network_alert_ids": alert_ids,
         }

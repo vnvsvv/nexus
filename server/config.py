@@ -13,6 +13,8 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from server.response import ResponseSettings
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -29,6 +31,8 @@ class Settings:
     pending_retry_s: float = 600.0  # W
     # endpoint_id -> IPs from NEXUS_ENDPOINT_IPS; used with endpoints.ip_addresses
     endpoint_ips: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # R8 response policy (NEXUS_RESPONSE_*, NEXUS_GATEWAY_IPS)
+    response: ResponseSettings = field(default_factory=ResponseSettings)
 
 
 def _int_env(name: str, default: int) -> int:
@@ -63,6 +67,7 @@ def load_settings() -> Settings:
         match_tolerance_s=float(os.environ.get("MATCH_TOLERANCE_SECONDS", "5.0")),
         pending_retry_s=float(os.environ.get("PENDING_RETRY_SECONDS", "600")),
         endpoint_ips=parse_endpoint_ips(os.environ.get("NEXUS_ENDPOINT_IPS", "")),
+        response=ResponseSettings.from_env(),
     )
 
 

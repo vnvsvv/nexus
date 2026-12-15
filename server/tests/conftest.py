@@ -71,3 +71,6 @@ def engine(pg_engine: Engine) -> Iterator[Engine]:
     db.create_all(pg_engine)
     yield pg_engine
     db.metadata.drop_all(pg_engine)
+    # Some tests put a pooled connection in autocommit mode to LISTEN; never hand that
+    # connection to the next test (server-side cursors need a transaction).
+    pg_engine.dispose()
