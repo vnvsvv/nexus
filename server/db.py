@@ -332,6 +332,9 @@ response_commands = Table(
     Column("status", Text),
     Column("dry_run", Boolean, nullable=False, server_default=text("true")),
     Column("incident_id", Text, nullable=True),  # ADD: ResponseCommand
+    # Server-only audit column (R8): the analyst behind a manual command. Null for the
+    # shared dashboard token. requested_by keeps the contract's 'user:<name>' text.
+    Column("analyst_id", BigInteger, ForeignKey("analysts.analyst_id"), nullable=True),
 )
 
 response_results = Table(
@@ -398,6 +401,9 @@ _UPGRADES = (
     "ALTER TABLE ti_indicators ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ",
     "CREATE INDEX IF NOT EXISTS ix_ti_indicators_source_seen"
     " ON ti_indicators (source, last_seen)",
+    # R8: audit column on response_commands (analysts is created before this runs).
+    "ALTER TABLE response_commands ADD COLUMN IF NOT EXISTS analyst_id BIGINT"
+    " REFERENCES analysts (analyst_id)",
 )
 
 
