@@ -165,6 +165,11 @@ Then open `https://nexus-server:8443/ui/`. `/ui` serves `NEXUS_DASHBOARD_DIST` w
 - Deploy check (Anas): if `SELECT analyst_id, username FROM analysts WHERE username='dashboard-token'` returns a row, the route answers 503. Check it with `python -m server.manage check-response` (exit 1 on a row; also prints the policy).
 - `GET /api/v1/response/commands?limit=100` (any reader): `[{command, result}]`, newest first; `result` is left out until one exists.
 
+Agent side (R8b, endpoint token only):
+- `GET /api/v1/endpoints/{id}/commands`: that endpoint's `queued` commands (oldest first, at most 50) become `delivered` and are returned. Commands older than `NEXUS_COMMAND_TTL_SECONDS` (300) are never delivered (the R8c sweep will mark them `expired`). `FOR UPDATE SKIP LOCKED`, so overlapping polls never get the same command.
+- `POST /api/v1/commands/{id}/result`: a contract `ResponseResult`; `command_id` must match the URL and `executor` must be the caller's endpoint_id (else 400). Unknown or another endpoint's command = 404. The first result is stored and the command becomes `completed`; the same result again = 200 `duplicate`; a different one = 409; a command not yet delivered (or expired) = 409.
+- Both send `NOTIFY nexus_event` `{type: "response.updated", id: command_id, payload_summary}` for the SSE stream.
+
 **Existing database created before R8:** run `python -m server.manage init-db` once before restarting `nexus-api`; it adds `response_commands.analyst_id` (`ADD COLUMN IF NOT EXISTS`, safe to repeat). Rollback: `ALTER TABLE response_commands DROP COLUMN analyst_id;`
 
 ### With the dashboard (development)

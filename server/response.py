@@ -27,6 +27,7 @@ executor="gateway". Runs as its own user with only CAP_NET_ADMIN.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Any
@@ -37,6 +38,7 @@ from nexus_contracts import ResponseCommand
 from server import db
 
 NOTIFY_RESPONSE = "nexus_response"  # payload: command_id; LISTENed by nexus-response
+NOTIFY_EVENT = "nexus_event"  # SSE bus (ti.NOTIFY_EVENT): {type, id, payload_summary}
 DASHBOARD_TOKEN_USER = "dashboard-token"  # reserved username (R3c follow-up, PR #29)
 
 ENDPOINT_ACTIONS = frozenset({"terminate_process"})
@@ -120,6 +122,7 @@ class ResponseSettings:
     default_timeout_s: int = 600
     max_active_blocks: int = 20
     rate_per_minute: int = 10
+    command_ttl_s: int = 300  # endpoint commands not polled by then are not delivered
 
     @classmethod
     def from_env(cls, env: Any = None) -> ResponseSettings:
@@ -149,6 +152,7 @@ class ResponseSettings:
                 e, "NEXUS_RESPONSE_MAX_ACTIVE_BLOCKS", 20, 1, 10000
             ),
             rate_per_minute=_int_env(e, "NEXUS_RESPONSE_RATE_PER_MIN", 10, 1, 10000),
+            command_ttl_s=_int_env(e, "NEXUS_COMMAND_TTL_SECONDS", 300, 10, 86400),
         )
 
 
@@ -356,6 +360,12 @@ def recent_by(conn: Connection, requested_by: str, since: Any) -> int:
             rc.c.requested_by == requested_by, rc.c.created_utc > since
         )
     ).scalar_one()
+
+
+def notify_updated(conn: Connection, command_id: str, summary: dict[str, Any]) -> None:
+    """SSE event response.updated for the dashboard (forwarded once #37 lists it)."""
+    payload = {"type": "response.updated", "id": command_id, "payload_summary": summary}
+    conn.execute(select(func.pg_notify(NOTIFY_EVENT, json.dumps(payload))))
 
 
 def dashboard_token_accounts(conn: Connection) -> list[tuple[int, str]]:
