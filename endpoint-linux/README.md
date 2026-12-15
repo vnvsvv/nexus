@@ -212,6 +212,7 @@ Reason codes (each one makes the evidence set INCOMPLETE):
 | `INTERRUPTED` | Ctrl-C or SIGTERM stopped the input; the end steps still ran. |
 | `HARNESS_ERROR` | An unexpected error stopped the input loop (only its type is recorded). |
 | `BUILDER_ERROR` | The incident builder refused an event; input stopped there. |
+| `EMPTY_INPUT` | The run read the whole input and processed no event (an empty file, only blank lines, or no line that was a valid event). Nothing is invented: `run.json` records `events_processed: 0`, and the status and end steps still ran. Not given when the loop stopped early, which has its own reason above. |
 | `END_STEP_FAILED:<step>` | An end step raised: `final_publish`, `incidents_retained`, `export`, `writer_close`, `store_stats`, `store_close`, `combine` or `records_cross_check`. |
 | `RECORD_FILE_INCOMPLETE` | The record writer's summary shows lost, pending or unwritten records (for example R was too small), or a record line cannot be read, or `records.jsonl` re-read after the writer closed is not what the writer wrote: it must have exactly one summary line, as its last line, equal to the writer's summary, and as many other lines as that summary counts records. |
 | `RECORD_VERSION_NOT_EXPORTED` | A record names an incident version that is not in the export. |
