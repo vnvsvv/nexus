@@ -26,7 +26,9 @@ working agent or a complete detection pipeline**.
   ([Durable publication](#durable-publication-and-delivery-a5-1)). Library blocks only; not exported from the package.
 * A5-2, `config.py`, `clock.py`, `telemetry.py`, `runtime.py` and the heartbeat in `transport.py`: environment configuration,
   verified HTTPS, heartbeat with clock offset, store telemetry and the runtime **interface**
-  ([Configuration, heartbeat and telemetry](#configuration-heartbeat-and-telemetry-a5-2)). **No agent loop (A8).**
+  ([Configuration, heartbeat and telemetry](#configuration-heartbeat-and-telemetry-a5-2)).
+* A8, `agent.py`: the agent runtime that wires a sensor adapter to all of the above ([Agent runtime](#agent-runtime-a8)).
+  Tested offline with a stand-in adapter only; not exported from the package.
 
 **Implemented, with limitations that matter**
 * Threshold rules with `scope: lineage(N)` are disabled at startup (fail closed): the scope has no agreed meaning.
@@ -37,9 +39,9 @@ working agent or a complete detection pipeline**.
   [rule loader](#known-limitations-and-open-questions-a2) and the [engine](#known-limitations-of-the-engine).
 
 **Not implemented**
-* Later context enrichment of an incident from non-detection events (A4b-C), response gate (A6), the agent loop that
-  implements the runtime interface and discovers host addresses (A8) and replay (A9). See
-  `docs/01-ARCHITECTURE.md` section 2.2 and `docs/06-SIX-WEEK-PLAN.md`.
+* Later context enrichment of an incident from non-detection events (A4b-C), response gate and command polling (A6),
+  the threat-intelligence hash list and replay (A9). See `docs/01-ARCHITECTURE.md` section 2.2 and
+  `docs/06-SIX-WEEK-PLAN.md`.
 * **Live integration is not proven.** No test feeds a real Linux or Windows sensor's output to the engine.
 
 ## Detection coverage today
@@ -58,9 +60,9 @@ working agent or a complete detection pipeline**.
 
 * Of the shipped rules that apply to each OS, **Linux evaluates 4 of 4** and **Windows 4 of 4**.
 * `NX-ANY-001` needs the boolean `attributes.ti_hash_hit: true` on a `process_start`, set before `graph.apply`.
-  Nothing in this repository populates it yet (the agent, A8, is meant to).
+  Nothing in this repository populates it yet: the agent runtime does not fetch the hash list, so this rule never fires.
 * **Linux:** `NX-LIN-001` and `NX-LIN-003` now detect on synthetic events and on the `NX-LIN-001` fixture, but **automated
-  Linux detection is still not operational end to end**: nothing connects the Linux adapter to the engine, and no
+  Linux detection is still not proven end to end**: `endpoint-linux/` does not start the agent runtime yet, and no
   test runs real Tetragon output through it. The same holds for Windows: there is no Windows adapter yet.
 * A rule that uses `regex` is disabled (and `strict=True` refuses to start) unless an approved, time-bounded backend
   is passed. `RegexBackend` is only the interface: **no implementation exists**. No shipped rule uses `regex`.
@@ -110,9 +112,8 @@ counts are a snapshot of that run; for later commits, see the checks on the comm
 Delivery and the heartbeat can be run against `tools/mock_server.py`
 ([Durable publication](#durable-publication-and-delivery-a5-1),
 [A5-2](#configuration-heartbeat-and-telemetry-a5-2); set `NEXUS_ALLOW_INSECURE_HTTP=1` for its `http://` URL); the tests
-do delivery in-process. There is still no agent
-loop (A8) that connects an adapter to the engine, the builder, the publisher and the deliverer, so **there is no lab run
-of the whole chain**. The adapter in `endpoint-linux/` runs on its own and does not call the rule engine.
+do delivery in-process. The [agent runtime](#agent-runtime-a8) connects an adapter to the engine, the builder, the
+publisher and the deliverer, but **there is no lab run of the whole chain**: `endpoint-linux/` does not start it yet.
 
 ## Process graph (`nexus_endpoint_core.graph`)
 ```python
@@ -715,8 +716,7 @@ began loses that call's results, and a retry may not recover them. Recovery is l
 * The sequence engine has been tested with synthetic events and the two repository fixtures, not with a live sensor.
 * Single-threaded.
 * Deduplication and suppression are bounded, in-memory and best effort; neither survives a restart.
-* Incidents only from fresh matches (A4a); no persistence, transport or response, and no agent loop that connects
-  it to an adapter.
+* The engine itself persists, sends and responds to nothing; incidents come only from fresh matches (A4a).
 * No result field reports `parent_unresolved`; it is read from the graph node, which holds only the first reason, no
   event id, and loses it when the node is removed or on restart
   ([unresolved ancestry](#unresolved-ancestry-requirement-for-a4)).
@@ -1201,7 +1201,7 @@ pytest endpoint-core/tests/test_store_a5.py endpoint-core/tests/test_publisher_a
   `Deliverer(store, httpx.Client(), "http://127.0.0.1:8000/api/v1", "devtoken")`.
 * Not covered: physical file-size guarantees, real network faults, live sensors, Windows file-lock behaviour
   beyond what runs on the developer's host. **CI runs on Linux only, so the Windows `msvcrt` lock path is not exercised by CI**
-  (it has run only on the developer's Windows host), and the Linux `flock` path has run only in CI. The agent loop that wires these blocks to an adapter is A8.
+  (it has run only on the developer's Windows host), and the Linux `flock` path has run only in CI. The agent loop that wires these blocks to an adapter is [A8](#agent-runtime-a8).
 
 ## Configuration, heartbeat and telemetry (A5-2)
 `config.py` (`load_config`, `AgentConfig`, `open_store`), `transport.py` (`build_client`, `HeartbeatSender`), `clock.py`
@@ -1212,7 +1212,8 @@ the blocks are built). **Nothing here has run against a live server or sensor; n
 loads no file. A missing or malformed value, or an unknown `NEXUS_STORE_*` name, raises `ConfigError`, which names the
 variable and never quotes its value. The token variable is `NEXUS_ENDPOINT_TOKEN_FILE` (preferred) or
 `NEXUS_ENDPOINT_TOKEN`. These names and `NEXUS_CA_BUNDLE` are **the standard for both endpoint agents**. `endpoint-linux/`
-still uses `NEXUS_TOKEN` and `NEXUS_CA_FILE`, which are **not read** here, and moves to the standard names with A8.
+still uses `NEXUS_TOKEN` and `NEXUS_CA_FILE`, which are **not read** here, and moves to the standard names when it
+starts the agent runtime.
 On POSIX a token file that group or others can access is **refused**: it must be owned by the agent's user, mode 600 or
 400. On Windows nothing is checked, so protect it with the ACL.
 
@@ -1272,3 +1273,54 @@ pytest endpoint-core/tests/test_config_a5.py endpoint-core/tests/test_heartbeat_
   pip install -e . && pip install -r server/requirements.txt && pip install -e ./endpoint-core
   NEXUS_TEST_DB_URL=postgresql+psycopg://<user>:<password>@localhost:5432/nexus_test pytest endpoint-core/tests/test_server_a5.py -rs
   ```
+
+## Agent runtime (A8)
+`agent.py`: `Agent(adapter, config)` implements `runtime.AgentRuntime`: adapter events, process graph, rule engine,
+incident builder, durable store, delivery and heartbeat. **It takes no response action and polls no commands.** An adapter
+is any object whose `events()` returns a blocking stream of `HostEvent`s for `NEXUS_ENDPOINT_ID`.
+
+**Run** (from an agent entry point, which also sets up logging):
+```python
+import signal
+
+from nexus_endpoint_core.agent import Agent
+from nexus_endpoint_core.config import load_config
+
+config = load_config(os_name="linux")
+agent = Agent(MyAdapter(endpoint_id=config.endpoint_id), config)
+signal.signal(signal.SIGTERM, lambda *_: agent.stop())
+agent.run()                                   # blocks until stop(); closes the store
+```
+Besides the [A5-2 settings](#configuration-heartbeat-and-telemetry-a5-2) it needs `NEXUS_RULES_DIR` and reads
+`NEXUS_HOST_IPS`. Rules that fail to load or are disabled stop it from starting. Without `NEXUS_HOST_IPS` the heartbeat
+reports the local address of the route to the server (found with a UDP `connect`, which sends nothing). On a host with
+several networks that may not be the monitored one, and the correlator would then score against the wrong address: set
+`NEXUS_HOST_IPS`.
+
+**Threads.** A reader (`events()` into a queue of 10,000 events, nothing else), the loop thread that called `run()` (graph,
+engine, builder, publisher; at most 200 events between publishes, timers every second, store pruning every 5 minutes) and
+an I/O thread (one delivery request per turn, telemetry, heartbeat).
+
+**When something fails**
+
+| What | Result |
+|---|---|
+| The queue is full | the reader waits, so the sensor's export file is the buffer (rotation can then lose lines); the next heartbeat says `degraded` |
+| `events()` ends or raises | heartbeat `down`, not restarted; delivery goes on |
+| One event is refused or breaks processing | counted, logged by exception type, skipped |
+| Publishing or pruning fails | counted, retried; the other step still runs |
+| The server is unreachable | incidents stay in the store and are delivered later, also by the next run |
+| `MemoryError` | `run()` closes the agent and raises: let the service manager restart it |
+
+`stop()` ends the run: events already read are processed and published, undelivered versions stay in the store, and open
+incidents are not given a made-up closing version. A request in flight is waited for (up to 30 s).
+
+`events_per_minute` and `dropped_events` are **not sent**: no adapter has real counters for them yet. `Agent.counters()`
+(events processed and rejected, reader stalls, step errors) is logged every 5 minutes.
+
+**Test.**
+```powershell
+pytest endpoint-core/tests/test_agent_a8.py
+```
+A stand-in adapter replays the Linux L1 fixture; the server is `tools/mock_server.py` in process or a scripted transport.
+**No sensor, lab, real server or process restart under a service manager has been exercised.**
