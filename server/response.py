@@ -156,7 +156,7 @@ class ResponseSettings:
     def from_env(cls, env: Any = None) -> ResponseSettings:
         e = os.environ if env is None else env
         gateways = e.get("NEXUS_GATEWAY_IPS", "192.168.10.1,192.168.20.1")
-        if not gateways.strip():
+        if not any(g.strip() for g in gateways.split(",")):  # "" and "," alike
             raise RuntimeError(
                 "NEXUS_GATEWAY_IPS is empty: the gateway must never be blockable"
             )
@@ -395,7 +395,7 @@ def recent_by(conn: Connection, requested_by: str, since: Any) -> int:
 
 
 def notify_updated(conn: Connection, command_id: str, summary: dict[str, Any]) -> None:
-    """SSE event response.updated for the dashboard (forwarded once #37 lists it)."""
+    """SSE event response.updated for the dashboard (forwarded on /stream since #42)."""
     payload = {"type": "response.updated", "id": command_id, "payload_summary": summary}
     conn.execute(select(func.pg_notify(NOTIFY_EVENT, json.dumps(payload))))
 

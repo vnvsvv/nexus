@@ -17,6 +17,7 @@ from nexus_contracts import validate_against_schema
 from server import db, response
 from server.api import create_app, hash_token
 from server.config import Settings
+from server.response import ResponseSettings
 
 DASH = "dashtoken"
 LIN = "linux-token"
@@ -208,3 +209,45 @@ def test_poll_and_result_notify_sse_event(client, engine) -> None:
         "completed",
     ]
     assert all(p["id"] == cid for p in payloads)
+
+
+@requires_db
+def test_forced_dry_run_applies_at_delivery(client, engine) -> None:
+    """Anas, review of #40: a live command queued before NEXUS_RESPONSE_DRY_RUN went back
+    to true is delivered, and stored, as a dry run."""
+    rc = db.response_commands
+    cid = _queue(client)
+    with engine.begin() as conn:
+        conn.execute(update(rc).where(rc.c.command_id == cid).values(dry_run=False))
+    (got,) = client.get(POLL, headers=_h(LIN)).json()  # app default: forced dry-run
+    assert got["command_id"] == cid and got["dry_run"] is True
+    with engine.connect() as conn:
+        stored = conn.execute(select(rc.c.dry_run).where(rc.c.command_id == cid))
+        assert stored.scalar_one() is True
+    # Without the forced switch, a live command stays live.
+    live = TestClient(
+        create_app(
+            engine,
+            Settings(
+                db_url="unused",
+                dashboard_token=DASH,
+                response=ResponseSettings(force_dry_run=False),
+            ),
+        )
+    )
+    cid2 = _queue(client)
+    with engine.begin() as conn:
+        conn.execute(update(rc).where(rc.c.command_id == cid2).values(dry_run=False))
+    (got2,) = live.get(POLL, headers=_h(LIN)).json()
+    assert got2["command_id"] == cid2 and got2["dry_run"] is False
+
+
+@requires_db
+def test_ignored_created_utc_with_offset_accepted(client) -> None:
+    """Anas, review of #39: the server ignores the client's created_utc, so a valid
+    +00:00 form is not refused."""
+    body = load_fixture("response_command_example.json")
+    body["created_utc"] = "2026-12-01T10:00:00.000+00:00"
+    r = client.post(CMDS, json=body, headers=_h(DASH))
+    assert r.status_code == 201, r.text
+    assert r.json()["created_utc"].endswith("Z")

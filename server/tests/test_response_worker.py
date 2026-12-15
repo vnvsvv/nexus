@@ -269,6 +269,20 @@ def test_stale_queued_commands_expire_and_never_run(api, engine) -> None:
     h = _history(api)
     for cid in (endpoint_cmd, gateway_cmd):
         assert h[cid]["command"]["status"] == "expired" and "result" not in h[cid]
+    # Anas, review of #40: a delivered command never expires, so the agent's late
+    # result is still accepted.
+    delivered = _post(api, load_fixture("response_command_example.json"))
+    with engine.begin() as conn:
+        conn.execute(
+            update(db.response_commands)
+            .where(db.response_commands.c.command_id == delivered)
+            .values(
+                status="delivered",
+                created_utc=db.response_commands.c.created_utc - timedelta(hours=1),
+            )
+        )
+    assert response.sweep(engine, LIVE, run) == {}
+    assert _history(api)[delivered]["command"]["status"] == "delivered"
     # A fresh endpoint command is left for the agent to poll.
     fresh = _post(api, load_fixture("response_command_example.json"))
     assert response.sweep(engine, LIVE, run) == {} and run.calls == []
