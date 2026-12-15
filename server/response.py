@@ -419,6 +419,7 @@ NFT_TABLE = ("inet", "nexus")
 NFT_SET = "nexus_block_dst"  # lab/gateway/gateway-setup.sh: ipv4_addr . inet_proto . inet_service
 SUBPROCESS_TIMEOUT_S = 5.0
 SWEEP_INTERVAL_S = 30.0
+RECONCILE_ATTEMPTS = 5  # start-up reconcile retried while nft fails
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
@@ -499,6 +500,8 @@ def recheck(row: Any, cfg: ResponseSettings) -> dict[str, Any]:
         if "block_id" not in params:
             raise PolicyError("unblock needs params block_id")
         action = "block_connection" if "src_ip" in params else "block_destination"
+        if action == "block_connection" and "src_port" not in params:
+            raise PolicyError("unblock is missing the block's src_port")
         for key in ("protocol", "dst_ip", "dst_port"):
             if key not in params:
                 raise PolicyError(f"unblock is missing the block's {key}")
@@ -541,6 +544,7 @@ def _finish(
     status: str,
     detail: dict[str, Any],
     now: datetime,
+    dry_run: bool | None = None,
 ) -> None:
     result = ResponseResult(
         command_id=command_id,
@@ -558,12 +562,46 @@ def _finish(
             executor=result.executor,
         )
     )
+    # The command row keeps the dry_run value it actually ran with (a forced dry run
+    # included), so the cap and reconcile never count a block that was not applied.
+    values: dict[str, Any] = {"status": "completed"}
+    if dry_run is not None:
+        values["dry_run"] = dry_run
     conn.execute(
         db.response_commands.update()
         .where(db.response_commands.c.command_id == command_id)
-        .values(status="completed")
+        .values(**values)
     )
     notify_updated(conn, command_id, {"status": "completed", "result": status})
+
+
+class _NotInForce(Exception):
+    """A live unblock whose block is not in force: nothing to delete."""
+
+
+def _dest(params: dict[str, Any]) -> tuple[str, str, int]:
+    """The nft element key: one element per destination, whatever the source."""
+    return (str(params["protocol"]).upper(), params["dst_ip"], int(params["dst_port"]))
+
+
+def in_force(
+    conn: Connection, row: Any, params: dict[str, Any], cfg: ResponseSettings
+) -> None:
+    """Keep the database and the set in step (Anas, review of #41). The set holds one
+    element per destination, so:
+    - a live block on a destination that a live block already holds is denied (nft
+      add would keep the old timeout on older kernels, and an unblock would lift both);
+    - a live unblock deletes the element only if its own block is in force. A dry-run,
+      expired, denied or already unblocked block never removes another block's element.
+    """
+    active = active_live_blocks(conn, datetime.now(UTC), cfg.default_timeout_s)
+    if row.action in BLOCK_ACTIONS:
+        for block_id, p, _ in active:
+            if block_id != row.command_id and _dest(p) == _dest(params):
+                raise PolicyError(f"destination already blocked by {block_id}")
+        return
+    if params["block_id"] not in {block_id for block_id, _, _ in active}:
+        raise _NotInForce("block not in force: nothing to remove")
 
 
 def process_one(engine: Engine, cfg: ResponseSettings, run: Runner) -> str | None:
@@ -584,19 +622,28 @@ def process_one(engine: Engine, cfg: ResponseSettings, run: Runner) -> str | Non
         ).first()
         if row is None:
             return None
+        # The gateway's own switch wins over what was stored.
+        dry_run = bool(row.dry_run) or cfg.force_dry_run
         try:
             params = recheck(row, cfg)
+            if not dry_run:
+                in_force(conn, row, params, cfg)
         except PolicyError as exc:
             status, detail = "denied", {"reason": exc.reason}
+        except (KeyError, TypeError, ValueError) as exc:
+            # A row written around the API must never crash-loop the worker.
+            status = "denied"
+            detail = {"reason": f"malformed stored command: {type(exc).__name__}"}
+        except _NotInForce as exc:
+            status, detail = "executed", {"reason": str(exc)}
+            detail["block_id"] = params["block_id"]
         else:
-            # The gateway's own switch wins over what was stored.
-            dry_run = bool(row.dry_run) or cfg.force_dry_run
             status, detail = execute(row.action, params, dry_run, run)
             if row.action in BLOCK_ACTIONS:
                 detail["block_id"] = row.command_id
             else:
                 detail["block_id"] = params["block_id"]
-        _finish(conn, row.command_id, status, detail, datetime.now(UTC))
+        _finish(conn, row.command_id, status, detail, datetime.now(UTC), dry_run)
     log.info(
         "gateway command done",
         extra={
@@ -648,7 +695,7 @@ def sweep(engine: Engine, cfg: ResponseSettings, run: Runner) -> dict[str, int]:
 
 
 def active_live_blocks(
-    conn: Connection, now: datetime
+    conn: Connection, now: datetime, default_timeout_s: int = 600
 ) -> list[tuple[str, dict[str, Any], int]]:
     """(command_id, params, remaining seconds) of executed live blocks still in force:
     executed, timeout not run out, no executed unblock names them."""
@@ -665,27 +712,34 @@ def active_live_blocks(
         .where(
             rc.c.action.in_(sorted(BLOCK_ACTIONS)),
             rr.c.status == "executed",
+            rc.c.dry_run.is_(False),
             rc.c.command_id.not_in(unblocked),
         )
         .order_by(rr.c.executed_utc)
     ).all()
     out = []
     for r in rows:
-        ends = r.executed_utc + timedelta(seconds=r.params["timeout_seconds"])
+        # A row written around the API may lack the timeout: it ran with the default.
+        timeout = r.params.get("timeout_seconds") or default_timeout_s
+        ends = r.executed_utc + timedelta(seconds=timeout)
         remaining = math.ceil((ends - now).total_seconds())
         if remaining > 0:
             out.append((r.command_id, r.params, remaining))
     return out
 
 
-def reconcile(engine: Engine, cfg: ResponseSettings, run: Runner) -> int:
+def reconcile(
+    engine: Engine, cfg: ResponseSettings, run: Runner, *, with_failures: bool = False
+) -> Any:
     """Start-up: put active live blocks back with their remaining timeout. Adding an
-    element that is still there changes nothing, so this needs no nft listing."""
+    element that is still there changes nothing, so this needs no nft listing.
+    Returns the number restored, or (restored, failed) with with_failures=True: the
+    run loop retries a reconcile in which nft failed."""
     if cfg.force_dry_run:
-        return 0
+        return (0, 0) if with_failures else 0
     with engine.connect() as conn:
-        blocks = active_live_blocks(conn, datetime.now(UTC))
-    restored = 0
+        blocks = active_live_blocks(conn, datetime.now(UTC), cfg.default_timeout_s)
+    restored = failed = 0
     for command_id, params, remaining in blocks:
         try:
             checked = check_block_params(
@@ -704,10 +758,11 @@ def reconcile(engine: Engine, cfg: ResponseSettings, run: Runner) -> int:
             restored += 1
             log.info("block restored", extra={"fields": fields})
         else:
+            failed += 1
             log.error(
                 "block not restored", extra={"fields": {**fields, "error": _err(proc)}}
             )
-    return restored
+    return (restored, failed) if with_failures else restored
 
 
 def run(
@@ -730,7 +785,7 @@ def run(
             }
         },
     )
-    loops, backoff, reconciled = 0, 5.0, False
+    loops, backoff, reconciled, attempts = 0, 5.0, False, 0
     listener: psycopg.Connection | None = None
     while max_loops is None or loops < max_loops:
         try:
@@ -738,9 +793,16 @@ def run(
                 listener = psycopg.connect(_psycopg_dsn(db_url), autocommit=True)
                 listener.execute(f"LISTEN {NOTIFY_RESPONSE}")
             if not reconciled:
-                n = reconcile(engine, cfg, runner)
-                reconciled = True
-                log.info("reconcile done", extra={"fields": {"restored": n}})
+                n, failed = reconcile(engine, cfg, runner, with_failures=True)
+                attempts += 1
+                # An nft failure is retried on the next loops (30 s), a few times.
+                reconciled = failed == 0 or attempts >= RECONCILE_ATTEMPTS
+                log.info(
+                    "reconcile done",
+                    extra={
+                        "fields": {"restored": n, "failed": failed, "attempt": attempts}
+                    },
+                )
             counts = sweep(engine, cfg, runner)
             if counts:
                 log.info("sweep done", extra={"fields": counts})

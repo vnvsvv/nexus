@@ -1,4 +1,4 @@
-"""Tests for the nexus-response worker (R8c), with a fake runner instead of nft/conntrack.
+"""Tests for the nexus-response worker (R8c), with a fake runner instead of nft.
 
 Commands are created through the real API route (R8a), so the worker sees exactly what
 nexus-api stores. Nothing here runs a real command.
@@ -217,14 +217,111 @@ def test_unblock_and_already_expired(api, engine) -> None:
     assert run.calls == [NFT_DEL]
     res = _history(api)[un]["result"]
     assert res["status"] == "executed" and res["detail"]["block_id"] == block
+    # A second unblock of the same block: not in force any more, nft is not touched.
     un2 = _unblock(api, block)
+    run2 = FakeRunner()
+    response.sweep(engine, LIVE, run2)
+    assert run2.calls == []
+    res2 = _history(api)[un2]["result"]
+    assert res2["status"] == "executed"
+    assert res2["detail"]["reason"].startswith("block not in force")
+    # In force in the database but gone from the set (e.g. a ruleset reload).
+    other = _block()
+    other["params"]["dst_port"] = 9010
+    block3 = _post(api, other)
+    response.sweep(engine, LIVE, FakeRunner())
+    un3 = _unblock(api, block3)
     response.sweep(
         engine, LIVE, FakeRunner({"delete": (1, "Error: No such file or directory")})
     )
-    res2 = _history(api)[un2]["result"]
+    res3 = _history(api)[un3]["result"]
     assert (
-        res2["status"] == "executed" and res2["detail"]["reason"] == "already expired"
+        res3["status"] == "executed" and res3["detail"]["reason"] == "already expired"
     )
+
+
+@requires_db
+def test_second_live_block_on_same_destination_denied(api, engine) -> None:
+    """Anas, review of #41, case 1: one set element per destination, so a second live
+    block (either action) on a destination already blocked is denied, naming the
+    active block; once that one is unblocked, a new block runs."""
+    first = _post(api, _block())
+    response.sweep(engine, LIVE, FakeRunner())
+    second = _post(api, _block("block_connection"))
+    run = FakeRunner()
+    response.sweep(engine, LIVE, run)
+    assert run.calls == []
+    res = _history(api)[second]["result"]
+    assert res["status"] == "denied" and first in res["detail"]["reason"]
+    # A dry run on the same destination is still only a check.
+    dry = _post(api, _block(dry_run=True))
+    run_dry = FakeRunner()
+    response.sweep(engine, LIVE, run_dry)
+    assert run_dry.calls == [["nft", "--check", *NFT_ADD[1:]]]
+    assert _history(api)[dry]["result"]["status"] == "dry_run"
+    _unblock(api, first)
+    response.sweep(engine, LIVE, FakeRunner())
+    third = _post(api, _block())
+    run3 = FakeRunner()
+    response.sweep(engine, LIVE, run3)
+    assert run3.calls == [NFT_ADD]
+    assert _history(api)[third]["result"]["status"] == "executed"
+
+
+@requires_db
+def test_unblock_of_dry_run_or_expired_block_keeps_live_block(api, engine) -> None:
+    """Anas, review of #41, cases 2 and 3: an unblock whose block is not in force (a
+    dry run, or one whose timeout ran out) never deletes the element of a live block on
+    the same destination."""
+    dry = _post(api, _block(dry_run=True))
+    response.sweep(engine, LIVE, FakeRunner())
+    live = _post(api, _block())
+    response.sweep(engine, LIVE, FakeRunner())
+    un_dry = _unblock(api, dry)
+    run = FakeRunner()
+    response.sweep(engine, LIVE, run)
+    assert run.calls == []
+    res = _history(api)[un_dry]["result"]
+    assert res["status"] == "executed" and res["detail"]["block_id"] == dry
+    assert res["detail"]["reason"].startswith("block not in force")
+    with engine.connect() as conn:
+        active = response.active_live_blocks(conn, datetime.now(UTC))
+    assert [a[0] for a in active] == [live]
+    # Expired: the live block's timeout runs out, a later live block holds the element.
+    with engine.begin() as conn:
+        conn.execute(
+            update(db.response_results)
+            .where(db.response_results.c.command_id == live)
+            .values(
+                executed_utc=db.response_results.c.executed_utc - timedelta(hours=1)
+            )
+        )
+    newer = _post(api, _block())
+    response.sweep(engine, LIVE, FakeRunner())
+    assert _history(api)[newer]["result"]["status"] == "executed"
+    un_old = _unblock(api, live)
+    run2 = FakeRunner()
+    response.sweep(engine, LIVE, run2)
+    assert run2.calls == []
+    with engine.connect() as conn:
+        active = response.active_live_blocks(conn, datetime.now(UTC))
+    assert [a[0] for a in active] == [newer]
+    assert _history(api)[un_old]["result"]["detail"]["reason"].startswith(
+        "block not in force"
+    )
+
+
+@requires_db
+def test_forced_dry_run_is_stored_on_the_command(api, engine) -> None:
+    """Anas, review of #41: a live command run as a forced dry run is stored as a dry
+    run, so the cap and reconcile never count it."""
+    cid = _post(api, _block())
+    response.sweep(engine, DRY, FakeRunner())
+    h = _history(api)[cid]
+    assert h["result"]["status"] == "dry_run" and h["command"]["dry_run"] is True
+    with engine.connect() as conn:
+        assert response.active_blocks(conn, datetime.now(UTC)) == 0
+        assert response.active_live_blocks(conn, datetime.now(UTC)) == []
 
 
 @requires_db
@@ -249,6 +346,77 @@ def test_recheck_denies_row_written_around_the_api(api, engine) -> None:
     assert run.calls == []
     res = _history(api)["cmd-direct"]["result"]
     assert res["status"] == "denied" and "gateway address" in res["detail"]["reason"]
+
+
+@requires_db
+def test_malformed_rows_never_crash_the_worker(api, engine) -> None:
+    """Anas, review of #41: a block without timeout_seconds runs with the default and
+    reconcile still works; an unblock with src_ip but no src_port is denied."""
+    now = datetime.now(UTC)
+    with engine.begin() as conn:
+        conn.execute(
+            db.response_commands.insert(),
+            [
+                {
+                    "command_id": "cmd-notimeout",
+                    "target_kind": "gateway",
+                    "action": "block_destination",
+                    "params": {"protocol": "TCP", "dst_ip": "192.168.20.10",
+                               "dst_port": 8443},  # fmt: skip
+                    "requested_by": "user:mallory",
+                    "created_utc": now,
+                    "status": "queued",
+                    "dry_run": False,
+                },
+                {
+                    "command_id": "cmd-halfunblock",
+                    "target_kind": "gateway",
+                    "action": "unblock",
+                    "params": {"block_id": "cmd-notimeout", "protocol": "TCP",
+                               "dst_ip": "192.168.20.10", "dst_port": 8443,
+                               "src_ip": "192.168.10.10"},  # fmt: skip
+                    "requested_by": "user:mallory",
+                    "created_utc": now + timedelta(seconds=1),
+                    "status": "queued",
+                    "dry_run": False,
+                },
+            ],
+        )
+    run = FakeRunner()
+    assert response.sweep(engine, LIVE, run) == {"gateway": 2}
+    assert run.calls == [NFT_ADD]  # default 600 s
+    h = _history(api)
+    assert h["cmd-notimeout"]["result"]["status"] == "executed"
+    res = h["cmd-halfunblock"]["result"]
+    assert res["status"] == "denied" and "src_port" in res["detail"]["reason"]
+    with engine.begin() as conn:  # stored params lack the timeout, as written
+        conn.execute(
+            update(db.response_commands)
+            .where(db.response_commands.c.command_id == "cmd-notimeout")
+            .values(
+                params={"protocol": "TCP", "dst_ip": "192.168.20.10", "dst_port": 8443}
+            )
+        )
+    assert response.reconcile(engine, LIVE, FakeRunner()) == 1
+
+
+@requires_db
+def test_reconcile_failure_is_retried(api, engine, monkeypatch) -> None:
+    """Anas, review of #41: an nft failure in the start-up reconcile is retried on the
+    next loops instead of being marked done."""
+    _post(api, _block())
+    response.sweep(engine, LIVE, FakeRunner())
+    assert response.reconcile(
+        engine, LIVE, FakeRunner({"add": (1, "Error: busy")}), with_failures=True
+    ) == (0, 1)
+    monkeypatch.setattr(response, "SWEEP_INTERVAL_S", 0.01)
+    url = engine.url.render_as_string(hide_password=False)
+    run = FakeRunner({"add": (1, "Error: busy")})
+    response.run(engine, url, LIVE, runner=run, max_loops=3)
+    assert [c[1] for c in run.calls] == ["add"] * 3  # one reconcile try per loop
+    run_ok = FakeRunner()
+    response.run(engine, url, LIVE, runner=run_ok, max_loops=3)
+    assert [c[1] for c in run_ok.calls] == ["add"]  # done after the first success
 
 
 @requires_db
