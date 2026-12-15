@@ -1,4 +1,4 @@
-"""The seam the Agent Runtime (A8) implements. INTERFACE ONLY: no agent loop, no adapter, no threads live here.
+"""The seam the Agent Runtime (A8) implements. INTERFACE ONLY: the implementation is ``agent.Agent``.
 
 An implementation is built from an ``AgentConfig`` out of the existing blocks:
 
