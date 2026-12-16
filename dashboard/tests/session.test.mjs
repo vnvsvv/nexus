@@ -1,0 +1,90 @@
+import {strict as assert} from "node:assert";
+import {readFile} from "node:fs/promises";
+import {test} from "node:test";
+import {createServer} from "vite";
+
+test("dashboard uses cookie sessions and protects pin and logout requests", async () => {
+  const gatewaySession = {
+    username: "analyst",
+    role: "responder",
+    csrf_token: "disposable-test-csrf",
+    expires_utc: "2030-01-01T00:00:00Z",
+  };
+  const requests = [];
+  const originalFetch = globalThis.fetch;
+  const OriginalRequest = globalThis.Request;
+  let nextResponse = () => Response.json(gatewaySession);
+  globalThis.Request = class extends OriginalRequest {
+    constructor(input, init) {
+      super(typeof input === "string" ? new URL(input, "https://gateway.test") : input, init);
+    }
+  };
+  globalThis.fetch = async (input, init) => {
+    requests.push(new Request(input, init));
+    return nextResponse();
+  };
+  const vite = await createServer({
+    configFile: false,
+    define: {__NEXUS_FIXTURE_MODE__: "false"},
+    optimizeDeps: {noDiscovery: true},
+    server: {middlewareMode: true, ws: false},
+    appType: "custom",
+  });
+  try {
+    const {getSession, signIn, signOut} = await vite.ssrLoadModule("/src/session.ts");
+    const {getIncident, listIncidents, pinCandidate, watchUnauthorized} = await vite.ssrLoadModule("/src/api.ts");
+    const signal = new AbortController().signal;
+
+    assert.deepEqual(await getSession(signal), gatewaySession);
+    assert.equal(new URL(requests.at(-1).url).pathname, "/auth/session");
+    assert.equal(requests.at(-1).cache, "no-store");
+
+    const session = await signIn("analyst", "disposable-test-password");
+    const login = requests.at(-1);
+    assert.equal(new URL(login.url).pathname, "/auth/login");
+    assert.equal(login.credentials, "same-origin");
+    assert.deepEqual(await login.json(), {username: "analyst", password: "disposable-test-password"});
+
+    const fixture = JSON.parse(await readFile(new URL(
+      "../../contracts/fixtures/server_incident_view_linux_l1.json", import.meta.url,
+    )));
+    nextResponse = () => Response.json(fixture);
+    assert.deepEqual(await getIncident(fixture.incident.incident_id, signal, session), fixture);
+    assert.equal(requests.at(-1).credentials, "same-origin");
+    assert.equal(requests.at(-1).headers.get("X-CSRF-Token"), null);
+
+    const viewer = {...session, role: "viewer"};
+    const requestCount = requests.length;
+    await assert.rejects(pinCandidate("incident", "connection", "gateway", "note", viewer), {status: 403});
+    assert.equal(requests.length, requestCount);
+
+    nextResponse = () => new Response(null, {status: 200});
+    await pinCandidate("incident", "connection", "gateway", "note", session);
+    const pin = requests.at(-1);
+    assert.equal(new URL(pin.url).pathname, "/api/v1/incidents/incident/correlations/connection/pin");
+    assert.equal(pin.headers.get("X-CSRF-Token"), gatewaySession.csrf_token);
+    assert.equal(pin.headers.get("Authorization"), null);
+    assert.deepEqual(await pin.json(), {gateway_connection_id: "gateway", note: "note"});
+
+    nextResponse = () => new Response(null, {status: 204});
+    await signOut(session);
+    const logout = requests.at(-1);
+    assert.equal(new URL(logout.url).pathname, "/auth/logout");
+    assert.equal(logout.method, "POST");
+    assert.equal(logout.headers.get("X-CSRF-Token"), gatewaySession.csrf_token);
+
+    let expiryEvents = 0;
+    const stop = watchUnauthorized(session, () => expiryEvents++);
+    nextResponse = () => new Response(null, {status: 401});
+    await assert.rejects(getSession(signal), {status: 401});
+    await assert.rejects(listIncidents(signal, viewer), {status: 401});
+    assert.equal(expiryEvents, 0);
+    await assert.rejects(listIncidents(signal, session), {status: 401});
+    assert.equal(expiryEvents, 1);
+    stop();
+  } finally {
+    await vite.close();
+    globalThis.fetch = originalFetch;
+    globalThis.Request = OriginalRequest;
+  }
+});
