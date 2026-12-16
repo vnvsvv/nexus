@@ -432,3 +432,11 @@ def test_stream_does_not_keep_its_session_alive(app, engine, monkeypatch) -> Non
                 pass
     with engine.connect() as conn:
         assert conn.execute(select(s.c.last_seen_utc)).scalar_one() == old
+
+
+def test_event_with_non_string_type_is_dropped() -> None:
+    """Anas, review of #42: a list or object type is dropped, not a TypeError that
+    ends the stream. The row lookup is never reached, so no engine is needed."""
+    for bad in (["incident.updated"], {"a": 1}, 7):
+        payload = json.dumps({"type": bad, "id": "x", "payload_summary": {}})
+        assert api._event(None, api.NOTIFY_EVENT, payload) is None

@@ -565,7 +565,9 @@ def create_app(
         """Manual response command (R8a). Stored as queued + NOTIFY; never executed here."""
         require_responder(principal)
         cmd: ResponseCommand = _validate("response_command", ResponseCommand, body)
-        errors = check_document(body)  # NUL, id length, timestamps -> 400, not 500
+        # NUL, id length, timestamps -> 400, not 500. created_utc is ignored (the
+        # server sets it), so a valid offset form such as +00:00 is not refused.
+        errors = check_document({k: v for k, v in body.items() if k != "created_utc"})
         if errors:
             raise ApiError(400, "payload rejected", errors[:20])
         out = _create_command(engine, settings.response, principal, cmd)
@@ -724,6 +726,7 @@ def _event(engine: Engine, channel: str, payload: str) -> dict[str, Any] | None:
             return None
         if (
             not isinstance(p, dict)
+            or not isinstance(p.get("type"), str)  # a list would raise TypeError
             or p.get("type") not in SSE_FORWARDED_TYPES
             or not isinstance(p.get("id"), str)
             or not isinstance(p.get("payload_summary"), dict)
@@ -989,7 +992,9 @@ def _deliver_commands(
     engine: Engine, cfg: response.ResponseSettings, endpoint_id: str
 ) -> list[dict[str, Any]]:
     """Mark this endpoint's queued, unexpired commands delivered and return them.
-    SKIP LOCKED: two overlapping polls never get the same command."""
+    SKIP LOCKED: two overlapping polls never get the same command. The forced dry-run
+    switch applies at delivery too (Anas, review of #40): a live command queued before
+    NEXUS_RESPONSE_DRY_RUN went back to true is sent, and stored, as a dry run."""
     rc = db.response_commands
     cutoff = _now() - timedelta(seconds=cfg.command_ttl_s)
     pick = (
@@ -1008,7 +1013,10 @@ def _deliver_commands(
         rows = conn.execute(
             rc.update()
             .where(rc.c.command_id.in_(pick.scalar_subquery()))
-            .values(status="delivered")
+            .values(
+                status="delivered",
+                dry_run=rc.c.dry_run | cfg.force_dry_run,
+            )
             .returning(*rc.c)
         ).all()
         rows = sorted(rows, key=lambda r: (r.created_utc, r.command_id))

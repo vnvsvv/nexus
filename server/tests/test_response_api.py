@@ -150,6 +150,8 @@ def test_broad_cidr_still_refuses_lab_broadcast() -> None:
 def test_empty_gateway_ips_refused() -> None:
     with pytest.raises(RuntimeError, match="NEXUS_GATEWAY_IPS"):
         ResponseSettings.from_env({"NEXUS_GATEWAY_IPS": " "})
+    with pytest.raises(RuntimeError, match="NEXUS_GATEWAY_IPS"):
+        ResponseSettings.from_env({"NEXUS_GATEWAY_IPS": " , ,"})
 
 
 def test_check_ip_accepts_lab_hosts() -> None:

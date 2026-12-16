@@ -1,3 +1,50 @@
-# nexus-response: gateway firewall worker (nft). Roadmap: R9. Not written yet.
-# Least privilege: dedicated user, only CAP_NET_ADMIN (AmbientCapabilities +
-# CapabilityBoundingSet), NoNewPrivileges=yes. The only unit allowed to change nftables.
+# nexus-response: the only NEXUS process that changes the firewall (server/response.py, R8c).
+# Least privilege: its own system user, only CAP_NET_ADMIN (nft talks to the kernel over
+# netlink), no new privileges, read-only system. nexus-api has no caps at all.
+# Install (on the gateway, after init-db; see server/README.md "Response worker").
+# Needs what server/deploy/setup-ti.sh creates: group nexus, /etc/nexus/nexus.env,
+# the checkout in /opt/nexus/repo and the venv in /opt/nexus/venv.
+#   useradd --system --no-create-home --shell /usr/sbin/nologin --gid nexus nexus-response
+#   cp server/systemd/nexus-response.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now nexus-response
+# Rollback: systemctl disable --now nexus-response; rm the unit; daemon-reload.
+# Emergency: nft flush set inet nexus nexus_block_dst   (every element also has a timeout)
+# A ruleset reload empties the set and this worker puts active blocks back only at
+# start-up: reload with `nft -c -f /etc/nftables.conf && nft -f /etc/nftables.conf`,
+# then `systemctl restart nexus-response` (PartOf also restarts it with nftables).
+[Unit]
+Description=NEXUS gateway response worker (nexus-response)
+After=network-online.target postgresql.service nftables.service
+Wants=network-online.target
+PartOf=nftables.service
+
+[Service]
+Type=simple
+User=nexus-response
+Group=nexus
+WorkingDirectory=/opt/nexus/repo
+EnvironmentFile=/etc/nexus/nexus.env
+ExecStart=/opt/nexus/venv/bin/python -m server.response
+Restart=on-failure
+RestartSec=5
+
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# AF_NETLINK for nft, AF_INET/AF_INET6/AF_UNIX for PostgreSQL.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
