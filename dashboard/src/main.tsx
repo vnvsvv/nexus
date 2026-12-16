@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { createBrowserRouter, RouterProvider, Link, Navigate, useLoaderData, useRouteError, isRouteErrorResponse } from "react-router-dom";
 import { getIncident, listIncidents } from "./api";
 import { IncidentGraph, Connections } from "./IncidentEvidence";
+import {subscribe} from "./live";
 import {SessionGate} from "./SessionGate";
 import {type Session} from "./session";
 import "./style.css";
@@ -37,7 +38,8 @@ function Detail({session}: {session: Session | null}) {
     <details><summary>Full incident record</summary><pre>{JSON.stringify(view,null,2)}</pre></details></>;
 }
 
-function Workspace({session, account}: {session: Session | null; account: ReactNode}) {
+function Workspace({session, account, expire}: {session: Session | null; account: ReactNode; expire: () => void}) {
+  const [status, setStatus] = useState("");
   const [router, setRouter] = useState<ReturnType<typeof createBrowserRouter>>();
   useEffect(() => {
     const incidentRouter = createBrowserRouter([
@@ -46,14 +48,15 @@ function Workspace({session, account}: {session: Session | null; account: ReactN
       {path: "incidents/:id", loader: ({params, request}) => getIncident(params.id!, request.signal, session), element: <Detail session={session}/>, errorElement: <ErrorView detail/>},
     ], {basename: import.meta.env.BASE_URL});
     setRouter(incidentRouter);
-    return () => incidentRouter.dispose();
-  }, [session]);
+    const stop = session && subscribe(incidentRouter, session, setStatus, expire);
+    return () => { stop?.(); incidentRouter.dispose(); };
+  }, [session, expire]);
 
   const loading = <p role="status">Loading incidents…</p>;
-  return <><header><b>NEXUS</b><span>Incident workspace</span>{account}</header>
+  return <><header><b>NEXUS</b><span>Incident workspace</span>{session && <span role="status">{status}</span>}{account}</header>
     <main>{router ? <RouterProvider router={router} fallbackElement={loading}/> : loading}</main></>;
 }
 
 createRoot(document.getElementById("root")!).render(
-  <SessionGate>{(session, account) => <Workspace session={session} account={account}/>}</SessionGate>,
+  <SessionGate>{(session, account, expire) => <Workspace session={session} account={account} expire={expire}/>}</SessionGate>,
 );
