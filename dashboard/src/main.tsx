@@ -2,6 +2,7 @@ import {useEffect, useState, type ReactNode} from "react";
 import { createRoot } from "react-dom/client";
 import { createBrowserRouter, RouterProvider, Link, Navigate, useLoaderData, useRouteError, isRouteErrorResponse } from "react-router-dom";
 import { getIncident, listIncidents } from "./api";
+import {Intelligence} from "./Intelligence";
 import { IncidentGraph, Connections } from "./IncidentEvidence";
 import {SessionGate} from "./SessionGate";
 import {type Session} from "./session";
@@ -33,6 +34,7 @@ function Detail({session}: {session: Session | null}) {
     <IncidentGraph {...view}/><section><h2>Evidence timeline</h2>{events.length === 0 && <p>No events recorded.</p>}
       {events.map(e => <div className="row" key={e.event_id}><time>{e.event.timestamp_utc.slice(11)} </time><div><b>{e.event.event_type.replaceAll("_"," ")}</b> · {e.role}<p>{e.event.file?.path || e.event.command_line || e.event.binary || e.event_id}</p></div></div>)}</section>
     <Connections {...view} session={session}/>
+    <Intelligence entries={view.server.enrichment}/>
     <section><h2>Evidence gaps</h2>{incident.gaps.length ? incident.gaps.map((g,i) => <p key={i}><b>{g.code}</b> · {g.message}</p>) : <p>No gaps recorded.</p>}</section>
     <details><summary>Full incident record</summary><pre>{JSON.stringify(view,null,2)}</pre></details></>;
 }

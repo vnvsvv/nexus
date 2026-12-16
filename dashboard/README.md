@@ -1,5 +1,9 @@
 # NEXUS incident dashboard
 
+## Threat intelligence
+
+Open the Linux L1 incident in fixture mode. Check that the IP and port carry a synthetic lab label and that the hash verdict is unknown. Sources sharing an indicator stay separate under its value. Empty enrichment means no results were reported.
+
 ## Local fixture
 
 From the repository root, start the mock API in the Python tools environment. The mock CLI listens on all interfaces, so use a local development machine with appropriate network restrictions.
