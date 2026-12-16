@@ -17,6 +17,9 @@ POST /commands/{id}/result (the command's own endpoint only; first result wins).
 R8a: POST /response/commands (responder; server sets requested_by, created_utc,
 command_id, status and the analyst_id audit column; policy in server/response.py) and
 GET /response/commands (history).
+Pin: POST /incidents/{id}/correlations/{connection_id}/pin (responder; only a stored
+candidate of an ambiguous correlation of the current version; links the connection's
+network alerts and sends incident.updated).
 TODO (R3b): /endpoints, /network/connections, /stats,
 /export/correlations, /health; SSE endpoint.heartbeat and response.updated (R8).
 
@@ -71,7 +74,7 @@ from nexus_contracts import (
     ResponseResult,
     validate_against_schema,
 )
-from server import auth, db, response, ti
+from server import auth, correlator, db, response, ti
 from server.config import Settings, load_settings
 from server.payload import check_document, check_incident
 
@@ -534,6 +537,18 @@ def create_app(
         if view is None:
             raise ApiError(404, "incident not found")
         return JSONResponse(content=view)
+
+    @app.post(f"{PREFIX}/incidents/{{incident_id}}/correlations/{{connection_id}}/pin")
+    def pin_correlation(
+        incident_id: str, connection_id: str, body: JsonBody, principal: Auth
+    ) -> JSONResponse:
+        """Analyst pins one stored candidate of an ambiguous correlation (section 5.3)."""
+        require_responder(principal)
+        gateway_connection_id, note = _pin_body(body, incident_id, connection_id)
+        out = _pin(
+            engine, principal, incident_id, connection_id, gateway_connection_id, note
+        )
+        return JSONResponse(content=out)
 
     @app.get(f"{PREFIX}/endpoints/{{endpoint_id}}/commands")
     def poll_commands(endpoint_id: str, principal: Auth) -> list[dict[str, Any]]:
@@ -1376,6 +1391,150 @@ def _summary_fields(doc: dict[str, Any], summary: dict[str, int]) -> dict[str, A
     if local is not None:
         out["local_response_status"] = local
     return out
+
+
+PIN_NOTE_MAX = 1000
+_PIN_FIELDS = frozenset({"gateway_connection_id", "note"})
+
+
+def _pin_body(body: Any, incident_id: str, connection_id: str) -> tuple[str, str]:
+    """openapi pin body: {gateway_connection_id, note}, both strings. 400 otherwise."""
+    if not isinstance(body, dict):
+        raise ApiError(
+            400, "schema validation failed", ["<root>: body must be a JSON object"]
+        )
+    errors = [
+        f"{k}: required string"
+        for k in ("gateway_connection_id", "note")
+        if not isinstance(body.get(k), str)
+    ]
+    errors += [f"{k}: unknown field" for k in sorted(body) if k not in _PIN_FIELDS]
+    if errors:
+        raise ApiError(400, "schema validation failed", errors)
+    if not body["gateway_connection_id"]:
+        errors.append("gateway_connection_id: must not be empty")
+    if len(body["note"]) > PIN_NOTE_MAX:
+        errors.append(f"note: at most {PIN_NOTE_MAX} characters")
+    # NUL and id length in the body and the path -> 400, not a database error.
+    errors += check_document(
+        {**body, "incident_id": incident_id, "connection_id": connection_id}
+    )
+    if errors:
+        raise ApiError(400, "payload rejected", errors[:20])
+    return body["gateway_connection_id"], body["note"]
+
+
+def _pin(
+    engine: Engine,
+    principal: Principal,
+    incident_id: str,
+    connection_id: str,
+    gateway_connection_id: str,
+    note: str,
+) -> dict[str, Any]:
+    """Turn an ambiguous correlation of the incident's current version into matched.
+
+    Only a candidate the correlator stored can be pinned. The row keeps its candidate
+    list, gets basis inferred (correlator.pin), and the connection's unlinked network
+    alerts get the incident, as on a correlator match (02-CORRELATION section 5.4).
+    The correlator never overwrites it: it only rewrites pending rows.
+    """
+    who = requested_by(principal)
+    analyst_id = principal.session.analyst_id if principal.session else None
+    now = _now()
+    ic = db.incident_correlations
+    with engine.begin() as conn:
+        inc = conn.execute(
+            select(
+                db.incidents.c.endpoint_id,
+                db.incidents.c.incident_id,
+                db.incidents.c.incident_version,
+            ).where(db.incidents.c.incident_id == incident_id)
+        ).first()
+        if inc is None:
+            raise ApiError(404, "incident not found")
+        row = conn.execute(
+            select(ic)
+            .where(
+                (ic.c.endpoint_id == inc.endpoint_id)
+                & (ic.c.incident_id == inc.incident_id)
+                & (ic.c.incident_version == inc.incident_version)
+                & (ic.c.connection_id == connection_id)
+            )
+            .with_for_update()
+        ).first()
+        if row is None:
+            raise ApiError(404, "correlation not found")
+        if row.state != "ambiguous":
+            raise ApiError(
+                409, "correlation is not ambiguous", [f"state is {row.state}"]
+            )
+        candidates = row.candidates or []
+        chosen = next(
+            (
+                c
+                for c in candidates
+                if c.get("gateway_connection_id") == gateway_connection_id
+            ),
+            None,
+        )
+        if chosen is None:
+            raise ApiError(
+                422,
+                "not a stored candidate of this correlation",
+                [gateway_connection_id],
+            )
+        text = (
+            f"analyst pinned by {who}: {note}" if note else f"analyst pinned by {who}"
+        )
+        corr = correlator.pin(
+            connection_id,
+            gateway_connection_id,
+            now=now,
+            note=text,
+            score=chosen.get("score"),
+        ).model_copy(update={"candidates": candidates})
+        conn.execute(
+            ic.update()
+            .where(ic.c.id == row.id)
+            .values(
+                state=corr.state,
+                gateway_connection_id=corr.gateway_connection_id,
+                score=corr.score,
+                basis=corr.basis,
+                note=corr.note,
+                updated_utc=now,
+            )
+        )
+        # Same lock and link as the correlator's match, so nexus-flows never misses it.
+        db.lock_connection(conn, gateway_connection_id)
+        linked = db.link_alerts(conn, gateway_connection_id, inc.incident_id)
+        event = {
+            "type": "incident.updated",
+            "id": inc.incident_id,
+            "payload_summary": {
+                "pinned": connection_id,
+                "gateway_connection_id": gateway_connection_id,
+                "alerts_linked": linked,
+            },
+        }
+        conn.execute(select(func.pg_notify(NOTIFY_EVENT, json.dumps(event))))
+    log.info(
+        "correlation pinned",
+        extra={
+            "fields": {
+                "endpoint_id": inc.endpoint_id,
+                "incident_id": inc.incident_id,
+                "incident_version": inc.incident_version,
+                "connection_id": connection_id,
+                "gateway_connection_id": gateway_connection_id,
+                "requested_by": who,
+                "analyst_id": analyst_id,
+                "alerts_linked": linked,
+            }
+        },
+    )
+    return corr.model_dump(exclude_none=True)
 
 
 def assemble_view(conn: Any, incident_id: str) -> dict[str, Any] | None:
