@@ -7,6 +7,8 @@ plus two gateway rows with the same tuple (port reuse), as in test_correlator_db
 from __future__ import annotations
 
 import json
+import logging
+import threading
 from datetime import timedelta
 from typing import Any
 
@@ -137,7 +139,7 @@ def _alerts(engine) -> dict[str, str | None]:
 
 def test_responder_pins_a_stored_candidate(ambiguous) -> None:
     engine = ambiguous
-    bob = _add(engine, "bob", "responder")
+    _add(engine, "bob", "responder")
     _alert(engine, "alert-a", A)
     _alert(engine, "alert-b", B)
     _alert(engine, "alert-old", A, incident_id="linux-vm-01:INC-older")
@@ -201,7 +203,6 @@ def test_responder_pins_a_stored_candidate(ambiguous) -> None:
     # A later sweep leaves the pin alone: the correlator only rewrites pending rows.
     c.sweep(engine, now=HOST_T + timedelta(seconds=60), endpoint_ips=IPS)
     assert _row(engine).gateway_connection_id == B
-    assert bob  # analyst_id goes to the audit log line
 
 
 def test_second_pin_is_409(ambiguous) -> None:
@@ -209,9 +210,11 @@ def test_second_pin_is_409(ambiguous) -> None:
     _add(engine, "bob", "responder")
     client = _client(engine)
     headers = _login(client, "bob")
-    r = client.post(PIN, json={"gateway_connection_id": A, "note": ""}, headers=headers)
+    r = client.post(
+        PIN, json={"gateway_connection_id": A, "note": "  tcpdump  "}, headers=headers
+    )
     assert r.status_code == 200
-    assert r.json()["note"] == "analyst pinned by user:bob"
+    assert r.json()["note"] == "analyst pinned by user:bob: tcpdump"
     r = client.post(
         PIN, json={"gateway_connection_id": B, "note": "x"}, headers=headers
     )
@@ -326,6 +329,8 @@ def test_dashboard_token_pin_is_named(ambiguous) -> None:
         {"gateway_connection_id": "", "note": "x"},
         {"gateway_connection_id": A, "note": "x" * 1001},
         {"gateway_connection_id": A, "note": "bad\x00note"},
+        {"gateway_connection_id": A, "note": ""},
+        {"gateway_connection_id": A, "note": " \t\n "},
     ],
 )
 def test_bad_body_is_400(ambiguous, body: Any) -> None:
@@ -343,3 +348,87 @@ def test_nul_in_path_is_400(ambiguous) -> None:
         headers={"Authorization": f"Bearer {DASH}"},
     )
     assert r.status_code == 400
+
+
+def test_unknown_fields_are_capped_at_20(ambiguous) -> None:
+    body = {"gateway_connection_id": A, "note": "x"} | {
+        f"f{i:02d}": 1 for i in range(30)
+    }
+    r = _client(ambiguous).post(
+        PIN, json=body, headers={"Authorization": f"Bearer {DASH}"}
+    )
+    assert r.status_code == 400 and len(r.json()["details"]) == 20
+
+
+def test_audit_log_names_the_analyst_not_the_note(ambiguous, caplog) -> None:
+    engine = ambiguous
+    bob = _add(engine, "bob", "responder")
+    client = _client(engine)
+    with caplog.at_level(logging.INFO, logger="nexus.api"):
+        r = client.post(
+            PIN,
+            json={"gateway_connection_id": A, "note": "secret-reason"},
+            headers=_login(client, "bob"),
+        )
+    assert r.status_code == 200
+    [rec] = [x for x in caplog.records if x.getMessage() == "correlation pinned"]
+    assert rec.fields["analyst_id"] == bob
+    assert rec.fields["requested_by"] == "user:bob"
+    assert rec.fields["gateway_connection_id"] == A
+    assert "secret-reason" not in json.dumps(rec.fields)
+
+
+def test_two_pins_at_the_same_time_one_wins(ambiguous) -> None:
+    """Both requests reach the row lock; the loser sees matched and gets 409."""
+    engine = ambiguous
+    barrier = threading.Barrier(2)
+    results: dict[str, int] = {}
+
+    def pin(gw_id: str) -> None:
+        client = _client(engine)
+        barrier.wait()
+        r = client.post(
+            PIN,
+            json={"gateway_connection_id": gw_id, "note": "race"},
+            headers={"Authorization": f"Bearer {DASH}"},
+        )
+        results[gw_id] = r.status_code
+
+    threads = [threading.Thread(target=pin, args=(g,)) for g in (A, B)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert sorted(results.values()) == [200, 409]
+    [winner] = [g for g, code in results.items() if code == 200]
+    assert _row(engine).gateway_connection_id == winner
+
+
+def test_new_version_waits_for_the_pin(ambiguous) -> None:
+    """The lock _pin takes on the incident row (FOR SHARE) makes POST /incidents wait,
+    so a new version cannot be stored between the pin's version read and its commit."""
+    engine = ambiguous
+    with engine.connect() as conn:
+        trans = conn.begin()
+        conn.execute(
+            select(db.incidents.c.incident_id)
+            .where(db.incidents.c.incident_id == INC_ID)
+            .with_for_update(read=True)
+        )
+        done = threading.Event()
+
+        def post_v2() -> None:
+            doc = {**INCIDENT, "incident_version": 2}
+            _client(engine).post(
+                "/api/v1/incidents",
+                json=doc,
+                headers={"Authorization": f"Bearer {LIN}"},
+            )
+            done.set()
+
+        t = threading.Thread(target=post_v2)
+        t.start()
+        assert not done.wait(1.0)  # blocked behind the share lock
+        trans.rollback()
+    t.join(timeout=30)
+    assert done.is_set()
