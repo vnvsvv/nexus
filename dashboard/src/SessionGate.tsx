@@ -1,5 +1,5 @@
 import {useEffect, useState, type ReactNode} from "react";
-import {fixtureMode, getSession, loginFailure, SessionError, signIn, signOut, type Session} from "./session";
+import {fixtureMode, getSession, loginFailure, sessionDeadline, SessionError, signIn, signOut, type Session} from "./session";
 import {watchUnauthorized} from "./api";
 
 type Status =
@@ -69,7 +69,7 @@ export function SessionGate({children}: {
     const expire = () => setStatus(current => current.kind === "signed-in" && current.session === session
       ? {kind: "signed-out", expired: true} : current);
     const stopWatching = watchUnauthorized(session, expire);
-    const deadline = Date.parse(session.expires_utc);
+    const deadline = sessionDeadline(session);
     let timer: number;
     const checkExpiry = () => {
       window.clearTimeout(timer);

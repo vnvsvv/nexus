@@ -31,7 +31,7 @@ test("dashboard uses cookie sessions and protects pin and logout requests", asyn
     appType: "custom",
   });
   try {
-    const {getSession, signIn, signOut, loginFailure, SessionError} = await vite.ssrLoadModule("/src/session.ts");
+    const {getSession, signIn, signOut, sessionDeadline, loginFailure, SessionError} = await vite.ssrLoadModule("/src/session.ts");
     const {getIncident, listIncidents, pinCandidate, watchUnauthorized} = await vite.ssrLoadModule("/src/api.ts");
     const signal = new AbortController().signal;
     assert.match(loginFailure(new SessionError(403)), /NEXUS_ALLOWED_ORIGINS/);
@@ -75,6 +75,29 @@ test("dashboard uses cookie sessions and protects pin and logout requests", asyn
     assert.equal(new URL(logout.url).pathname, "/auth/logout");
     assert.equal(logout.method, "POST");
     assert.equal(logout.headers.get("X-CSRF-Token"), gatewaySession.csrf_token);
+
+    // A laptop clock well ahead of the gateway must not immediately expire a fresh session.
+    nextResponse = () => Response.json(gatewaySession, {headers: {Date: "Mon, 31 Dec 2029 23:00:00 GMT"}});
+    const remaining = sessionDeadline(await getSession(signal)) - Date.now();
+    assert.ok(remaining > 3599000 && remaining <= 3600000);
+
+    const originalWindow = globalThis.window;
+    let reloads = 0;
+    globalThis.window = {location: {reload() { reloads++; }}};
+    try {
+      nextResponse = () => requests.at(-1).method === "POST"
+        ? new Response(null, {status: 403})
+        : Response.json({...gatewaySession, csrf_token: "rotated"});
+      for (const action of [() => signOut(session), () => pinCandidate("i", "c", "g", "note", session)]) {
+        const start = requests.length;
+        await assert.rejects(action(), {status: 403});
+        assert.deepEqual(requests.slice(start).map(r => r.method), ["POST", "GET"]);
+        assert.equal(new URL(requests.at(-1).url).pathname, "/auth/session");
+      }
+      assert.equal(reloads, 2);
+    } finally {
+      globalThis.window = originalWindow;
+    }
 
     let expiryEvents = 0;
     const stop = watchUnauthorized(session, () => expiryEvents++);

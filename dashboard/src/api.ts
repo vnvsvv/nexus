@@ -1,6 +1,6 @@
 import createClient from "openapi-fetch";
 import type { paths } from "./schema";
-import { fixtureMode, SessionError, type Session } from "./session";
+import { checkAfterForbidden, fixtureMode, SessionError, type Session } from "./session";
 
 const client = createClient<paths>({
   baseUrl: "/api/v1",
@@ -48,5 +48,6 @@ export async function pinCandidate(incident: string, connection: string, gateway
     headers: session ? {"X-CSRF-Token": session.csrf_token} : undefined,
   });
   checkSession(response, session);
+  if (response.status === 403 && session) await checkAfterForbidden(session);
   if (!response.ok) throw new SessionError(response.status);
 }
