@@ -180,7 +180,8 @@ Agent side (R8b, endpoint token only):
 - Any command (gateway or endpoint) still `queued` after `NEXUS_COMMAND_TTL_SECONDS` (300) becomes `expired` and is never run, so a worker that was down does not apply old blocks when it comes back. A `delivered` command never expires: the endpoint's late result is still accepted.
 - A row written around the API that is malformed (missing fields) is `denied`, never a crash loop; a block without `timeout_seconds` runs with the default. If nft fails during the start-up reconcile, it is retried on the next loops (5 tries).
 - Survives a database outage (logs, backs off up to 60 s, reconnects).
-- Emergency: `sudo nft flush set inet nexus nexus_block_dst`. Every element has a timeout anyway (default 600 s, max 86400 s).
+- Emergency: `sudo nft flush set inet nexus nexus_block_dst`. Every element has a timeout anyway (default 600 s, max 86400 s). "In force" comes from the database, not the live set: after a flush (or a ruleset reload without a worker restart), also send an `unblock` for each active block, otherwise new blocks on those destinations are denied and the next worker restart puts the old ones back. Each result is `executed`, "already expired".
+- Run only one worker: the in-force check is not serialized between processes, so never start `python -m server.response` by hand while the unit is running.
 
 **Existing database created before R8:** run `python -m server.manage init-db` once before restarting `nexus-api`; it adds `response_commands.analyst_id` (`ADD COLUMN IF NOT EXISTS`, safe to repeat). Rollback: `ALTER TABLE response_commands DROP COLUMN analyst_id;`
 

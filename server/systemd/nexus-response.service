@@ -2,13 +2,15 @@
 # Least privilege: its own system user, only CAP_NET_ADMIN (nft talks to the kernel over
 # netlink), no new privileges, read-only system. nexus-api has no caps at all.
 # Install (on the gateway, after init-db; see server/README.md "Response worker").
-# Needs what server/deploy/setup-ti.sh creates: group nexus, /etc/nexus/nexus.env,
-# the checkout in /opt/nexus/repo and the venv in /opt/nexus/venv.
+# Needs group nexus and /etc/nexus/nexus.env (server/deploy/setup-ti.sh creates them),
+# and the checkout in /opt/nexus/repo + venv in /opt/nexus/venv (server/README.md steps;
+# setup-ti.sh only checks that they exist). Run only one worker.
 #   useradd --system --no-create-home --shell /usr/sbin/nologin --gid nexus nexus-response
 #   cp server/systemd/nexus-response.service /etc/systemd/system/
 #   systemctl daemon-reload && systemctl enable --now nexus-response
 # Rollback: systemctl disable --now nexus-response; rm the unit; daemon-reload.
 # Emergency: nft flush set inet nexus nexus_block_dst   (every element also has a timeout)
+# After a flush, send an unblock for each active block (the database still has them).
 # A ruleset reload empties the set and this worker puts active blocks back only at
 # start-up: reload with `nft -c -f /etc/nftables.conf && nft -f /etc/nftables.conf`,
 # then `systemctl restart nexus-response` (PartOf also restarts it with nftables).
