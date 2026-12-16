@@ -3,6 +3,7 @@ import { useRevalidator } from "react-router-dom";
 import { Background, Controls, Position, ReactFlow, type Edge, type Node } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { pinCandidate } from "./api";
+import {fixtureMode, SessionError, type Session} from "./session";
 import type { components } from "./schema";
 
 type View = components["schemas"]["server_incident_view.schema"];
@@ -60,7 +61,7 @@ export function IncidentGraph({incident, server}: View) {
   </section>;
 }
 
-function PinForm({incident, connection, candidates}: {incident: string; connection: string;
+function PinForm({incident, connection, candidates, session}: {incident: string; connection: string; session: Session | null;
   candidates: NonNullable<View["server"]["correlations"][number]["candidates"]>}) {
   const [choice, setChoice] = useState("");
   const [note, setNote] = useState("");
@@ -71,8 +72,16 @@ function PinForm({incident, connection, candidates}: {incident: string; connecti
     event.preventDefault();
     if (!note.trim() || !choice || busy) return;
     setBusy(true); setError("");
-    try { await pinCandidate(incident, connection, choice, note.trim()); router.revalidate(); }
-    catch (e) { setError(e instanceof Error ? e.message : "Pin failed"); }
+    try {
+      await pinCandidate(incident, connection, choice, note.trim(), session);
+      router.revalidate();
+    } catch (failure) {
+      if (failure instanceof SessionError && failure.status === 403) {
+        setError("The gateway denied this pin. Check your role and sign in again if needed.");
+      } else if (!(failure instanceof SessionError && failure.status === 401 && session)) {
+        setError(failure instanceof SessionError ? `Pin failed (HTTP ${failure.status}).` : "Unable to reach the gateway.");
+      }
+    }
     finally { setBusy(false); }
   }}>
     <label>Candidate <select required value={choice} onChange={e => setChoice(e.target.value)}>
@@ -84,7 +93,8 @@ function PinForm({incident, connection, candidates}: {incident: string; connecti
   </form>;
 }
 
-export function Connections({incident, server}: View) {
+export function Connections({incident, server, session}: View & {session: Session | null}) {
+  const mayPin = fixtureMode || session?.role === "responder";
   return <section><h2>Connections</h2>{!incident.connections.length && <p>No host connections recorded.</p>}
     {incident.connections.map(c => {
       const r = server.correlations.find(row => row.connection_id === c.connection_id);
@@ -95,7 +105,13 @@ export function Connections({incident, server}: View) {
         {r?.basis} {r?.note}
         {r?.state === "pending" && <p>Waiting for gateway correlation.</p>}
         {r?.state === "unmatched" && <p>No matching gateway connection was found.</p>}
-        {r?.state === "ambiguous" && (r.candidates?.length ? <PinForm incident={incident.incident_id} connection={c.connection_id} candidates={r.candidates}/> : <p>No candidates supplied.</p>)}
+        {r?.state === "ambiguous" && (r.candidates?.length ? <>
+          {mayPin ? <PinForm key={incident.incident_id} incident={incident.incident_id}
+            connection={c.connection_id} candidates={r.candidates} session={session}/>
+            : <ul>{r.candidates.map(candidate => <li key={candidate.gateway_connection_id}>
+              {candidate.gateway_connection_id} · score {candidate.score}
+            </li>)}</ul>}
+        </> : <p>No candidates supplied.</p>)}
         {r?.state === "matched" && !g && <p>Gateway record unavailable: {r.gateway_connection_id}</p>}
         {g && <><h4>{g.gateway_connection_id}</h4><p>{g.first_seen_utc} → {g.last_seen_utc ?? "ongoing"}</p>
           <p>Original: {g.bytes_orig ?? "—"} bytes / {g.packets_orig ?? "—"} packets · Reply: {g.bytes_reply ?? "—"} bytes / {g.packets_reply ?? "—"} packets</p></>}

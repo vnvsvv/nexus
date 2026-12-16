@@ -14,10 +14,19 @@ In a second PowerShell terminal, from dashboard/, run:
 
 Open the printed loopback address and select the fixture incident. The browser requests the incident list and detail from the same origin. The Vite development proxy attaches the explicitly configured mock token to GET requests to the local fixture API. An unset token produces an unauthenticated request. Use only the disposable mock credential here.
 
-## Lab deployment proposal for Rakan
+## Gateway deployment
 
-Serve the dashboard and /api/v1 on one HTTPS origin. The gateway should authenticate each analyst, issue a Secure, HttpOnly, SameSite session cookie, and authorize incident reads for that analyst. Keep any upstream service credential on the gateway. Rakan and Bashar should agree on session issuance, expiry and authorization before connecting the SPA to the lab. The standalone static build expects a same-origin API and history fallback for UI routes.
+Run `npm ci` and `npm run build`, then point the gateway's `NEXUS_DASHBOARD_DIST` at `dashboard/dist`. Add the gateway's HTTPS origin to `NEXUS_ALLOWED_ORIGINS` and open `/ui/`. The gateway serves the SPA and handles its session cookie. The dashboard checks the session before loading incident data, keeps the CSRF token in memory, and returns to sign-in at the advertised absolute expiry or when the gateway rejects a protected request with a 401 (including idle expiry or revocation).
+
+For local integration development, set `NEXUS_GATEWAY_URL` to the HTTPS gateway origin and run `npm run dev` with the mock token unset. Add the exact loopback Vite origin to the development gateway's `NEXUS_ALLOWED_ORIGINS` and trust the gateway's certificate (for example with `NODE_EXTRA_CA_CERTS` set before starting Vite). The proxy forwards `/auth` and `/api/v1` to that gateway and leaves the browser's Origin intact.
+
+### Verify against a test gateway
+
+1. Sign in as a viewer, open an ambiguous incident, and confirm candidates are visible. A viewer should have no Pin form. Confirm reload restores the session and the incident route.
+2. Sign out, then sign in as a responder. On a disposable ambiguous incident, choose a candidate, enter an analyst note, and pin it. Check that the subsequent incident read shows the chosen gateway record and inferred correlation.
+3. With a responder session, confirm the gateway rejects a pin request missing the CSRF header. With a viewer session and a valid CSRF header, confirm it rejects the same pin.
+4. Check that sign-out revokes the session. With reduced timeouts on a test gateway, check absolute expiry while the page is open and idle expiry on the next protected request.
 
 ## Checks
 
-Run npm run gen:types after contract changes. npm run typecheck runs strict TypeScript checks. npm run build checks types and builds the production assets.
+Run `npm run gen:types` after contract changes. `npm run typecheck` runs strict TypeScript checks, `npm test` checks session request behavior, and `npm run build` builds the production assets.

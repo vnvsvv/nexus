@@ -1,13 +1,11 @@
-import React from "react";
+import {useEffect, useState, type ReactNode} from "react";
 import { createRoot } from "react-dom/client";
-import { createBrowserRouter, RouterProvider, Link, Outlet, Navigate, useLoaderData, useRouteError, isRouteErrorResponse } from "react-router-dom";
+import { createBrowserRouter, RouterProvider, Link, Navigate, useLoaderData, useRouteError, isRouteErrorResponse } from "react-router-dom";
 import { getIncident, listIncidents } from "./api";
 import { IncidentGraph, Connections } from "./IncidentEvidence";
+import {SessionGate} from "./SessionGate";
+import {type Session} from "./session";
 import "./style.css";
-
-function Layout() {
-  return <><header><b>NEXUS</b><span>Incident workspace</span></header><main><Outlet/></main></>;
-}
 
 function ErrorView({ detail = false }: { detail?: boolean }) {
   const error = useRouteError();
@@ -25,7 +23,7 @@ function List() {
         <div className="meta">{Object.entries(i.correlation_summary).map(([k,v]) => <span key={k}>{k.replaceAll("_"," ")} {v}</span>)}<span>Local response: {i.local_response_status || "unreported"}</span></div></article>)}</>;
 }
 
-function Detail() {
+function Detail({session}: {session: Session | null}) {
   const view = useLoaderData() as Awaited<ReturnType<typeof getIncident>>;
   const {incident} = view;
   const events = [...incident.evidence].sort((a,b) => a.event.timestamp_utc.localeCompare(b.event.timestamp_utc));
@@ -34,14 +32,28 @@ function Detail() {
     <p>{incident.endpoint_id} · {incident.os} · {incident.detected_at_utc}</p>
     <IncidentGraph {...view}/><section><h2>Evidence timeline</h2>{events.length === 0 && <p>No events recorded.</p>}
       {events.map(e => <div className="row" key={e.event_id}><time>{e.event.timestamp_utc.slice(11)} </time><div><b>{e.event.event_type.replaceAll("_"," ")}</b> · {e.role}<p>{e.event.file?.path || e.event.command_line || e.event.binary || e.event_id}</p></div></div>)}</section>
-    <Connections {...view}/>
+    <Connections {...view} session={session}/>
     <section><h2>Evidence gaps</h2>{incident.gaps.length ? incident.gaps.map((g,i) => <p key={i}><b>{g.code}</b> · {g.message}</p>) : <p>No gaps recorded.</p>}</section>
     <details><summary>Full incident record</summary><pre>{JSON.stringify(view,null,2)}</pre></details></>;
 }
 
-const router = createBrowserRouter([{path:"/",element:<Layout/>,children:[
-  {index:true,element:<Navigate replace to="/incidents"/>},
-  {path:"incidents",loader:({request}) => listIncidents(request.signal),element:<List/>,errorElement:<ErrorView/>},
-  {path:"incidents/:id",loader:({params,request}) => getIncident(params.id!,request.signal),element:<Detail/>,errorElement:<ErrorView detail/>},
-]}]);
-createRoot(document.getElementById("root")!).render(<React.StrictMode><RouterProvider router={router} fallbackElement={<p>Loading incidents…</p>}/></React.StrictMode>);
+function Workspace({session, account}: {session: Session | null; account: ReactNode}) {
+  const [router, setRouter] = useState<ReturnType<typeof createBrowserRouter>>();
+  useEffect(() => {
+    const incidentRouter = createBrowserRouter([
+      {path: "/", element: <Navigate replace to="/incidents"/>},
+      {path: "incidents", loader: ({request}) => listIncidents(request.signal, session), element: <List/>, errorElement: <ErrorView/>},
+      {path: "incidents/:id", loader: ({params, request}) => getIncident(params.id!, request.signal, session), element: <Detail session={session}/>, errorElement: <ErrorView detail/>},
+    ], {basename: import.meta.env.BASE_URL});
+    setRouter(incidentRouter);
+    return () => incidentRouter.dispose();
+  }, [session]);
+
+  const loading = <p role="status">Loading incidents…</p>;
+  return <><header><b>NEXUS</b><span>Incident workspace</span>{account}</header>
+    <main>{router ? <RouterProvider router={router} fallbackElement={loading}/> : loading}</main></>;
+}
+
+createRoot(document.getElementById("root")!).render(
+  <SessionGate>{(session, account) => <Workspace session={session} account={account}/>}</SessionGate>,
+);
