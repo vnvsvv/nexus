@@ -27,6 +27,10 @@ For local integration development, set `NEXUS_GATEWAY_URL` to the HTTPS gateway 
 3. With a responder session, confirm the gateway rejects a pin request missing the CSRF header. With a viewer session and a valid CSRF header, confirm it rejects the same pin.
 4. Check that sign-out revokes the session. With reduced timeouts on a test gateway, check absolute expiry while the page is open and idle expiry on the next protected request.
 
+### Response checks in the lab
+
+Viewers and the fixture UI see history only. With a test responder, open a process or destination preview, inspect the exact JSON, and cancel with Escape. Only a confirmed dry run submits a command. Both block actions simulate a destination-wide block across sources. Use the block command ID for an unblock preview. Verify the gateway receipt and history separately. Check history before retrying a lost request.
+
 ## Checks
 
 Run `npm run gen:types` after contract changes. `npm run typecheck` runs strict TypeScript checks, `npm test` checks session request behavior, and `npm run build` builds the production assets.

@@ -6,6 +6,7 @@ import { IncidentGraph, Connections } from "./IncidentEvidence";
 import {SessionGate} from "./SessionGate";
 import {type Session} from "./session";
 import "./style.css";
+import {ResponsePanel} from "./ResponsePanel";
 
 function ErrorView({ detail = false }: { detail?: boolean }) {
   const error = useRouteError();
@@ -34,6 +35,7 @@ function Detail({session}: {session: Session | null}) {
       {events.map(e => <div className="row" key={e.event_id}><time>{e.event.timestamp_utc.slice(11)} </time><div><b>{e.event.event_type.replaceAll("_"," ")}</b> · {e.role}<p>{e.event.file?.path || e.event.command_line || e.event.binary || e.event_id}</p></div></div>)}</section>
     <Connections {...view} session={session}/>
     <section><h2>Evidence gaps</h2>{incident.gaps.length ? incident.gaps.map((g,i) => <p key={i}><b>{g.code}</b> · {g.message}</p>) : <p>No gaps recorded.</p>}</section>
+    <ResponsePanel key={incident.incident_id} view={view} session={session}/>
     <details><summary>Full incident record</summary><pre>{JSON.stringify(view,null,2)}</pre></details></>;
 }
 
