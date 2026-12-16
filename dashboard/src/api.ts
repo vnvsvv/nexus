@@ -1,6 +1,8 @@
 import createClient from "openapi-fetch";
 import type { paths } from "./schema";
-import { checkAfterForbidden, fixtureMode, SessionError, type Session } from "./session";
+import { fixtureMode, SessionError, type Session } from "./session";
+
+import { checkAfterForbidden } from "./session";
 
 const client = createClient<paths>({
   baseUrl: "/api/v1",
