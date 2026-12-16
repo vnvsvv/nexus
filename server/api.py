@@ -1410,10 +1410,14 @@ def _pin_body(body: Any, incident_id: str, connection_id: str) -> tuple[str, str
     ]
     errors += [f"{k}: unknown field" for k in sorted(body) if k not in _PIN_FIELDS]
     if errors:
-        raise ApiError(400, "schema validation failed", errors)
+        raise ApiError(400, "schema validation failed", errors[:20])
     if not body["gateway_connection_id"]:
         errors.append("gateway_connection_id: must not be empty")
-    if len(body["note"]) > PIN_NOTE_MAX:
+    # The note is the only record of why the analyst chose this candidate.
+    note = body["note"].strip()
+    if not note:
+        errors.append("note: must not be blank")
+    if len(note) > PIN_NOTE_MAX:
         errors.append(f"note: at most {PIN_NOTE_MAX} characters")
     # NUL and id length in the body and the path -> 400, not a database error.
     errors += check_document(
@@ -1421,7 +1425,7 @@ def _pin_body(body: Any, incident_id: str, connection_id: str) -> tuple[str, str
     )
     if errors:
         raise ApiError(400, "payload rejected", errors[:20])
-    return body["gateway_connection_id"], body["note"]
+    return body["gateway_connection_id"], note
 
 
 def _pin(
@@ -1450,6 +1454,9 @@ def _pin(
                 db.incidents.c.incident_id,
                 db.incidents.c.incident_version,
             ).where(db.incidents.c.incident_id == incident_id)
+            # FOR SHARE: a new incident version cannot be stored before this commits,
+            # so the pin never lands on a version that is no longer current.
+            .with_for_update(read=True)
         ).first()
         if inc is None:
             raise ApiError(404, "incident not found")
@@ -1484,9 +1491,7 @@ def _pin(
                 "not a stored candidate of this correlation",
                 [gateway_connection_id],
             )
-        text = (
-            f"analyst pinned by {who}: {note}" if note else f"analyst pinned by {who}"
-        )
+        text = f"analyst pinned by {who}: {note}"
         corr = correlator.pin(
             connection_id,
             gateway_connection_id,
