@@ -31,9 +31,12 @@ test("dashboard uses cookie sessions and protects pin and logout requests", asyn
     appType: "custom",
   });
   try {
-    const {getSession, signIn, signOut} = await vite.ssrLoadModule("/src/session.ts");
+    const {getSession, signIn, signOut, loginFailure, SessionError} = await vite.ssrLoadModule("/src/session.ts");
     const {getIncident, listIncidents, pinCandidate, watchUnauthorized} = await vite.ssrLoadModule("/src/api.ts");
     const signal = new AbortController().signal;
+    assert.match(loginFailure(new SessionError(403)), /NEXUS_ALLOWED_ORIGINS/);
+    assert.match(loginFailure(new SessionError(401)), /Invalid username/);
+    assert.match(loginFailure(new Error()), /connection/);
 
     assert.deepEqual(await getSession(signal), gatewaySession);
     assert.equal(new URL(requests.at(-1).url).pathname, "/auth/session");

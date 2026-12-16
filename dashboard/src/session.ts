@@ -14,6 +14,14 @@ export class SessionError extends Error {
   }
 }
 
+export function loginFailure(error: unknown) {
+  if (error instanceof SessionError) {
+    if (error.status === 401) return "Invalid username or password.";
+    if (error.status === 403) return "Sign-in blocked. Ask the gateway administrator to add this site's origin to NEXUS_ALLOWED_ORIGINS.";
+  }
+  return "Sign-in failed. Check the gateway connection and try again.";
+}
+
 async function authRequest(path: string, options?: RequestInit) {
   const response = await fetch("/auth/" + path, {
     ...options, credentials: "same-origin", cache: "no-store",

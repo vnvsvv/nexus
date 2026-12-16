@@ -1,5 +1,5 @@
 import {useEffect, useState, type ReactNode} from "react";
-import {fixtureMode, getSession, SessionError, signIn, signOut, type Session} from "./session";
+import {fixtureMode, getSession, loginFailure, SessionError, signIn, signOut, type Session} from "./session";
 import {watchUnauthorized} from "./api";
 
 type Status =
@@ -26,9 +26,7 @@ function Login({expired, onSession}: {expired?: boolean; onSession: (session: Se
       try {
         onSession(await signIn(String(fields.get("username") ?? ""), password));
       } catch (failure) {
-        setError(failure instanceof SessionError && failure.status === 401
-          ? "Invalid username or password."
-          : "Sign-in failed. Check the gateway connection and try again.");
+        setError(loginFailure(failure));
       } finally {
         setBusy(false);
       }

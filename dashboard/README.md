@@ -12,7 +12,7 @@ In a second PowerShell terminal, from dashboard/, run:
     npm ci
     npm run dev
 
-Open the printed loopback address and select the fixture incident. The browser requests the incident list and detail from the same origin. The Vite development proxy attaches the explicitly configured mock token to GET requests to the local fixture API. An unset token produces an unauthenticated request. Use only the disposable mock credential here.
+Open the printed loopback address and select the fixture incident. The browser requests the incident list and detail from the same origin. The Vite development proxy attaches the explicitly configured mock token to incident GET requests and pin POST requests to the local fixture API. Without the mock token the dashboard uses browser sessions. Use only the disposable mock credential here.
 
 ## Gateway deployment
 
