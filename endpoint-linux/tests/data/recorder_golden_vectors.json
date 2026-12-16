@@ -1,0 +1,371 @@
+{
+ "format": "nexus-recorder-digest-golden-vectors",
+ "version": 1,
+ "algorithm": [
+  "obj = HostEvent.model_dump(mode='json', by_alias=True, exclude_none=True) (already given here)",
+  "text = json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)",
+  "data = text.encode('utf-8') (strict: a lone surrogate is an error)",
+  "event_sha256 = sha256(data).hexdigest() (64 lowercase hex)",
+  "Numbers are written as Python writes them; version 1.0 supports Python writers and readers only."
+ ],
+ "positive": [
+  {
+   "name": "minimal_ascii",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3"
+   },
+   "canonical_json": "{\"binary\":\"/usr/bin/python3\",\"endpoint_id\":\"linux-vm-01\",\"event_id\":\"linux-vm-01:evt-00000000a001\",\"event_type\":\"process_start\",\"os\":\"linux\",\"pid\":4242,\"process_instance_id\":\"linux-vm-01:p1\",\"schema_version\":\"1.0\",\"timestamp_utc\":\"2026-11-15T10:30:06.000Z\"}",
+   "sha256": "de52830e41cad66176c48de8c463f4af2c27c65a28a57801678f5d2502b6b216"
+  },
+  {
+   "name": "keys_unsorted_nested",
+   "event": {
+    "z": 1,
+    "a": {
+     "y": [
+      3,
+      2,
+      1
+     ],
+     "b": {
+      "d": "x",
+      "c": "y"
+     }
+    },
+    "m": [
+     {
+      "q": 1,
+      "p": 2
+     }
+    ]
+   },
+   "canonical_json": "{\"a\":{\"b\":{\"c\":\"y\",\"d\":\"x\"},\"y\":[3,2,1]},\"m\":[{\"p\":2,\"q\":1}],\"z\":1}",
+   "sha256": "51fd93f8f9a3c3d9f52479ef16582f40c24c6c46f7ced1c759ce2b0608086a69"
+  },
+  {
+   "name": "unicode_precomposed_e_acute",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3",
+    "attributes": {
+     "note": "caf\u00e9"
+    }
+   },
+   "canonical_json": "{\"attributes\":{\"note\":\"caf\u00e9\"},\"binary\":\"/usr/bin/python3\",\"endpoint_id\":\"linux-vm-01\",\"event_id\":\"linux-vm-01:evt-00000000a001\",\"event_type\":\"process_start\",\"os\":\"linux\",\"pid\":4242,\"process_instance_id\":\"linux-vm-01:p1\",\"schema_version\":\"1.0\",\"timestamp_utc\":\"2026-11-15T10:30:06.000Z\"}",
+   "sha256": "e7ee1d1b5d859d52fa9949fccc6e6855be16719b258b59b4762aa4bb5cc34858"
+  },
+  {
+   "name": "unicode_decomposed_e_acute",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3",
+    "attributes": {
+     "note": "cafe\u0301"
+    }
+   },
+   "canonical_json": "{\"attributes\":{\"note\":\"cafe\u0301\"},\"binary\":\"/usr/bin/python3\",\"endpoint_id\":\"linux-vm-01\",\"event_id\":\"linux-vm-01:evt-00000000a001\",\"event_type\":\"process_start\",\"os\":\"linux\",\"pid\":4242,\"process_instance_id\":\"linux-vm-01:p1\",\"schema_version\":\"1.0\",\"timestamp_utc\":\"2026-11-15T10:30:06.000Z\"}",
+   "sha256": "aff0383beff92255c282fde41448e4184bced5cdd549345f70c2fcc6c7e45a66"
+  },
+  {
+   "name": "unicode_astral_and_cjk",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3",
+    "attributes": {
+     "note": "\ud83d\ude00 \u65e5\u672c\u8a9e"
+    }
+   },
+   "canonical_json": "{\"attributes\":{\"note\":\"\ud83d\ude00 \u65e5\u672c\u8a9e\"},\"binary\":\"/usr/bin/python3\",\"endpoint_id\":\"linux-vm-01\",\"event_id\":\"linux-vm-01:evt-00000000a001\",\"event_type\":\"process_start\",\"os\":\"linux\",\"pid\":4242,\"process_instance_id\":\"linux-vm-01:p1\",\"schema_version\":\"1.0\",\"timestamp_utc\":\"2026-11-15T10:30:06.000Z\"}",
+   "sha256": "29b05c49ecc5e65010442e94e0b1df8dc5e9e423c31baef1633b726437316bb6"
+  },
+  {
+   "name": "unicode_line_separator_raw",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3",
+    "attributes": {
+     "note": "a\u2028b\u2029c"
+    }
+   },
+   "canonical_json": "{\"attributes\":{\"note\":\"a\u2028b\u2029c\"},\"binary\":\"/usr/bin/python3\",\"endpoint_id\":\"linux-vm-01\",\"event_id\":\"linux-vm-01:evt-00000000a001\",\"event_type\":\"process_start\",\"os\":\"linux\",\"pid\":4242,\"process_instance_id\":\"linux-vm-01:p1\",\"schema_version\":\"1.0\",\"timestamp_utc\":\"2026-11-15T10:30:06.000Z\"}",
+   "sha256": "dd74d56bc95adf7f343be0735fbf8cca5009f9f7a7da818a4ba7d6fb539a1f0a"
+  },
+  {
+   "name": "escapes_and_controls",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3",
+    "attributes": {
+     "note": "quote \" backslash \\ newline \n tab \t bell \u0007 nul \u0000 del \u007f"
+    }
+   },
+   "canonical_json": "{\"attributes\":{\"note\":\"quote \\\" backslash \\\\ newline \\n tab \\t bell \\u0007 nul \\u0000 del \u007f\"},\"binary\":\"/usr/bin/python3\",\"endpoint_id\":\"linux-vm-01\",\"event_id\":\"linux-vm-01:evt-00000000a001\",\"event_type\":\"process_start\",\"os\":\"linux\",\"pid\":4242,\"process_instance_id\":\"linux-vm-01:p1\",\"schema_version\":\"1.0\",\"timestamp_utc\":\"2026-11-15T10:30:06.000Z\"}",
+   "sha256": "a313c09727c0c1f07e411b31462abfa3a6d01a271e03e6f816ef1de0948239c7"
+  },
+  {
+   "name": "integers",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3",
+    "attributes": {
+     "zero": 0,
+     "negative": -17,
+     "big": 9007199254740993,
+     "huge": 123456789012345678901234567890
+    }
+   },
+   "canonical_json": "{\"attributes\":{\"big\":9007199254740993,\"huge\":123456789012345678901234567890,\"negative\":-17,\"zero\":0},\"binary\":\"/usr/bin/python3\",\"endpoint_id\":\"linux-vm-01\",\"event_id\":\"linux-vm-01:evt-00000000a001\",\"event_type\":\"process_start\",\"os\":\"linux\",\"pid\":4242,\"process_instance_id\":\"linux-vm-01:p1\",\"schema_version\":\"1.0\",\"timestamp_utc\":\"2026-11-15T10:30:06.000Z\"}",
+   "sha256": "5f6dd4987aa9ead9138d3564b9050be3807f28884cc503bc5005be9622c65c9c"
+  },
+  {
+   "name": "floats",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3",
+    "attributes": {
+     "half": 1.5,
+     "tenth": 0.1,
+     "tiny": 1e-07,
+     "large": 1e+16,
+     "one": 1.0,
+     "negzero": -0.0,
+     "third": 0.3333333333333333
+    }
+   },
+   "canonical_json": "{\"attributes\":{\"half\":1.5,\"large\":1e+16,\"negzero\":-0.0,\"one\":1.0,\"tenth\":0.1,\"third\":0.3333333333333333,\"tiny\":1e-07},\"binary\":\"/usr/bin/python3\",\"endpoint_id\":\"linux-vm-01\",\"event_id\":\"linux-vm-01:evt-00000000a001\",\"event_type\":\"process_start\",\"os\":\"linux\",\"pid\":4242,\"process_instance_id\":\"linux-vm-01:p1\",\"schema_version\":\"1.0\",\"timestamp_utc\":\"2026-11-15T10:30:06.000Z\"}",
+   "sha256": "0bf5a70797a52591696fbf541dc9cc25e9498e04a61787db569b166e6ad04780"
+  },
+  {
+   "name": "booleans_and_empty_containers",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3",
+    "attributes": {
+     "flag": true,
+     "off": false,
+     "empty_list": [],
+     "empty_map": {}
+    }
+   },
+   "canonical_json": "{\"attributes\":{\"empty_list\":[],\"empty_map\":{},\"flag\":true,\"off\":false},\"binary\":\"/usr/bin/python3\",\"endpoint_id\":\"linux-vm-01\",\"event_id\":\"linux-vm-01:evt-00000000a001\",\"event_type\":\"process_start\",\"os\":\"linux\",\"pid\":4242,\"process_instance_id\":\"linux-vm-01:p1\",\"schema_version\":\"1.0\",\"timestamp_utc\":\"2026-11-15T10:30:06.000Z\"}",
+   "sha256": "10f6d2e9e12674820342e038eb2d9697072274adb6c797d625d9cd34863d928e"
+  },
+  {
+   "name": "string_key_ordering_by_codepoint",
+   "event": {
+    "b": 1,
+    "B": 2,
+    "\u00e9": 3,
+    "a": 4,
+    "_": 5,
+    "1": 6
+   },
+   "canonical_json": "{\"1\":6,\"B\":2,\"_\":5,\"a\":4,\"b\":1,\"\u00e9\":3}",
+   "sha256": "b6ac73a78f1b8e3ce9b06dd54588878966d419a2b271c33423a4f50276d88566"
+  },
+  {
+   "name": "real_host_event_from_fixture",
+   "host_event_input": {
+    "schema_version": "1.0",
+    "event_id": "windows-vm-01:evt-00000000a001",
+    "endpoint_id": "windows-vm-01",
+    "os": "windows",
+    "timestamp_utc": "2026-11-15T10:30:10.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "windows-vm-01:{8f3c1a2e-1111-6a3f-0000-000000000100}",
+    "parent_process_instance_id": "windows-vm-01:{explorer-placeholder}",
+    "pid": 5120,
+    "ppid": 3344,
+    "binary": "C:\\Windows\\System32\\cmd.exe",
+    "command_line": "cmd.exe /c C:\\Lab\\scenarios\\w1.cmd",
+    "user": "LAB\\student",
+    "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "process_start_time_utc": "2026-11-15T10:30:10.000Z",
+    "attributes": {
+     "sensor": "sysmon",
+     "sensor_event_id": 1
+    }
+   },
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "windows-vm-01:evt-00000000a001",
+    "endpoint_id": "windows-vm-01",
+    "os": "windows",
+    "timestamp_utc": "2026-11-15T10:30:10.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "windows-vm-01:{8f3c1a2e-1111-6a3f-0000-000000000100}",
+    "parent_process_instance_id": "windows-vm-01:{explorer-placeholder}",
+    "pid": 5120,
+    "ppid": 3344,
+    "binary": "C:\\Windows\\System32\\cmd.exe",
+    "command_line": "cmd.exe /c C:\\Lab\\scenarios\\w1.cmd",
+    "user": "LAB\\student",
+    "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "process_start_time_utc": "2026-11-15T10:30:10.000Z",
+    "attributes": {
+     "sensor": "sysmon",
+     "sensor_event_id": 1
+    }
+   },
+   "canonical_json": "{\"attributes\":{\"sensor\":\"sysmon\",\"sensor_event_id\":1},\"binary\":\"C:\\\\Windows\\\\System32\\\\cmd.exe\",\"command_line\":\"cmd.exe /c C:\\\\Lab\\\\scenarios\\\\w1.cmd\",\"endpoint_id\":\"windows-vm-01\",\"event_id\":\"windows-vm-01:evt-00000000a001\",\"event_type\":\"process_start\",\"os\":\"windows\",\"parent_process_instance_id\":\"windows-vm-01:{explorer-placeholder}\",\"pid\":5120,\"ppid\":3344,\"process_instance_id\":\"windows-vm-01:{8f3c1a2e-1111-6a3f-0000-000000000100}\",\"process_start_time_utc\":\"2026-11-15T10:30:10.000Z\",\"schema_version\":\"1.0\",\"sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"timestamp_utc\":\"2026-11-15T10:30:10.000Z\",\"user\":\"LAB\\\\student\"}",
+   "sha256": "e214e2d5bfa2fba6d08d9c0a67370a26ef2ef903fa5f50799e0a2408bc552c6f"
+  }
+ ],
+ "negative": [
+  {
+   "name": "nan",
+   "raw_json": "{\"event_id\": \"x\", \"attributes\": {\"v\": NaN}}",
+   "expect": "reject"
+  },
+  {
+   "name": "positive_infinity",
+   "raw_json": "{\"event_id\": \"x\", \"attributes\": {\"v\": Infinity}}",
+   "expect": "reject"
+  },
+  {
+   "name": "negative_infinity",
+   "raw_json": "{\"event_id\": \"x\", \"attributes\": {\"v\": -Infinity}}",
+   "expect": "reject"
+  },
+  {
+   "name": "lone_high_surrogate",
+   "raw_json": "{\"event_id\": \"x\", \"attributes\": {\"v\": \"\ud800\"}}",
+   "expect": "reject"
+  },
+  {
+   "name": "lone_low_surrogate_in_key",
+   "raw_json": "{\"event_id\": \"x\", \"attributes\": {\"\udfff\": 1}}",
+   "expect": "reject"
+  }
+ ],
+ "mismatch": [
+  {
+   "name": "content_differs_one_field",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3"
+   },
+   "claimed_sha256": "153f48d4f5db43f4170b35b1e384c5b0870cb658f60b9de778a9454435ce35d6",
+   "expect_match": false
+  },
+  {
+   "name": "digest_uppercase",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3"
+   },
+   "claimed_sha256": "DE52830E41CAD66176C48DE8C463F4AF2C27C65A28A57801678F5D2502B6B216",
+   "expect_match": false
+  },
+  {
+   "name": "digest_truncated",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3"
+   },
+   "claimed_sha256": "de52830e41cad66176c48de8c463f4af",
+   "expect_match": false
+  },
+  {
+   "name": "digest_not_hex",
+   "event": {
+    "schema_version": "1.0",
+    "event_id": "linux-vm-01:evt-00000000a001",
+    "endpoint_id": "linux-vm-01",
+    "os": "linux",
+    "timestamp_utc": "2026-11-15T10:30:06.000Z",
+    "event_type": "process_start",
+    "process_instance_id": "linux-vm-01:p1",
+    "pid": 4242,
+    "binary": "/usr/bin/python3"
+   },
+   "claimed_sha256": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+   "expect_match": false
+  }
+ ]
+}

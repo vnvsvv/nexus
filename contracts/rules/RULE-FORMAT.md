@@ -56,6 +56,8 @@ steps:
 
 `lineage.relation` ∈ `same` (same process as step `of`), `child_of`, `descendant_of` (with `max_depth`, `include_self`). Lineage is evaluated on the endpoint process graph using `process_instance_id` and `PARENT_OF` edges; placeholder nodes count, but a path through a placeholder lowers incident `confidence` to `medium` and records `IDENTITY_INFERRED`.
 
+Sequence semantics (clarification; the format is unchanged). Each step binds a **different** event. `window_seconds` is inclusive and spans the earliest and latest bound **event timestamps**. `ordered: true` orders steps by event timestamp, with equal timestamps ordered by arrival at the engine (never by event id). Any step's event may complete a sequence, so out-of-order delivery is handled. The match time is the latest bound timestamp. The engine's selection between several valid bindings is described in `docs/02-CORRELATION.md` section 3.
+
 ## Predicates (closed set)
 
 | Operator | Applies to | Semantics |
@@ -84,7 +86,12 @@ threshold:
   min_distinct: 15
   window_seconds: 10
 ```
-Fires once per `(rule, process)` per `incident_window_seconds`; all contributing events become `matched` evidence.
+Counts per `(rule, process, group)` within an inclusive sliding window of event time. Fires once per `(rule, process)`
+while repeats keep coming within `incident_window_seconds` (the suppression window slides); a repeat, including the
+same process reaching the threshold for another group, is added as evidence instead. Evidence (`matched`) is one real
+event per counted distinct value (its latest retained event inside the window) plus the triggering event, capped at
+`max_threshold_bindings`, never fewer than `min_distinct` values. `scope: lineage(max_depth)` has no agreed semantics
+yet: the endpoint engine refuses a rule that uses it.
 
 ## Response block
 

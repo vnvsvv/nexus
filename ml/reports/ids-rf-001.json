@@ -1,0 +1,127 @@
+{
+  "dataset": "NF-UNSW-NB15-v2.csv",
+  "rows_read": 2390275,
+  "rows_dropped": 0,
+  "random_state": 42,
+  "features": [
+    "protocol",
+    "l4_dst_port",
+    "in_bytes",
+    "out_bytes",
+    "in_pkts",
+    "out_pkts",
+    "flow_duration_ms",
+    "duration_in_ms",
+    "duration_out_ms",
+    "tcp_flags",
+    "client_tcp_flags",
+    "server_tcp_flags",
+    "longest_flow_pkt",
+    "shortest_flow_pkt",
+    "mean_pkt_size",
+    "src_to_dst_second_bytes",
+    "dst_to_src_second_bytes",
+    "src_to_dst_avg_throughput",
+    "dst_to_src_avg_throughput",
+    "num_pkts_up_to_128_bytes",
+    "num_pkts_128_to_256_bytes",
+    "num_pkts_256_to_512_bytes",
+    "num_pkts_512_to_1024_bytes",
+    "num_pkts_1024_to_1514_bytes"
+  ],
+  "rate_caps": {
+    "src_to_dst_second_bytes": 397186688.79979664,
+    "dst_to_src_second_bytes": 1094788000.0,
+    "src_to_dst_avg_throughput": 3171872000.0,
+    "dst_to_src_avg_throughput": 8758304000.0
+  },
+  "splits": {
+    "train": {
+      "rows": 1673192,
+      "attack": 66537,
+      "benign": 1606655
+    },
+    "validation": {
+      "rows": 358541,
+      "attack": 14258,
+      "benign": 344283
+    },
+    "test": {
+      "rows": 358542,
+      "attack": 14258,
+      "benign": 344284
+    }
+  },
+  "model_version": "ids-rf-001",
+  "feature_version": "nf-lite-1",
+  "threshold": 0.06000777864067201,
+  "target_fpr": 0.01,
+  "validation_fpr": 0.004603770735121978,
+  "metrics": {
+    "precision": 0.8976263929988038,
+    "recall": 0.9999298639360359,
+    "f1": 0.946020370923327,
+    "roc_auc": 0.999768196360588,
+    "average_precision": 0.9933330122472168,
+    "test_fpr": 0.0047228450930046125,
+    "confusion_matrix": [
+      [
+        342658,
+        1626
+      ],
+      [
+        1,
+        14257
+      ]
+    ],
+    "attack_family_recall": {
+      "Analysis": 1.0,
+      "Backdoor": 1.0,
+      "DoS": 1.0,
+      "Exploits": 1.0,
+      "Fuzzers": 0.9997007779772591,
+      "Generic": 1.0,
+      "Reconnaissance": 1.0,
+      "Shellcode": 1.0,
+      "Worms": 1.0
+    }
+  },
+  "sklearn_version": "1.6.1",
+  "training_seconds": 162.34310918699998,
+  "feature_importances": {
+    "protocol": 0.017869871704027554,
+    "l4_dst_port": 0.021065141195524956,
+    "in_bytes": 0.02034541558128571,
+    "out_bytes": 0.05839726835548322,
+    "in_pkts": 0.03359770814626302,
+    "out_pkts": 0.06522416370241549,
+    "flow_duration_ms": 0.00037215619861568613,
+    "duration_in_ms": 0.0004730196416728276,
+    "duration_out_ms": 0.0003214494203497473,
+    "tcp_flags": 0.06267547071375691,
+    "client_tcp_flags": 0.035355362702831836,
+    "server_tcp_flags": 0.17966080396575157,
+    "longest_flow_pkt": 0.012064078984639827,
+    "shortest_flow_pkt": 0.22880950111726597,
+    "mean_pkt_size": 0.020664804610887662,
+    "src_to_dst_second_bytes": 0.015094955352668011,
+    "dst_to_src_second_bytes": 0.06315914609997136,
+    "src_to_dst_avg_throughput": 0.015223378668076685,
+    "dst_to_src_avg_throughput": 0.07993713973148803,
+    "num_pkts_up_to_128_bytes": 0.059826476543683456,
+    "num_pkts_128_to_256_bytes": 0.005454781318993958,
+    "num_pkts_256_to_512_bytes": 0.0024976389573596,
+    "num_pkts_512_to_1024_bytes": 0.0003826889134943936,
+    "num_pkts_1024_to_1514_bytes": 0.0015275783734925987
+  },
+  "run_url": "https://www.kaggle.com/code/basharshwawrah/notebook9ab5776cd3?scriptVersionId=376088687",
+  "model_sha256": "a4c532d2738cf394fd65e8b8967a77a9f4060f8b94fceb254c03eb4a0d68ef93",
+  "local_smoke_check": {
+    "python": "3.11.9",
+    "sklearn": "1.6.1",
+    "sample": "first exported test row",
+    "label": "benign",
+    "score": 0.0,
+    "matched_kaggle": true
+  }
+}

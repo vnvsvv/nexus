@@ -81,7 +81,7 @@ OS-agnostic. Input: `HostEvent` objects. Output: `Incident` objects, `ResponseRe
 |---|---|
 | `api_service` (FastAPI + uvicorn, HTTPS 8443) | Implements `contracts/openapi.yaml`: incident upsert, heartbeat, command polling, results, dashboard read APIs, SSE stream, static `/ui`. Bearer auth per endpoint and for the dashboard. |
 | `connection_registry` | Runs `conntrack -E -e NEW,DESTROY -o timestamp,extended`, parses lines, writes `gateway_connections` (NEW → first_seen; DESTROY → last_seen, byte/packet counters). Resolves `src_endpoint_id` / `dst_endpoint_id` by IP map. |
-| `flow_service` | One `NFStreamer` per internal interface (`idle_timeout=15`, `active_timeout=60`, `statistical_analysis=True`, `n_dissections=20`, custom `NFPlugin` for packet-size bins). Computes `nf-lite-1` features, calls `nexus_ml.FlowClassifier`, writes `gateway_flows`, links each flow to its `gateway_connections` row (5-tuple, time overlap, dedupe across interfaces), emits `network_alert` when label = suspicious and no incident references the tuple. |
+| `flow_service` | One `NFStreamer` per internal interface (`idle_timeout=15`, `active_timeout=60`, `statistical_analysis=True`, `n_dissections=20`, custom `NFPlugin` for packet-size bins). Computes `nf-lite-1` features, calls `nexus_ml.FlowClassifier`, writes `gateway_flows`, links each flow to its `gateway_connections` row (5-tuple, time overlap, dedupe across interfaces), emits one `network_alert` per connection when a routed, linked, primary flow is labelled suspicious (incident from the correlator's match, docs/02 §5.4). |
 | `correlator` | On incident upsert and on new registry rows: match algorithm in `02-CORRELATION.md`; writes `incident_correlations`; adds `NETWORK_FLOW` relationships into the server-side incident view; maintains `pending` retries. |
 | `ti_service` | Loads offline feeds (abuse.ch MalwareBazaar hashes, Feodo IPs, URLhaus) into `ti_indicators`; async enrichment of incident hashes/IPs/domains; VirusTotal v3 file lookup with persistent cache and rate limiter. |
 | `response_controller` | Creates `ResponseCommand`s for endpoints (queued, polled); executes gateway `block_connection`/`unblock` via an nftables set with timeout; records `response_history`. |
@@ -128,7 +128,7 @@ Each endpoint subnet contains exactly one host, so all its non-loopback traffic 
 7. Dashboard receives SSE `incident.updated` and renders the graph: observed edges solid, inferred dashed, NETWORK_FLOW edges in a distinct colour with the ML verdict badge, gaps listed.
 8. Response: rule-declared automatic endpoint action (allowlisted, audited) or manual from the dashboard → `ResponseCommand` → endpoint poll → `ResponseResult` → response history.
 
-**Network-only case:** ML flags a flow, no incident references the tuple → `network_alert` shown on its own page; if a later incident references the tuple, the alert is linked to it.
+**Network-only case:** ML flags a routed, linked flow and no incident is matched to that connection → `network_alert` shown on its own page; when the correlator later matches it, the alert is linked.
 
 ---
 
