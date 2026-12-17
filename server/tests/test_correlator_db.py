@@ -13,7 +13,7 @@ from typing import Any
 
 import psycopg
 import pytest
-from conftest import TEST_DB_URL, load_fixture, requires_db
+from conftest import TEST_DB_URL, listening, load_fixture, requires_db
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
@@ -373,6 +373,66 @@ def test_alert_already_linked_keeps_its_incident(client, engine) -> None:
     post_l1(client)
     assert run_sweep(engine, at(1)) == {"matched": 1}
     assert alert_incident(engine) == "linux-vm-01:INC-OTHER"
+
+
+# ---------- V5d: live incident.updated on nexus_event ----------
+INC_ID = "linux-vm-01:INC-20261115T103007-0001"
+
+
+def test_first_pending_sends_one_event_and_a_repeat_sweep_none(client, engine) -> None:
+    post_l1(client)
+    with listening(engine, db.NOTIFY_EVENT) as first:
+        assert run_sweep(engine, at(1)) == {"pending": 1}
+    with listening(engine, db.NOTIFY_EVENT) as repeat:
+        run_sweep(engine, at(2))
+    [event] = first
+    assert event["type"] == "incident.updated" and event["id"] == INC_ID
+    assert event["payload_summary"] == {
+        "connection_id": load_fixture("incident_linux_l1.json")["connections"][0][
+            "connection_id"
+        ],
+        "correlation": "pending",
+    }
+    assert repeat == []
+
+
+def test_match_event_counts_the_alerts_it_linked(client, engine) -> None:
+    insert_gw(engine)
+    add_alert(engine)
+    post_l1(client)
+    with listening(engine, db.NOTIFY_EVENT) as events:
+        assert run_sweep(engine, at(1)) == {"matched": 1}
+    [event] = events
+    summary = event["payload_summary"]
+    assert (summary["correlation"], summary["gateway_connection_id"]) == (
+        "matched",
+        "gw:conn-00500",
+    )
+    assert summary["alerts_linked"] == 1
+
+
+def test_pending_then_unmatched_sends_two_events(client, engine) -> None:
+    post_l1(client)
+    with listening(engine, db.NOTIFY_EVENT) as events:
+        run_sweep(engine, at(1))
+        run_sweep(engine, at(c.PENDING_RETRY_SECONDS + 1))
+        run_sweep(engine, at(c.PENDING_RETRY_SECONDS + 120))
+    assert [e["payload_summary"]["correlation"] for e in events] == [
+        "pending",
+        "unmatched",
+    ]
+    assert "alerts_linked" not in events[1]["payload_summary"]
+
+
+def test_rolled_back_write_sends_no_event(engine) -> None:
+    with (
+        listening(engine, db.NOTIFY_EVENT) as events,
+        pytest.raises(RuntimeError),
+        engine.begin() as conn,
+    ):
+        db.publish_event(conn, "incident.updated", "x", {"a": 1})
+        raise RuntimeError("roll back")
+    assert events == []
 
 
 # ---------- start-up checks + database outage (G1 follow-ups, Anas P2-P4) ----------

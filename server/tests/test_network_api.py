@@ -440,3 +440,25 @@ def test_event_with_non_string_type_is_dropped() -> None:
     for bad in (["incident.updated"], {"a": 1}, 7):
         payload = json.dumps({"type": bad, "id": "x", "payload_summary": {}})
         assert api._event(None, api.NOTIFY_EVENT, payload) is None
+
+
+def test_stream_carries_the_correlator_match(app, engine) -> None:
+    """V5d end to end: a correlator sweep reaches /stream as incident.updated."""
+    from server import correlator
+
+    doc = load_fixture("incident_linux_l1.json")
+    with live(app) as base, open_stream(base) as lines:
+        with httpx.Client(base_url=base, trust_env=False, timeout=10) as http:
+            r = http.post("/api/v1/incidents", json=doc, headers=_h(LIN))
+            assert r.status_code in (200, 201), r.text
+        assert next_event(lines)["type"] == "incident.created"
+        now = correlator.parse_utc("2026-11-15T10:30:07.000Z")
+        assert correlator.sweep(
+            engine, now=now, endpoint_ips={"linux-vm-01": ("192.168.10.10",)}
+        ) == {"matched": 1}
+        event = next_event(lines)
+    assert event["type"] == "incident.updated" and event["id"] == doc["incident_id"]
+    assert event["payload_summary"]["correlation"] == "matched"
+    assert (
+        event["payload_summary"]["gateway_connection_id"] == GW["gateway_connection_id"]
+    )
