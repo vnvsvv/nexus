@@ -14,7 +14,7 @@ from typing import Any
 
 import psycopg
 import pytest
-from conftest import TEST_DB_URL, load_fixture, requires_db
+from conftest import TEST_DB_URL, listening, load_fixture, requires_db
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
@@ -498,7 +498,13 @@ def test_pin_is_carried_to_the_next_version(ambiguous) -> None:
     assert r.status_code == 200, r.text
     _alert(engine, "alert-b-later", B)  # raised after the pin, before v2
     _post_version(engine, 2)
-    assert _sweep(engine) == {"matched": 1}
+    with listening(engine, db.NOTIFY_EVENT) as events:
+        assert _sweep(engine) == {"matched": 1}
+    [event] = events  # the carried pin sends one incident.updated, as a match does
+    assert event["type"] == "incident.updated" and event["id"] == INC_ID
+    assert event["payload_summary"]["correlation"] == "matched"
+    assert event["payload_summary"]["gateway_connection_id"] == B
+    assert event["payload_summary"]["alerts_linked"] == 1
     v1, v2 = _rows_by_version(engine)[1], _rows_by_version(engine)[2]
     assert (v2.state, v2.gateway_connection_id, v2.basis) == ("matched", B, "inferred")
     assert v2.note == "analyst pinned by user:bob: pcap [carried from v1]"
