@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -649,7 +649,42 @@ def startup_checks(engine: Engine, settings: Any) -> None:
         )
 
 
-def _serve(engine: Engine, settings: Any, loops_left: int | None) -> int:
+def checked_startup(
+    engine: Engine, settings: Any, max_attempts: int | None = None
+) -> None:
+    """startup_checks(), waiting for PostgreSQL if it is not up yet (boot order).
+
+    A failed check (missing uq_inccorr_item) exits with code 1 at once; an unreachable
+    database is retried with the same 1, 2, 4 ... 30 s backoff as run().
+    """
+    delay = 1.0
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            startup_checks(engine, settings)
+            return
+        except StartupCheckError as e:
+            log.error("start-up check failed", extra={"fields": {"reason": str(e)}})
+            raise SystemExit(1) from None
+        except DB_DOWN_ERRORS as e:
+            engine.dispose()
+            if max_attempts is not None and attempts >= max_attempts:
+                raise
+            log.warning(
+                "database unavailable at start-up, retrying",
+                extra={"fields": {"error": type(e).__name__, "retry_s": delay}},
+            )
+            _sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX_SECONDS)
+
+
+def _serve(
+    engine: Engine,
+    settings: Any,
+    loops_left: int | None,
+    on_sweep: Callable[[], None] | None = None,
+) -> int:
     """One database session: LISTEN, then sweep and wait until loops_left is used up.
 
     Returns the number of loops done. Raises one of DB_DOWN_ERRORS when the database
@@ -683,6 +718,8 @@ def _serve(engine: Engine, settings: Any, loops_left: int | None) -> int:
                     },
                 )
             done += 1
+            if on_sweep is not None:
+                on_sweep()  # a completed sweep: the database is back, reset backoff
             if loops_left is not None and done >= loops_left:
                 break
             wait_for_notify(listener, SWEEP_INTERVAL_SECONDS)
@@ -703,11 +740,15 @@ def run(engine: Engine, settings: Any, *, max_loops: int | None = None) -> None:
     """
     loops = 0
     delay = 1.0
+
+    def reset() -> None:
+        nonlocal delay
+        delay = 1.0
+
     while max_loops is None or loops < max_loops:
         left = None if max_loops is None else max_loops - loops
         try:
-            loops += _serve(engine, settings, left)
-            delay = 1.0
+            loops += _serve(engine, settings, left, on_sweep=reset)
         except DB_DOWN_ERRORS as e:
             loops += 1
             engine.dispose()  # drop pooled connections to the old server
@@ -727,11 +768,7 @@ def main() -> None:
     setup_logging()
     settings = load_settings()
     engine = db.get_engine(settings.db_url)
-    try:
-        startup_checks(engine, settings)
-    except StartupCheckError as e:
-        log.error("start-up check failed", extra={"fields": {"reason": str(e)}})
-        raise SystemExit(1) from None
+    checked_startup(engine, settings)
     run(engine, settings)
 
 

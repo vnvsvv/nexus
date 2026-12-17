@@ -57,7 +57,7 @@ Correlator (R5), second terminal with the same `NEXUS_DB_URL`, plus `NEXUS_ENDPO
 ```bash
 python -m server.correlator     # sweeps on start, then on every NOTIFY nexus_incident / nexus_registry and every 60 s
 ```
-On start it exits with code 1 if `incident_correlations` lacks `uq_inccorr_item` (see below), and it logs a warning if no endpoint IP is known (neither `NEXUS_ENDPOINT_IPS` nor `endpoints.ip_addresses`), because then nothing can match. If the database goes away while it runs (restart, network), it logs `database unavailable, reconnecting`, retries after 1, 2, 4 ... 30 s and catches up with one sweep once it is back.
+On start it waits for PostgreSQL (same backoff as below), exits with code 1 if `incident_correlations` lacks `uq_inccorr_item` (see below), and logs a warning if no endpoint IP is known (neither `NEXUS_ENDPOINT_IPS` nor `endpoints.ip_addresses`), because then nothing can match. If the database goes away while it runs (restart, network), it logs `database unavailable, reconnecting`, retries after 1, 2, 4 ... 30 s (back to 1 s after a good sweep) and catches up with one sweep once it is back.
 **Existing database created before R6 V5c:** `init-db` adds the flow and alert indexes (`ix_gwflows_conn`, `ix_netalerts_conn`, `ix_netalerts_created`) to existing tables; run it once after pulling.
 
 **Existing database created before R5:** `init-db` does not alter existing tables. Add the correlator's unique key once (fails if duplicate rows already exist; delete them first):
