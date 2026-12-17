@@ -9,6 +9,7 @@ get_engine() and create_all().
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -466,3 +467,42 @@ def link_alerts(conn: Any, gateway_connection_id: str, incident_id: str) -> int:
             .returning(network_alerts.c.alert_id)
         ).all()
     )
+
+
+# SSE bus (api /stream forwards it): {type, id, payload_summary}. Not nexus_incident, which
+# wakes the correlator and nexus-ti.
+NOTIFY_EVENT = "nexus_event"
+
+
+def publish_event(conn: Any, type_: str, id_: str, summary: dict[str, Any]) -> None:
+    """Send one dashboard event in the caller's transaction, so it goes out only if the
+    write commits. The summary keeps ids, states, labels and counts; None values are left
+    out (a NOTIFY payload must stay under 8000 bytes or the whole transaction fails)."""
+    payload = {
+        "type": type_,
+        "id": id_,
+        "payload_summary": {k: v for k, v in summary.items() if v is not None},
+    }
+    conn.execute(select(func.pg_notify(NOTIFY_EVENT, json.dumps(payload))))
+
+
+def matched_incidents(conn: Any, gateway_connection_id: str) -> list[str]:
+    """Distinct incidents whose current version has a matched correlation (pinned ones
+    included) on this gateway connection, sorted."""
+    ic, inc = incident_correlations, incidents
+    rows = conn.execute(
+        select(ic.c.incident_id)
+        .distinct()
+        .join(
+            inc,
+            (inc.c.endpoint_id == ic.c.endpoint_id)
+            & (inc.c.incident_id == ic.c.incident_id)
+            & (inc.c.incident_version == ic.c.incident_version),
+        )
+        .where(
+            (ic.c.gateway_connection_id == gateway_connection_id)
+            & (ic.c.state == "matched")
+        )
+        .order_by(ic.c.incident_id)
+    )
+    return [r.incident_id for r in rows]

@@ -326,6 +326,21 @@ def insert_flow(engine: Engine, record: FlowRecord) -> Stored | None:
         alert_id = None
         if primary is None and suspicious:
             alert_id = raise_alert(c, record, took_over)
+        # A late flow joins every incident matched on its connection (section 5.3). Read
+        # under lock_connection in this transaction, so a match committing at the same time
+        # is either seen here or sees this flow.
+        for incident_id in db.matched_incidents(c, gid):
+            db.publish_event(
+                c,
+                "incident.updated",
+                incident_id,
+                {
+                    "flow_id": record.flow_id,
+                    "gateway_connection_id": gid,
+                    "ml_label": record.ml.label if record.ml is not None else None,
+                    "duplicate_of": primary,
+                },
+            )
         return Stored(duplicate_of=primary, took_over=took_over, alert_id=alert_id)
 
 
