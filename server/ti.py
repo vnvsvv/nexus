@@ -56,8 +56,8 @@ from server import db
 from server.correlator import _psycopg_dsn, wait_for_notify
 
 log = logging.getLogger("nexus.ti")
-# httpx logs every request URL at INFO, and the MalwareBazaar export URL carries the
-# abuse.ch key in its path. Keep both client loggers quiet for every entry point that
+# httpx logs every request URL at INFO, and the MalwareBazaar and URLhaus export URLs
+# carry the abuse.ch key in their path. Keep both client loggers quiet for every entry point that
 # imports this module (nexus-ti, manage ti-refresh).
 for _name in ("httpx", "httpcore"):
     logging.getLogger(_name).setLevel(logging.WARNING)
@@ -136,7 +136,11 @@ class TiConfig:
         "https://mb-api.abuse.ch/v2/files/exports/{auth_key}/recent.csv"
     )
     feodo_url: str = "https://feodotracker.abuse.ch/downloads/ipblocklist.csv"
-    urlhaus_url: str = "https://urlhaus.abuse.ch/downloads/csv_recent/"
+    # abuse.ch retired the keyless downloads (410 Gone since 2026-10-21); the v2 export
+    # needs the same Auth-Key as MalwareBazaar, in the path. Same CSV columns.
+    urlhaus_url: str = (
+        "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/recent.csv"
+    )
     max_download_mb: int = 256
     vt_per_minute: int = 4
     vt_daily_cap: int = 500
@@ -1006,6 +1010,11 @@ def download(
                 if r.is_redirect:
                     current = current.join(r.headers["location"])
                     continue
+                if r.status_code == 410:
+                    raise RuntimeError(
+                        "HTTP 410: abuse.ch retired this URL; use the v2 export "
+                        "(see NEXUS_TI_*_URL in server/.env.example)"
+                    )
                 if r.status_code != 200:
                     raise RuntimeError(f"HTTP {r.status_code}")
                 with open(dest, "wb") as out:
@@ -1635,7 +1644,7 @@ def preflight(
                 "set"
                 if cfg.abusech_auth_key
                 else "NEXUS_ABUSECH_AUTH_KEY unset: "
-                "MalwareBazaar is skipped (add it last, then restart nexus-ti)"
+                "MalwareBazaar and URLhaus are skipped (add it last, then restart nexus-ti)"
             ),
         )
     )

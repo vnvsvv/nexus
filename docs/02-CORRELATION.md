@@ -163,14 +163,16 @@ On `Matched`:
 
 On `Ambiguous`: store all candidates; dashboard shows them; an analyst may pin one manually (recorded as `basis: inferred`, `note: "analyst pinned"`).
 
-On `Pending`: a scheduler re-runs `correlate` for pending items whenever `connection_registry` inserts rows, and once a minute; after `W` → `Unmatched` with `gap: NO_GATEWAY_RECORD`.
+On `Pending`: a scheduler re-runs `correlate` for pending items whenever `connection_registry` inserts rows, and once a minute; after `W`, a connection with no strong candidate becomes `unmatched`, and `note` says why. `NO_QUALIFYING_GATEWAY_RECORD`: only weak candidates were found. `NO_GATEWAY_RECORD`: the registry recorded without interruption during the whole of [t − T, t + T], the endpoint clock offset is known, and there is no record of this IPv4 connection. `REGISTRY_COVERAGE_UNKNOWN`: every other case. `NO_GATEWAY_RECORD` does not prove that no packet reached the gateway: a connection whose first packet the gateway drops has no conntrack record either.
 
 ### 5.4 Reverse direction (network → host)
 When `flow_service` writes a flow with `ml.label == "suspicious"` that is routed, linked to a `gateway_connections` row, and the primary copy (§5.5):
 1. Insert one `network_alerts` row per gateway connection and NOTIFY `nexus_alert` (SSE `network_alert.created`). Its `incident_id` is the incident whose correlation for that `gateway_connection_id` is `matched` (the correlator's decision, §5.3), else null. No second tuple lookup is made, so an alert never attaches to an incident the correlator judged ambiguous or unmatched.
 2. When the correlator later matches an incident connection to that `gateway_connection_id`, it sets `network_alerts.incident_id` in the same transaction (alerts already linked keep their incident). Both sides take the same per-connection advisory lock, so neither misses the other's row.
 
-An alert is raised only for a routed, linked flow. A suspicious flow that is unlinked (no conntrack row, so direction and scope are unconfirmed) or gateway-internal is stored but raises no alert. This is narrower than the first design, which alerted on any suspicious flow with no matching incident. The flow is shown in the incident view through its gateway connection (§5.3), whatever its label. **Not implemented yet:** `incident.updated` when the correlator matches a connection or links an alert, or when a later flow attaches (§5.3); until then the dashboard sees these on its next fetch.
+An alert is raised only for a routed, linked flow. A suspicious flow that is unlinked (no conntrack row, so direction and scope are unconfirmed) or gateway-internal is stored but raises no alert. This is narrower than the first design, which alerted on any suspicious flow with no matching incident. A linked flow is shown in the incident view when its gateway connection is matched to the incident (§5.3), whatever its label. An unlinked flow is not shown in any incident.
+
+The dashboard hears about these changes live (SSE `incident.updated` on `nexus_event`): the correlator sends one whenever it writes or changes a correlation row (any state, including the first `pending`; a sweep that changes nothing sends none), an analyst pin sends one, and nexus-flows sends one to every incident matched on a connection when a new flow for it is stored (a replay sends none).
 
 No global "every flow × every process" join is ever performed.
 
