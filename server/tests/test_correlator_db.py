@@ -502,9 +502,59 @@ def _final_unmatched(client, engine) -> Any:
     return row
 
 
+def set_offset(engine, offset_ms: float | None) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            update(db.endpoints)
+            .where(db.endpoints.c.endpoint_id == "linux-vm-01")
+            .values(clock_offset_ms=offset_ms)
+        )
+
+
 def test_covered_window_says_no_gateway_record(client, engine) -> None:
     insert_cov(engine, -3600, 3600)
+    set_offset(engine, 0.0)  # clock offset known (heartbeat)
     assert _final_unmatched(client, engine).note == c.NOTE_NO_RECORD
+
+
+def test_unknown_clock_offset_is_unknown(client, engine) -> None:
+    insert_cov(engine, -3600, 3600)  # e.g. a manual submit with no heartbeat
+    assert _final_unmatched(client, engine).note == c.NOTE_COVERAGE_UNKNOWN
+
+
+def test_tuple_open_before_the_window_is_unknown(client, engine) -> None:
+    """conntrack sent NEW long before t; the row is still open, so no candidate within
+    T, but the gateway did record this tuple: never claim NO_GATEWAY_RECORD."""
+    insert_cov(engine, -3600, 3600)
+    set_offset(engine, 0.0)
+    insert_gw(
+        engine,
+        first_seen_utc="2026-11-15T10:00:00.000Z",
+        last_seen_utc=None,
+        state="new",
+    )
+    assert _final_unmatched(client, engine).note == c.NOTE_COVERAGE_UNKNOWN
+
+
+def test_tuple_closed_before_the_window_still_counts_as_no_record(
+    client, engine
+) -> None:
+    insert_cov(engine, -3600, 3600)
+    set_offset(engine, 0.0)
+    insert_gw(
+        engine,
+        first_seen_utc="2026-11-15T10:00:00.000Z",
+        last_seen_utc="2026-11-15T10:05:00.000Z",
+        state="closed",
+    )
+    assert _final_unmatched(client, engine).note == c.NOTE_NO_RECORD
+
+
+def test_startup_check_refuses_without_coverage_table(engine) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE registry_coverage")
+    with pytest.raises(c.StartupCheckError, match="init-db"):
+        c.startup_checks(engine, _settings(endpoint_ips=IPS))
 
 
 def test_session_ending_inside_window_is_unknown(client, engine) -> None:
@@ -530,11 +580,19 @@ def test_coverage_never_changes_a_match(client, engine) -> None:
     assert run_sweep(engine, at(1)) == {"matched": 1}
 
 
+def _hc(**kw: Any) -> Any:
+    doc = load_fixture("incident_linux_l1.json")["connections"][0] | kw
+    return c.HostConnection.model_validate(doc)
+
+
 def test_registry_covers_edges(engine) -> None:
     insert_cov(engine, -5, 5)
     with engine.connect() as conn:
-        assert c.registry_covers(conn, HOST_T, 5.0) is True
-        assert c.registry_covers(conn, HOST_T, 5.001) is None
+        assert c.registry_covers(conn, _hc(), HOST_T, 5.0, 0.0) is True
+        assert c.registry_covers(conn, _hc(), HOST_T, 5.001, 0.0) is None
+        assert c.registry_covers(conn, _hc(), HOST_T, 5.0, None) is None
+        v6 = _hc(src_ip="fd00::10", dst_ip="fd00::20")
+        assert c.registry_covers(conn, v6, HOST_T, 5.0, 0.0) is None
 
 
 def test_backoff_resets_after_a_good_session(engine, monkeypatch) -> None:

@@ -270,14 +270,15 @@ def test_run_conntrack_restarts_and_never_uses_a_shell(
         def __exit__(self, *a: object) -> None:
             return None
 
-    def fake_follow(_e: Any, q: Any, _s: Any, _hb: float) -> int:
-        while (line := q.get(timeout=5)) is not None:
-            seen.append(line)
+    def fake_follow(_e: Any, q: Any, _s: Any, _hb: float, _cov: bool) -> int:
+        while (item := q.get(timeout=5)) is not None:
+            seen.append(item[0])
         return 0
 
     monkeypatch.setattr(subprocess, "Popen", FakePopen)
     monkeypatch.setattr(registry.time, "sleep", lambda _s: None)
     monkeypatch.setattr(registry, "follow", fake_follow)
+    monkeypatch.setattr(registry, "coverage_prune", lambda _e: 0)
     registry.run_conntrack(None, S, max_runs=2)  # type: ignore[arg-type]
     assert len(calls) == 2  # restarted after exit
     for argv, kw in calls:
@@ -290,6 +291,10 @@ def test_run_conntrack_restarts_and_never_uses_a_shell(
 def test_is_event_line() -> None:
     assert registry.is_event_line(L1_NEW)
     assert registry.is_event_line(IPV6_NEW)  # skipped later, but not a gap
+    assert registry.is_event_line(
+        "[1794738617.000000]     [NEW] ipv4     2 igmp     2 600 src=192.168.10.10 "
+        "dst=224.0.0.22 [UNREPLIED] src=224.0.0.22 dst=192.168.10.10"
+    )  # a protocol the parser skips is not a gap
     assert not registry.is_event_line(
         "conntrack v1.4.8 (conntrack-tools): WARNING: We have hit ENOBUFS! We are"
     )
@@ -458,9 +463,9 @@ def _cov(engine: Engine) -> list[dict[str, Any]]:
 def _feed(*lines: str | None) -> Any:
     import queue
 
-    q: queue.Queue[str | None] = queue.Queue()
+    q: queue.Queue[Any] = queue.Queue()
     for line in lines:
-        q.put(line)
+        q.put(None if line is None else (line, registry._now()))
     return q
 
 
@@ -478,7 +483,7 @@ def test_db_heartbeat_without_events(engine: Engine) -> None:
     import queue
     import threading
 
-    q: queue.Queue[str | None] = queue.Queue()
+    q: queue.Queue[Any] = queue.Queue()
     threading.Timer(0.35, q.put, args=(None,)).start()
     registry.follow(engine, q, S, heartbeat_s=0.05)
     [row] = _cov(engine)
@@ -517,3 +522,69 @@ def test_db_failed_write_starts_a_new_session(
 def test_db_unparsed_event_lines_are_not_gaps(engine: Engine) -> None:
     registry.follow(engine, _feed(IPV6_NEW, L1_NEW, None), S, heartbeat_s=0)
     assert len(_cov(engine)) == 1
+
+
+@requires_db
+def test_db_backlog_never_claims_time_past_a_queued_warning(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Handling a backlog late must not move alive_utc past what was handled: the
+    old row stops at or before the time the queued warning was read."""
+    import queue
+    from datetime import timedelta
+
+    base = registry._now()
+    clock = iter([base] + [base + timedelta(seconds=100)] * 50)
+    monkeypatch.setattr(registry, "_now", lambda: next(clock))
+    q: queue.Queue[Any] = queue.Queue()
+    q.put((L1_NEW, base + timedelta(seconds=1)))
+    q.put((UDP_NEW, base + timedelta(seconds=1.5)))
+    warn_at = base + timedelta(seconds=2)
+    q.put(
+        ("conntrack v1.4.8 (conntrack-tools): WARNING: We have hit ENOBUFS!", warn_at)
+    )
+    q.put((L1_DESTROY, base + timedelta(seconds=3)))
+    q.put(None)
+    registry.follow(engine, q, S, heartbeat_s=0)
+    first, second = _cov(engine)
+    assert base + timedelta(seconds=1) <= first["alive_utc"] <= warn_at
+    assert second["started_utc"] > warn_at
+
+
+@requires_db
+def test_db_unparsed_ipv4_event_is_a_gap(engine: Engine) -> None:
+    broken = "[1794738618.000000]     [NEW] ipv4     2 tcp      6 120 SYN_SENT garbage"
+    registry.follow(engine, _feed(L1_NEW, broken, None), S, heartbeat_s=0)
+    assert len(_cov(engine)) == 2
+
+
+@requires_db
+def test_db_no_coverage_when_conntrack_events_are_off(engine: Engine) -> None:
+    n = registry.follow(engine, _feed(L1_NEW, None), S, heartbeat_s=0, coverage=False)
+    assert n == 1 and _cov(engine) == []
+
+
+def test_conntrack_events_sysctl(tmp_path: Any) -> None:
+    f = tmp_path / "nf_conntrack_events"
+    f.write_text("0\n")
+    assert registry.conntrack_events_enabled(str(f)) is False
+    f.write_text("1\n")
+    assert registry.conntrack_events_enabled(str(f)) is True
+    assert registry.conntrack_events_enabled(str(tmp_path / "missing")) is None
+
+
+@requires_db
+def test_db_prune_deletes_only_old_sessions(engine: Engine) -> None:
+    from datetime import timedelta
+
+    now = registry._now()
+    with engine.begin() as c:
+        for sid, age in (("old", 31), ("recent", 29)):
+            t = now - timedelta(days=age)
+            c.execute(
+                db.registry_coverage.insert().values(
+                    session_id=sid, started_utc=t, alive_utc=t
+                )
+            )
+    assert registry.coverage_prune(engine, now) == 1
+    assert [r["session_id"] for r in _cov(engine)] == ["recent"]

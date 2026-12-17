@@ -333,6 +333,14 @@ def process_lines(engine: Engine, lines: Iterable[str], s: RegistrySettings) -> 
 
 
 # ---------- coverage (health marker) ----------
+COVERAGE_RETENTION = timedelta(days=30)
+CONNTRACK_EVENTS_SYSCTL = "/proc/sys/net/netfilter/nf_conntrack_events"
+EVENT_LINE = re.compile(r"^\[\d+(?:\.\d+)?\]\s+\[(?:NEW|DESTROY|UPDATE)\]\s")
+IPV4_EVENT_LINE = re.compile(
+    r"^\[\d+(?:\.\d+)?\]\s+\[(?:NEW|DESTROY|UPDATE)\]\s+ipv4\s"
+)
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -351,34 +359,62 @@ def coverage_start(engine: Engine) -> str:
     return sid
 
 
-def coverage_alive(engine: Engine, sid: str) -> None:
-    """Move the session's alive_utc to now (only forward)."""
+def coverage_alive(engine: Engine, sid: str, at: datetime) -> None:
+    """Move the session's alive_utc forward to `at` (never back)."""
     t = db.registry_coverage
     with engine.begin() as c:
         c.execute(
             update(t)
             .where(t.c.session_id == sid)
-            .values(alive_utc=func.greatest(t.c.alive_utc, _now()))
+            .values(alive_utc=func.greatest(t.c.alive_utc, at))
         )
 
 
+def coverage_prune(engine: Engine, now: datetime | None = None) -> int:
+    """Delete sessions that ended more than COVERAGE_RETENTION ago. Returns the count."""
+    t = db.registry_coverage
+    cutoff = (now or _now()) - COVERAGE_RETENTION
+    with engine.begin() as c:
+        return c.execute(t.delete().where(t.c.alive_utc < cutoff)).rowcount or 0
+
+
+def conntrack_events_enabled(path: str = CONNTRACK_EVENTS_SYSCTL) -> bool | None:
+    """net.netfilter.nf_conntrack_events: False when 0 (conntrack -E stays silent)."""
+    try:
+        with open(path, encoding="ascii") as f:
+            return f.read().strip() != "0"
+    except OSError:
+        return None  # not readable here (tests, other kernels): do not decide
+
+
 def is_event_line(line: str) -> bool:
-    """True for a conntrack event line (any family/event), False for warnings/noise."""
-    return LINE.match(line.strip()) is not None
+    """True for any conntrack event line (any family or protocol); False otherwise."""
+    return EVENT_LINE.match(line.strip()) is not None
 
 
 class Session:
-    """Coverage bookkeeping for one conntrack process. Never raises."""
+    """Coverage bookkeeping for one conntrack process. Never raises.
 
-    def __init__(self, engine: Engine, heartbeat_s: float) -> None:
+    alive_utc only moves to the read time of the last line that was fully handled
+    (or to now when nothing is waiting), so a backlog never claims time that has not
+    been processed yet.
+    """
+
+    def __init__(
+        self, engine: Engine, heartbeat_s: float, enabled: bool = True
+    ) -> None:
         self.engine = engine
         self.heartbeat_s = heartbeat_s
+        self.enabled = enabled
         self.sid: str | None = None
         self.last_beat = 0.0
-        self.restart()
+        if enabled:
+            self.restart()
 
     def restart(self) -> None:
         """Start a new coverage row; on failure, retry at the next beat."""
+        if not self.enabled:
+            return
         try:
             self.sid = coverage_start(self.engine)
             self.last_beat = time.monotonic()
@@ -390,40 +426,47 @@ class Session:
         log.warning("coverage gap", extra={"fields": {"reason": reason}})
         self.restart()
 
-    def beat(self, force: bool = False) -> None:
+    def beat(self, at: datetime) -> None:
+        if not self.enabled:
+            return
         if self.sid is None:
             self.restart()
             return
-        if not force and time.monotonic() - self.last_beat < self.heartbeat_s:
+        if time.monotonic() - self.last_beat < self.heartbeat_s:
             return
         try:
-            coverage_alive(self.engine, self.sid)
+            coverage_alive(self.engine, self.sid, at)
             self.last_beat = time.monotonic()
         except Exception:
             log.exception("coverage heartbeat failed")
             self.sid = None  # the next beat opens a new row: the gap stays visible
 
 
+Item = tuple[str, datetime] | None
+
+
 def follow(
     engine: Engine,
-    lines: queue.Queue[str | None],
+    lines: queue.Queue[Item],
     s: RegistrySettings,
     heartbeat_s: float = HEARTBEAT_SECONDS,
+    coverage: bool = True,
 ) -> int:
-    """Apply lines from a reader thread until it sends None; keep coverage up to date.
+    """Apply (line, read time) items from a reader thread until it sends None.
 
     Returns how many events wrote a row.
     """
-    session = Session(engine, heartbeat_s)
+    session = Session(engine, heartbeat_s, enabled=coverage)
     written = 0
     while True:
         try:
-            line = lines.get(timeout=heartbeat_s)
+            item = lines.get(timeout=heartbeat_s)
         except queue.Empty:
-            session.beat()
+            session.beat(_now())  # nothing waiting: everything read is handled
             continue
-        if line is None:
+        if item is None:
             break
+        line, read_at = item
         if not line.strip():
             continue
         if not is_event_line(line):
@@ -436,22 +479,30 @@ def follow(
             continue
         try:
             ev = parse_line(line)
-            if ev is not None and handle(engine, ev, s):
+            if ev is None:
+                if IPV4_EVENT_LINE.match(line.strip()):
+                    log.warning(
+                        "unparsed IPv4 event",
+                        extra={"fields": {"line": line.strip()[:200]}},
+                    )
+                    session.gap("unparsed IPv4 event")
+                    continue
+            elif handle(engine, ev, s):
                 written += 1
         except Exception:
             log.exception("line failed", extra={"fields": {"line": line.strip()[:200]}})
             session.gap("write failed")
             continue
-        session.beat()
+        session.beat(_now() if lines.empty() else read_at)
     # conntrack ended: the session ends at its last beat; a restart opens a new row.
     return written
 
 
-def _pump(stream: Iterable[str], out: queue.Queue[str | None]) -> None:
-    """Reader thread (blocking I/O only): copy lines to the queue, then None."""
+def _pump(stream: Iterable[str], out: queue.Queue[Item]) -> None:
+    """Reader thread (blocking I/O only): queue (line, read time), then None."""
     try:
         for line in stream:
-            out.put(line)
+            out.put((line, _now()))
     finally:
         out.put(None)
 
@@ -463,6 +514,19 @@ def run_conntrack(
     heartbeat_s: float = HEARTBEAT_SECONDS,
 ) -> None:
     """Run conntrack -E and restart it whenever it exits (max_runs is for tests)."""
+    try:
+        pruned = coverage_prune(engine)
+        if pruned:
+            log.info("old coverage rows deleted", extra={"fields": {"rows": pruned}})
+    except Exception:
+        log.exception("coverage prune failed")
+    coverage = conntrack_events_enabled() is not False
+    if not coverage:
+        log.error(
+            "net.netfilter.nf_conntrack_events is 0: conntrack -E sees nothing; "
+            "no coverage is recorded until it is 1 (sysctl -w ...=1) and the "
+            "registry restarts"
+        )
     runs = 0
     while max_runs is None or runs < max_runs:
         runs += 1
@@ -476,12 +540,12 @@ def run_conntrack(
                 bufsize=1,
             ) as proc:
                 assert proc.stdout is not None
-                lines: queue.Queue[str | None] = queue.Queue()
+                lines: queue.Queue[Item] = queue.Queue()
                 reader = threading.Thread(
                     target=_pump, args=(proc.stdout, lines), daemon=True
                 )
                 reader.start()
-                follow(engine, lines, s, heartbeat_s)
+                follow(engine, lines, s, heartbeat_s, coverage)
                 reader.join(timeout=1)
             log.warning("conntrack exited", extra={"fields": {"code": proc.returncode}})
         except OSError:

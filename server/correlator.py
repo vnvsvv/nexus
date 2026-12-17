@@ -26,6 +26,7 @@ Needs no Linux capabilities.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -188,8 +189,8 @@ def correlate(
     Never picks a winner among several strong candidates.
 
     registry_coverage_ok: True only when the registry is known to have recorded every
-    connection for this time window: process_item() asks registry_covers(); None means
-    unknown, so a final unmatched row never claims confirmed absence.
+    connection for [t - T, t + T] and the other conditions of registry_covers() hold;
+    None means unknown, so a final unmatched row never claims a missing record.
     """
     t, applied = host_time(conn, clock_offset_ms)
     scored = [
@@ -470,20 +471,68 @@ def write_correlation(
     return conn.execute(stmt.returning(t.c.id)).first() is not None
 
 
-def registry_covers(conn: Connection, t: datetime, tolerance_s: float) -> bool | None:
-    """True when one unbroken registry session covers [t - W, t + W] (Anas P1).
+def _tuple_clause(g: Any, hc: HostConnection) -> Any:
+    fwd = and_(
+        g.c.orig_src_ip == hc.src_ip,
+        g.c.orig_src_port == hc.src_port,
+        g.c.orig_dst_ip == hc.dst_ip,
+        g.c.orig_dst_port == hc.dst_port,
+    )
+    rev = and_(
+        g.c.orig_src_ip == hc.dst_ip,
+        g.c.orig_src_port == hc.dst_port,
+        g.c.orig_dst_ip == hc.src_ip,
+        g.c.orig_dst_port == hc.src_port,
+    )
+    return and_(g.c.protocol == hc.protocol, or_(fwd, rev))
 
-    Then "no candidate" means the gateway really saw no such connection. None (not
-    False) otherwise: a gap, or a registry that has not reported up to t + W yet.
+
+def _is_ipv4(*ips: str) -> bool:
+    try:
+        return all(ipaddress.ip_address(ip).version == 4 for ip in ips)
+    except ValueError:
+        return False
+
+
+def registry_covers(
+    conn: Connection,
+    hc: HostConnection,
+    t: datetime,
+    tolerance_s: float,
+    clock_offset_ms: float | None,
+) -> bool | None:
+    """True only when "no record" can be claimed for this connection (Anas P1).
+
+    All of: the endpoint clock offset is known (else t may be in the wrong place); the
+    tuple is IPv4 (the registry skips IPv6); one unbroken registry session covers
+    [t - T, t + T]; and no row with this tuple, either direction, was open during that
+    window (conntrack sends NEW once, so a reused tuple has no candidate near t).
+    None (never False) otherwise. Even True does not prove that no packet reached the
+    gateway: a connection whose first packet the gateway drops has no record either.
     """
+    if clock_offset_ms is None or not _is_ipv4(hc.src_ip, hc.dst_ip):
+        return None
     rc = db.registry_coverage
-    w = timedelta(seconds=tolerance_s)
-    row = conn.execute(
+    g = db.gateway_connections
+    span = timedelta(seconds=tolerance_s)
+    lo, hi = t - span, t + span
+    covered = conn.execute(
         select(rc.c.session_id)
-        .where(rc.c.started_utc <= t - w, rc.c.alive_utc >= t + w)
+        .where(rc.c.started_utc <= lo, rc.c.alive_utc >= hi)
         .limit(1)
     ).first()
-    return True if row is not None else None
+    if covered is None:
+        return None
+    open_row = conn.execute(
+        select(g.c.gateway_connection_id)
+        .where(
+            _tuple_clause(g, hc),
+            g.c.first_seen_utc <= hi,
+            or_(g.c.last_seen_utc.is_(None), g.c.last_seen_utc >= lo),
+        )
+        .limit(1)
+    ).first()
+    return True if open_row is None else None
 
 
 def process_item(
@@ -515,7 +564,9 @@ def process_item(
             clock_offset_ms=item.clock_offset_ms,
             tolerance_s=tolerance_s,
             pending_s=pending_s,
-            registry_coverage_ok=registry_covers(conn, t, tolerance_s),
+            registry_coverage_ok=registry_covers(
+                conn, hc, t, tolerance_s, item.clock_offset_ms
+            ),
         )
         changed = write_correlation(conn, item, corr, applied)
         linked = 0
@@ -632,6 +683,14 @@ def startup_checks(engine: Engine, settings: Any) -> None:
                 "AND conrelid = to_regclass('incident_correlations')"
             )
         ).first()
+        has_cov = conn.execute(
+            text("SELECT to_regclass('registry_coverage') IS NOT NULL")
+        ).scalar_one()
+        if not has_cov:
+            raise StartupCheckError(
+                "table registry_coverage is missing; run "
+                "python -m server.manage init-db once, then start again"
+            )
         if has_key is None:
             raise StartupCheckError(
                 "incident_correlations has no uq_inccorr_item unique key; "
