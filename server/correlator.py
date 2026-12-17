@@ -326,9 +326,11 @@ def carry_pin(
     """Carry an analyst pin of an older incident version to this one (Anas P6).
 
     Only an ambiguous result whose stored candidates still contain the pinned gateway
-    connection is carried: the analyst chose among the same candidates. A single strong
-    candidate (matched), pending or unmatched is left as the correlator decided it.
-    The note keeps the analyst's words and says which version it came from.
+    connection is carried. That is the only check: the new version may also have
+    candidates the analyst never saw. A single strong candidate (matched), pending or
+    unmatched is left as the correlator decided it. The note keeps the analyst's words
+    and names the version the analyst originally pinned (prev_version for a fresh pin;
+    an already carried note keeps its original version).
     """
     if corr.state != "ambiguous":
         return None
@@ -342,7 +344,10 @@ def carry_pin(
     )
     if chosen is None:
         return None
-    note = _CARRIED.sub("", prev_note) + f" [carried from v{prev_version}]"
+    if _CARRIED.search(prev_note):
+        note = prev_note  # already carried: keep the originally pinned version
+    else:
+        note = prev_note + f" [carried from v{prev_version}]"
     return corr.model_copy(
         update={
             "state": "matched",
@@ -530,7 +535,9 @@ def _tuple_clause(g: Any, hc: HostConnection) -> Any:
 
 
 def previous_pin(conn: Connection, item: Any, connection_id: str) -> Any | None:
-    """The newest older version's row for this connection, if it is an analyst pin."""
+    """The newest older non-pending version's row for this connection, if it is an
+    analyst pin. Pending rows are skipped, so a version replaced before the correlator
+    decided it does not hide the pin of the version before it."""
     ic = db.incident_correlations
     row = conn.execute(
         select(
@@ -545,6 +552,7 @@ def previous_pin(conn: Connection, item: Any, connection_id: str) -> Any | None:
             ic.c.incident_id == item.incident_id,
             ic.c.connection_id == connection_id,
             ic.c.incident_version < item.incident_version,
+            ic.c.state != "pending",
         )
         .order_by(ic.c.incident_version.desc())
         .limit(1)

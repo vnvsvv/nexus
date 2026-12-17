@@ -354,13 +354,13 @@ def test_carry_pin_takes_the_stored_candidate_score() -> None:
     assert out.updated_utc == _amb().updated_utc
 
 
-def test_carry_pin_replaces_an_older_carried_suffix() -> None:
+def test_carry_pin_keeps_the_originally_pinned_version() -> None:
     out = c.carry_pin(
         _amb(), 2, "gw:a", "analyst pinned by user:bob: x [carried from v1]"
     )
     assert (
         out is not None
-        and out.note == "analyst pinned by user:bob: x [carried from v2]"
+        and out.note == "analyst pinned by user:bob: x [carried from v1]"
     )
 
 

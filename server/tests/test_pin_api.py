@@ -506,7 +506,7 @@ def test_pin_is_carried_to_the_next_version(ambiguous) -> None:
     assert _alerts(engine)["alert-b-later"] == INC_ID  # linked as on a match
 
 
-def test_carried_note_names_only_the_last_version(ambiguous) -> None:
+def test_carried_note_names_the_originally_pinned_version(ambiguous) -> None:
     engine = ambiguous
     r = _client(engine).post(
         PIN,
@@ -520,8 +520,32 @@ def test_carried_note_names_only_the_last_version(ambiguous) -> None:
     _sweep(engine)
     v3 = _rows_by_version(engine)[3]
     assert v3.gateway_connection_id == A
-    assert v3.note.endswith(": x [carried from v2]")
-    assert "[carried from v1]" not in v3.note
+    assert v3.note.endswith(": x [carried from v1]")
+    assert "[carried from v2]" not in v3.note
+
+
+def test_a_pending_newer_row_does_not_hide_the_pin(ambiguous) -> None:
+    engine = ambiguous
+    r = _client(engine).post(
+        PIN,
+        json={"gateway_connection_id": A, "note": "z"},
+        headers={"Authorization": f"Bearer {DASH}"},
+    )
+    assert r.status_code == 200, r.text
+    _post_version(engine, 2)
+    _sweep(engine)
+    t = db.incident_correlations
+    with engine.begin() as conn:  # v2 replaced before the correlator decided it
+        conn.execute(
+            update(t)
+            .where(t.c.incident_version == 2)
+            .values(state="pending", basis=None, note=None, gateway_connection_id=None)
+        )
+    _post_version(engine, 3)
+    _sweep(engine)
+    v3 = _rows_by_version(engine)[3]
+    assert (v3.state, v3.gateway_connection_id, v3.basis) == ("matched", A, "inferred")
+    assert v3.note.endswith(": z [carried from v1]")
 
 
 def test_unpinned_ambiguous_is_not_carried(ambiguous) -> None:
