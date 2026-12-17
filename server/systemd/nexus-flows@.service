@@ -12,7 +12,8 @@
 #   sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid nexus nexus-flows
 #   sudo cp server/systemd/nexus-flows@.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now nexus-flows@ens34 nexus-flows@ens35
-# Rollback: systemctl disable --now 'nexus-flows@*'; rm the unit; daemon-reload.
+# Rollback: systemctl disable --now nexus-flows@ens34 nexus-flows@ens35 (name each instance;
+#   disable does not accept patterns); rm the unit; daemon-reload.
 [Unit]
 Description=NEXUS flow capture on %i (nexus-flows)
 After=network-online.target postgresql.service nexus-registry.service
@@ -42,6 +43,11 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
 RestrictNamespaces=true
 LockPersonality=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+UMask=0077
 SystemCallArchitectures=native
 MemoryMax=1G
 

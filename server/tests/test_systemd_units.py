@@ -88,3 +88,42 @@ def test_capture_unit_allows_packet_sockets_only_there() -> None:
     for name in EXPECTED:
         fams = _parse(UNITS / name)["RestrictAddressFamilies"][0].split()
         assert ("AF_PACKET" in fams) == (name == "nexus-flows@.service")
+
+
+NEW_UNITS = (
+    "nexus-api.service",
+    "nexus-correlator.service",
+    "nexus-registry.service",
+    "nexus-flows@.service",
+)
+
+
+def test_api_fails_closed_without_host_or_tls() -> None:
+    u = _parse(UNITS / "nexus-api.service")
+    assert u["ExecStartPre"] == [
+        "/usr/bin/test -n ${NEXUS_API_HOST}",
+        "/usr/bin/test -r ${NEXUS_TLS_CERT}",
+        "/usr/bin/test -r ${NEXUS_TLS_KEY}",
+    ]
+    text = (UNITS / "nexus-api.service").read_text()
+    assert "chmod 400 /etc/nexus/pki/server.key" in text
+    assert "chown nexus:nexus /etc/nexus/pki/server.key" in text
+    assert "chmod 640" not in text
+
+
+@pytest.mark.parametrize("name", NEW_UNITS)
+def test_extra_hardening(name: str) -> None:
+    u = _parse(UNITS / name)
+    for key in (
+        "ProtectClock",
+        "ProtectHostname",
+        "RestrictSUIDSGID",
+        "RestrictRealtime",
+    ):
+        assert u[key] == ["true"], key
+    assert u["UMask"] == ["0077"]
+
+
+def test_rollback_comments_name_each_instance() -> None:
+    for p in UNITS.glob("*.service"):
+        assert "disable --now 'nexus-flows@*'" not in p.read_text(), p.name

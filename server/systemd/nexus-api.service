@@ -4,13 +4,16 @@
 # Install (on the gateway, after init-db; checkout in /opt/nexus/repo, venv in
 # /opt/nexus/venv, user/group nexus and /etc/nexus/nexus.env from server/deploy/setup-ti.sh):
 #   sudo server/gen_cert.sh /etc/nexus/pki        # not under /home: ProtectHome=true
-#   sudo chown -R root:nexus /etc/nexus/pki && sudo chmod 750 /etc/nexus/pki
-#   sudo chmod 640 /etc/nexus/pki/server.key
+#   sudo chown root:nexus /etc/nexus/pki && sudo chmod 750 /etc/nexus/pki
+#   sudo chown root:nexus /etc/nexus/pki/server.crt && sudo chmod 644 /etc/nexus/pki/server.crt
+#   sudo chown nexus:nexus /etc/nexus/pki/server.key && sudo chmod 400 /etc/nexus/pki/server.key
+#     (owner only: registry and flows also run in group nexus, and flows parses untrusted packets)
 #   add to /etc/nexus/nexus.env (literal values, no `export`):
-#     NEXUS_API_HOST=192.168.10.1      (the lab-side address; never 0.0.0.0 on the NAT NIC)
+#     NEXUS_API_HOST=192.168.10.1      (the lab-side address; never 0.0.0.0 on the NAT NIC;
+#                                       the unit refuses to start when it is empty)
 #     NEXUS_TLS_CERT=/etc/nexus/pki/server.crt
 #     NEXUS_TLS_KEY=/etc/nexus/pki/server.key
-#     NEXUS_ALLOWED_ORIGINS=https://nexus-server:8443
+#     NEXUS_ALLOWED_ORIGINS=https://192.168.10.1:8443   (the analyst browser's exact address bar origin)
 #   sudo cp server/systemd/nexus-api.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now nexus-api
 # Check: curl --cacert /etc/nexus/pki/server.crt https://nexus-server:8443/api/v1/incidents
@@ -27,6 +30,12 @@ User=nexus
 Group=nexus
 WorkingDirectory=/opt/nexus/repo
 EnvironmentFile=/etc/nexus/nexus.env
+# Fail closed: systemd passes an unset ${VAR} as an empty argument, and uvicorn would then
+# listen on every interface (empty --host) or serve plain HTTP (empty TLS values).
+# These run as User=nexus, so they also prove the key is readable by the API.
+ExecStartPre=/usr/bin/test -n ${NEXUS_API_HOST}
+ExecStartPre=/usr/bin/test -r ${NEXUS_TLS_CERT}
+ExecStartPre=/usr/bin/test -r ${NEXUS_TLS_KEY}
 ExecStart=/opt/nexus/venv/bin/uvicorn --factory server.api:create_app --host ${NEXUS_API_HOST} --port 8443 --ssl-certfile ${NEXUS_TLS_CERT} --ssl-keyfile ${NEXUS_TLS_KEY}
 Restart=on-failure
 RestartSec=5
@@ -44,6 +53,11 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
 LockPersonality=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+UMask=0077
 MemoryDenyWriteExecute=true
 SystemCallArchitectures=native
 MemoryMax=512M
