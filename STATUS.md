@@ -10,7 +10,8 @@
 - 🟡 WP1 adapter verified with exec, exit, file permission and IPv4 loopback captures. Sanitized replays are in `endpoint-linux/tests/data/`. Routed TCP and live reader recovery remain unverified.
 - 🟡 M7 recorder harness (`endpoint-linux/tools/recorder_harness.py`): offline replay through real Core, merged to main in PR #38 (merge commit `ca1bd24`), reviewed and approved by Anas at `422471b`; tests use synthetic events only; no lab or official run yet
 ## Rakan — server
-- 🟡 gateway bootstrap
+- 🟡 Gate G1 reported passed 2026-12-17, evidence under review (Anas, Omar): real L1 run on the lab, incident submitted manually with `post_manual_incident.py` (Tetragon log replayed from a copy), `matched`, score 2.352, lag 0.15 s; Tetragon, curl manifest and conntrack agree on `192.168.10.10:46740 → 192.168.20.10:8443` (ens34, linux-vm-01). Routed Tetragon `sport` seen non-zero in the pre-flight.
+- 🟡 gateway bootstrap: lab gateway built by hand (gateway-setup.sh, processes in terminals); systemd units and deploy steps still to do
 ## Bashar — ml / dashboard
 - 🟡 dataset study
 ## Requests to other members

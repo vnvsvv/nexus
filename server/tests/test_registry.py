@@ -53,6 +53,16 @@ GATEWAY_ORIGINATED = (
     "src=192.168.10.1 dst=192.168.10.10 sport=123 dport=123 [UNREPLIED] "
     "src=192.168.10.10 dst=192.168.10.1 sport=123 dport=123"
 )
+LOOPBACK_NEW = (
+    "[1794738615.000000]     [NEW] ipv4     2 tcp      6 120 SYN_SENT "
+    "src=127.0.0.1 dst=127.0.0.1 sport=53400 dport=5432 [UNREPLIED] "
+    "src=127.0.0.1 dst=127.0.0.1 sport=5432 dport=53400"
+)
+LOOPBACK_DESTROY = (
+    "[1794738616.000000] [DESTROY] ipv4     2 tcp      6 "
+    "src=127.0.0.1 dst=127.0.0.1 sport=53400 dport=5432 packets=5 bytes=400 "
+    "src=127.0.0.1 dst=127.0.0.1 sport=5432 dport=53400 packets=5 bytes=500 [ASSURED]"
+)
 TS_OVERFLOW = L1_NEW.replace("1794738606.012345", "99999999999999999999.0")
 
 S = registry.load_registry_settings({})  # lab defaults
@@ -355,6 +365,25 @@ def test_db_replay_is_idempotent(engine: Engine) -> None:
     registry.process_lines(engine, lines, S)
     assert _rows(engine) == first
     assert len(first) == 2
+
+
+def test_loopback_is_detected_on_either_side() -> None:
+    ev = registry.parse_line(LOOPBACK_NEW)
+    assert ev is not None and registry.is_loopback(ev)
+    l1 = registry.parse_line(L1_NEW)
+    assert l1 is not None and not registry.is_loopback(l1)
+    half = registry.parse_line(
+        L1_NEW.replace("dst=192.168.20.10 sport=51542", "dst=127.0.0.53 sport=51542", 1)
+    )
+    assert half is not None and registry.is_loopback(half)
+
+
+@requires_db
+def test_db_loopback_is_not_stored(engine: Engine) -> None:
+    lines = [LOOPBACK_NEW, L1_NEW, LOOPBACK_DESTROY]
+    assert registry.process_lines(engine, lines, S) == 1
+    [row] = _rows(engine)
+    assert row["orig_src_ip"] == "192.168.10.10"
 
 
 @requires_db
