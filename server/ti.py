@@ -56,8 +56,8 @@ from server import db
 from server.correlator import _psycopg_dsn, wait_for_notify
 
 log = logging.getLogger("nexus.ti")
-# httpx logs every request URL at INFO, and the MalwareBazaar export URL carries the
-# abuse.ch key in its path. Keep both client loggers quiet for every entry point that
+# httpx logs every request URL at INFO, and the MalwareBazaar and URLhaus export URLs
+# carry the abuse.ch key in their path. Keep both client loggers quiet for every entry point that
 # imports this module (nexus-ti, manage ti-refresh).
 for _name in ("httpx", "httpcore"):
     logging.getLogger(_name).setLevel(logging.WARNING)
@@ -1644,7 +1644,7 @@ def preflight(
                 "set"
                 if cfg.abusech_auth_key
                 else "NEXUS_ABUSECH_AUTH_KEY unset: "
-                "MalwareBazaar is skipped (add it last, then restart nexus-ti)"
+                "MalwareBazaar and URLhaus are skipped (add it last, then restart nexus-ti)"
             ),
         )
     )

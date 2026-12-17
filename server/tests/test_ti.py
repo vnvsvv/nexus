@@ -1354,3 +1354,36 @@ def test_download_410_explains_retired_url(tmp_path) -> None:
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(410)))
     with pytest.raises(RuntimeError, match="HTTP 410: abuse.ch retired this URL"):
         ti.download("https://example.org/old.csv", tmp_path / "f", CFG, client)
+
+
+@requires_db
+def test_failing_urlhaus_download_never_stores_or_logs_key(engine, caplog) -> None:
+    """URLhaus v2 puts the key in the path too; a transport error that quotes the URL
+    must reach ti_state and the log redacted."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"connection reset: {req.url}", request=req)
+
+    cfg = ti.TiConfig(
+        lab_file=LAB_FILE,
+        abusech_auth_key="URLHAUSKEY",
+        malwarebazaar_url="off",
+        feodo_url="off",
+    )
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with caplog.at_level(logging.DEBUG):
+        out = ti.run_once(engine, cfg, None, now=NOW, client=client)
+    assert "connection reset" in out["urlhaus"] and "URLHAUSKEY" not in out["urlhaus"]
+    with engine.connect() as conn:
+        state = conn.execute(
+            select(db.ti_state.c.value).where(db.ti_state.c.key == "feed:urlhaus")
+        ).scalar_one()
+    assert state["ok"] is False and "{auth_key}" in state["from"]
+    assert "URLHAUSKEY" not in json.dumps(state)
+    logged = [r for r in caplog.records if r.getMessage() == "feed download failed"]
+    assert logged  # the warning was captured, with its structured fields...
+    assert "URLHAUSKEY" not in json.dumps([vars(r).get("fields") for r in logged])
+    assert "URLHAUSKEY" not in caplog.text  # ...and nothing shows the key
+    assert "MalwareBazaar and URLhaus are skipped" in ti.format_checks(
+        ti.preflight(engine, ti.TiConfig(lab_file=LAB_FILE), now=NOW)
+    )
