@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -324,3 +325,47 @@ def test_correlation_serializes_without_nones(conn):
         "candidates": [],
         "updated_utc": c.format_utc(at(conn, 1)),
     }
+
+
+# ---------- carry_pin (P6) ----------
+def _amb() -> Any:
+    return c.Correlation(
+        connection_id="conn-1",
+        state="ambiguous",
+        candidates=[
+            {"gateway_connection_id": "gw:a", "score": 2.4},
+            {"gateway_connection_id": "gw:b", "score": 2.1},
+        ],
+        updated_utc="2026-11-15T10:30:09.000Z",
+    )
+
+
+def test_carry_pin_takes_the_stored_candidate_score() -> None:
+    out = c.carry_pin(_amb(), 1, "gw:b", "analyst pinned by user:bob: pcap")
+    assert out is not None
+    assert (out.state, out.gateway_connection_id, out.score, out.basis) == (
+        "matched",
+        "gw:b",
+        2.1,
+        "inferred",
+    )
+    assert out.note == "analyst pinned by user:bob: pcap [carried from v1]"
+    assert out.candidates == _amb().candidates
+    assert out.updated_utc == _amb().updated_utc
+
+
+def test_carry_pin_replaces_an_older_carried_suffix() -> None:
+    out = c.carry_pin(
+        _amb(), 2, "gw:a", "analyst pinned by user:bob: x [carried from v1]"
+    )
+    assert (
+        out is not None
+        and out.note == "analyst pinned by user:bob: x [carried from v2]"
+    )
+
+
+def test_carry_pin_needs_ambiguous_and_the_same_candidate() -> None:
+    assert c.carry_pin(_amb(), 1, "gw:zzz", "analyst pinned by user:bob: x") is None
+    for state in ("matched", "pending", "unmatched"):
+        corr = _amb().model_copy(update={"state": state})
+        assert c.carry_pin(corr, 1, "gw:a", "analyst pinned by user:bob: x") is None

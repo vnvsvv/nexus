@@ -404,31 +404,189 @@ def test_two_pins_at_the_same_time_one_wins(ambiguous) -> None:
     assert _row(engine).gateway_connection_id == winner
 
 
-def test_new_version_waits_for_the_pin(ambiguous) -> None:
-    """The lock _pin takes on the incident row (FOR SHARE) makes POST /incidents wait,
-    so a new version cannot be stored between the pin's version read and its commit."""
+def test_new_version_waits_for_the_pin(ambiguous, monkeypatch) -> None:
+    """A real pin, paused inside its transaction (after its FOR SHARE read of the
+    incident), makes POST /incidents of version 2 wait; once the pin commits, v2 is
+    stored and the pin stands on v1."""
     engine = ambiguous
-    with engine.connect() as conn:
-        trans = conn.begin()
-        conn.execute(
-            select(db.incidents.c.incident_id)
-            .where(db.incidents.c.incident_id == INC_ID)
-            .with_for_update(read=True)
+    real_lock = db.lock_connection
+    inside, release = threading.Event(), threading.Event()
+
+    def paused_lock(conn: Any, gw_id: str) -> None:
+        inside.set()
+        assert release.wait(30)
+        real_lock(conn, gw_id)
+
+    monkeypatch.setattr(db, "lock_connection", paused_lock)
+    results: dict[str, int] = {}
+
+    def do_pin() -> None:
+        r = _client(engine).post(
+            PIN,
+            json={"gateway_connection_id": A, "note": "held"},
+            headers={"Authorization": f"Bearer {DASH}"},
         )
-        done = threading.Event()
+        results["pin"] = r.status_code
 
-        def post_v2() -> None:
-            doc = {**INCIDENT, "incident_version": 2}
-            _client(engine).post(
-                "/api/v1/incidents",
-                json=doc,
-                headers={"Authorization": f"Bearer {LIN}"},
+    def post_v2() -> None:
+        r = _client(engine).post(
+            "/api/v1/incidents",
+            json={**INCIDENT, "incident_version": 2},
+            headers={"Authorization": f"Bearer {LIN}"},
+        )
+        results["v2"] = r.status_code
+
+    tp = threading.Thread(target=do_pin)
+    tp.start()
+    assert inside.wait(10)  # the pin holds its locks now
+    tv = threading.Thread(target=post_v2)
+    tv.start()
+    tv.join(timeout=1.0)
+    assert tv.is_alive() and "v2" not in results  # waits behind the pin
+    release.set()
+    tp.join(timeout=30)
+    tv.join(timeout=30)
+    assert results["pin"] == 200 and results["v2"] in (200, 201)
+    with engine.connect() as conn:
+        versions = (
+            conn.execute(
+                select(db.incidents.c.incident_version).where(
+                    db.incidents.c.incident_id == INC_ID
+                )
             )
-            done.set()
+            .scalars()
+            .all()
+        )
+    assert max(versions) == 2
+    row = _row(engine)  # still only v1's row: the correlator has not run on v2
+    assert (row.incident_version, row.state, row.gateway_connection_id) == (
+        1,
+        "matched",
+        A,
+    )
 
-        t = threading.Thread(target=post_v2)
-        t.start()
-        assert not done.wait(1.0)  # blocked behind the share lock
-        trans.rollback()
-    t.join(timeout=30)
-    assert done.is_set()
+
+# ---------- P6: a pin carries to the next incident version ----------
+def _post_version(engine, version: int) -> None:
+    r = _client(engine).post(
+        "/api/v1/incidents",
+        json={**INCIDENT, "incident_version": version},
+        headers={"Authorization": f"Bearer {LIN}"},
+    )
+    assert r.status_code in (200, 201), r.text
+
+
+def _rows_by_version(engine) -> dict[int, Any]:
+    t = db.incident_correlations
+    with engine.connect() as conn:
+        return {r.incident_version: r for r in conn.execute(select(t)).all()}
+
+
+def _sweep(engine) -> dict[str, int]:
+    return c.sweep(engine, now=HOST_T + timedelta(seconds=3), endpoint_ips=IPS)
+
+
+def test_pin_is_carried_to_the_next_version(ambiguous) -> None:
+    engine = ambiguous
+    _add(engine, "bob", "responder")
+    client = _client(engine)
+    r = client.post(
+        PIN,
+        json={"gateway_connection_id": B, "note": "pcap"},
+        headers=_login(client, "bob"),
+    )
+    assert r.status_code == 200, r.text
+    _alert(engine, "alert-b-later", B)  # raised after the pin, before v2
+    _post_version(engine, 2)
+    assert _sweep(engine) == {"matched": 1}
+    v1, v2 = _rows_by_version(engine)[1], _rows_by_version(engine)[2]
+    assert (v2.state, v2.gateway_connection_id, v2.basis) == ("matched", B, "inferred")
+    assert v2.note == "analyst pinned by user:bob: pcap [carried from v1]"
+    assert v2.score == v1.score and v2.candidates == v1.candidates
+    assert _alerts(engine)["alert-b-later"] == INC_ID  # linked as on a match
+
+
+def test_carried_note_names_only_the_last_version(ambiguous) -> None:
+    engine = ambiguous
+    r = _client(engine).post(
+        PIN,
+        json={"gateway_connection_id": A, "note": "x"},
+        headers={"Authorization": f"Bearer {DASH}"},
+    )
+    assert r.status_code == 200, r.text
+    _post_version(engine, 2)
+    _sweep(engine)
+    _post_version(engine, 3)
+    _sweep(engine)
+    v3 = _rows_by_version(engine)[3]
+    assert v3.gateway_connection_id == A
+    assert v3.note.endswith(": x [carried from v2]")
+    assert "[carried from v1]" not in v3.note
+
+
+def test_unpinned_ambiguous_is_not_carried(ambiguous) -> None:
+    engine = ambiguous
+    _post_version(engine, 2)
+    assert _sweep(engine) == {"ambiguous": 1}
+    assert _rows_by_version(engine)[2].state == "ambiguous"
+
+
+def test_a_carried_pin_can_still_be_seen_as_inferred_in_the_view(ambiguous) -> None:
+    engine = ambiguous
+    r = _client(engine).post(
+        PIN,
+        json={"gateway_connection_id": A, "note": "y"},
+        headers={"Authorization": f"Bearer {DASH}"},
+    )
+    assert r.status_code == 200
+    _post_version(engine, 2)
+    _sweep(engine)
+    view = _client(engine).get(
+        f"/api/v1/incidents/{INC_ID}", headers={"Authorization": f"Bearer {DASH}"}
+    )
+    assert view.status_code == 200
+    body = view.json()
+    assert validate_against_schema("server_incident_view", body) == []
+    [corr] = body["server"]["correlations"]
+    assert corr["state"] == "matched" and corr["basis"] == "inferred"
+    assert corr["note"].endswith("[carried from v1]")
+
+
+def test_other_inferred_match_is_not_a_pin(ambiguous) -> None:
+    engine = ambiguous
+    t = db.incident_correlations
+    with engine.begin() as conn:
+        conn.execute(
+            update(t).values(
+                state="matched", gateway_connection_id=A, basis="inferred", note="other"
+            )
+        )
+    _post_version(engine, 2)
+    assert _sweep(engine) == {"ambiguous": 1}
+
+
+def test_carry_after_a_pending_row_of_the_new_version(ambiguous) -> None:
+    """v2 was pending first (e.g. gateway row late); its own pending row is not the
+    previous version, so the v1 pin still carries when v2 turns ambiguous."""
+    engine = ambiguous
+    r = _client(engine).post(
+        PIN,
+        json={"gateway_connection_id": A, "note": "z"},
+        headers={"Authorization": f"Bearer {DASH}"},
+    )
+    assert r.status_code == 200
+    _post_version(engine, 2)
+    v1 = _rows_by_version(engine)[1]
+    with engine.begin() as conn:
+        conn.execute(
+            db.incident_correlations.insert().values(
+                endpoint_id=v1.endpoint_id,
+                incident_id=v1.incident_id,
+                incident_version=2,
+                connection_id=v1.connection_id,
+                state="pending",
+                updated_utc=HOST_T,
+            )
+        )
+    assert _sweep(engine) == {"matched": 1}
+    assert _rows_by_version(engine)[2].gateway_connection_id == A

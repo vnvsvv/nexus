@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import re
 import time
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
@@ -312,6 +313,47 @@ def pin(
     )
 
 
+PIN_NOTE_PREFIX = "analyst pinned"
+_CARRIED = re.compile(r" \[carried from v\d+\]$")
+
+
+def carry_pin(
+    corr: Correlation,
+    prev_version: int,
+    prev_gateway_connection_id: str,
+    prev_note: str,
+) -> Correlation | None:
+    """Carry an analyst pin of an older incident version to this one (Anas P6).
+
+    Only an ambiguous result whose stored candidates still contain the pinned gateway
+    connection is carried: the analyst chose among the same candidates. A single strong
+    candidate (matched), pending or unmatched is left as the correlator decided it.
+    The note keeps the analyst's words and says which version it came from.
+    """
+    if corr.state != "ambiguous":
+        return None
+    chosen = next(
+        (
+            c
+            for c in corr.candidates
+            if c.get("gateway_connection_id") == prev_gateway_connection_id
+        ),
+        None,
+    )
+    if chosen is None:
+        return None
+    note = _CARRIED.sub("", prev_note) + f" [carried from v{prev_version}]"
+    return corr.model_copy(
+        update={
+            "state": "matched",
+            "gateway_connection_id": prev_gateway_connection_id,
+            "score": chosen.get("score"),
+            "basis": "inferred",
+            "note": note,
+        }
+    )
+
+
 # ---------------------------------------------------------------- worker (DB layer)
 log = logging.getLogger("nexus.correlator")
 
@@ -487,6 +529,37 @@ def _tuple_clause(g: Any, hc: HostConnection) -> Any:
     return and_(g.c.protocol == hc.protocol, or_(fwd, rev))
 
 
+def previous_pin(conn: Connection, item: Any, connection_id: str) -> Any | None:
+    """The newest older version's row for this connection, if it is an analyst pin."""
+    ic = db.incident_correlations
+    row = conn.execute(
+        select(
+            ic.c.incident_version,
+            ic.c.state,
+            ic.c.basis,
+            ic.c.gateway_connection_id,
+            ic.c.note,
+        )
+        .where(
+            ic.c.endpoint_id == item.endpoint_id,
+            ic.c.incident_id == item.incident_id,
+            ic.c.connection_id == connection_id,
+            ic.c.incident_version < item.incident_version,
+        )
+        .order_by(ic.c.incident_version.desc())
+        .limit(1)
+    ).first()
+    if (
+        row is not None
+        and row.state == "matched"
+        and row.basis == "inferred"
+        and row.gateway_connection_id
+        and (row.note or "").startswith(PIN_NOTE_PREFIX)
+    ):
+        return row
+    return None
+
+
 def _is_ipv4(*ips: str) -> bool:
     try:
         return all(ipaddress.ip_address(ip).version == 4 for ip in ips)
@@ -568,6 +641,18 @@ def process_item(
                 conn, hc, t, tolerance_s, item.clock_offset_ms
             ),
         )
+        if corr.state == "ambiguous":
+            prev = previous_pin(conn, item, hc.connection_id)
+            if prev is not None:
+                corr = (
+                    carry_pin(
+                        corr,
+                        prev.incident_version,
+                        prev.gateway_connection_id,
+                        prev.note,
+                    )
+                    or corr
+                )
         changed = write_correlation(conn, item, corr, applied)
         linked = 0
         if changed and corr.state == "matched" and corr.gateway_connection_id:

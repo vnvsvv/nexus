@@ -1491,7 +1491,7 @@ def _pin(
                 "not a stored candidate of this correlation",
                 [gateway_connection_id],
             )
-        text = f"analyst pinned by {who}: {note}"
+        text = f"{correlator.PIN_NOTE_PREFIX} by {who}: {note}"
         corr = correlator.pin(
             connection_id,
             gateway_connection_id,
