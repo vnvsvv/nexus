@@ -1,2 +1,45 @@
-# nexus-correlator: correlation worker. Roadmap: R9. Not written yet.
-# Least privilege: no capabilities.
+# nexus-correlator: correlation worker (server/correlator.py, R5).
+# Least privilege: no capabilities, no new privileges, read-only system; talks only to
+# PostgreSQL. It exits 1 at start if incident_correlations lacks uq_inccorr_item (see
+# server/README.md) and reconnects by itself after a database restart.
+# Needs in /etc/nexus/nexus.env: NEXUS_DB_URL, NEXUS_ENDPOINT_IPS, MATCH_TOLERANCE_SECONDS,
+# PENDING_RETRY_SECONDS (see server/.env.example).
+# Install: sudo cp server/systemd/nexus-correlator.service /etc/systemd/system/
+#          sudo systemctl daemon-reload && sudo systemctl enable --now nexus-correlator
+# Start nexus-registry first: a connection older than the window with no registry row
+# becomes a final unmatched.
+# Rollback: systemctl disable --now nexus-correlator; rm the unit; daemon-reload.
+[Unit]
+Description=NEXUS correlation worker (nexus-correlator)
+After=network-online.target postgresql.service nexus-registry.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nexus
+Group=nexus
+WorkingDirectory=/opt/nexus/repo
+EnvironmentFile=/etc/nexus/nexus.env
+ExecStart=/opt/nexus/venv/bin/python -m server.correlator
+Restart=on-failure
+RestartSec=5
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
