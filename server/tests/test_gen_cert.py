@@ -102,3 +102,36 @@ def test_bad_input_is_refused_before_writing(
     r = _run(out, **env)
     assert r.returncode == 2
     assert not out.exists()
+
+
+def test_leading_zero_days_are_decimal(tmp_path: Path) -> None:
+    assert _run(tmp_path / "a", NEXUS_CERT_DAYS="08").returncode == 0
+    r = _run(tmp_path / "b", NEXUS_CERT_DAYS="0999")
+    assert r.returncode == 2 and not (tmp_path / "b").exists()
+
+
+def test_openssl_error_is_shown_and_tmp_removed(tmp_path: Path) -> None:
+    out = tmp_path / "pki"
+    r = _run(out, NEXUS_CERT_SAN="IP:999.1.1.1")
+    assert r.returncode == 1
+    assert "openssl failed" in r.stderr and len(r.stderr.splitlines()) > 1
+    assert not list(out.glob("*.tmp")) and not (out / "server.key").exists()
+
+
+def test_folder_with_another_gitignore_is_refused(tmp_path: Path) -> None:
+    out = tmp_path / "repo"
+    out.mkdir()
+    (out / ".gitignore").write_text("__pycache__/\n")
+    r = _run(out)
+    assert r.returncode == 2 and ".gitignore" in r.stderr
+    assert (out / ".gitignore").read_text() == "__pycache__/\n"
+    assert not (out / "server.key").exists()
+
+
+def test_existing_folder_keeps_its_mode(tmp_path: Path) -> None:
+    out = tmp_path / "pki"
+    out.mkdir(mode=0o750)
+    out.chmod(0o750)
+    assert _run(out).returncode == 0
+    assert out.stat().st_mode & 0o777 == 0o750
+    assert (out / "server.key").stat().st_mode & 0o777 == 0o600

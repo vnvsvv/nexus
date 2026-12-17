@@ -481,3 +481,52 @@ def test_main_exits_when_startup_check_fails(engine, monkeypatch) -> None:
     with pytest.raises(SystemExit) as ei:
         c.main()
     assert ei.value.code == 1 and ran == []
+
+
+def test_backoff_resets_after_a_good_session(engine, monkeypatch) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    def gone() -> Exception:
+        return OperationalError("SELECT", {}, Exception("gone"))
+
+    outcomes: list[Any] = [gone(), {}, gone(), {}, {}]
+
+    def fake_sweep(*a: Any, **kw: Any) -> dict[str, int]:
+        nxt = outcomes.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    slept: list[float] = []
+    monkeypatch.setattr(c, "sweep", fake_sweep)
+    monkeypatch.setattr(c, "wait_for_notify", lambda *a, **kw: 0)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.run(engine, _settings(endpoint_ips=IPS), max_loops=4)
+    assert outcomes == [] and slept == [1.0, 1.0]  # second outage starts at 1 s again
+
+
+def test_startup_waits_for_the_database(engine, monkeypatch) -> None:
+    real = c.startup_checks
+    calls = {"n": 0}
+
+    def flaky(*a: Any, **kw: Any) -> None:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise psycopg.OperationalError("not up yet")
+        real(*a, **kw)
+
+    slept: list[float] = []
+    monkeypatch.setattr(c, "startup_checks", flaky)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.checked_startup(engine, _settings(endpoint_ips=IPS))
+    assert calls["n"] == 3 and slept == [1.0, 2.0]
+
+
+def test_startup_gives_up_only_when_told(engine, monkeypatch) -> None:
+    def down(*a: Any, **kw: Any) -> None:
+        raise psycopg.OperationalError("down")
+
+    monkeypatch.setattr(c, "startup_checks", down)
+    monkeypatch.setattr(c, "_sleep", lambda _s: None)
+    with pytest.raises(psycopg.OperationalError):
+        c.checked_startup(engine, _settings(), max_attempts=3)
