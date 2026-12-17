@@ -270,17 +270,29 @@ def test_run_conntrack_restarts_and_never_uses_a_shell(
         def __exit__(self, *a: object) -> None:
             return None
 
+    def fake_follow(_e: Any, q: Any, _s: Any, _hb: float) -> int:
+        while (line := q.get(timeout=5)) is not None:
+            seen.append(line)
+        return 0
+
     monkeypatch.setattr(subprocess, "Popen", FakePopen)
     monkeypatch.setattr(registry.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(
-        registry, "process_lines", lambda _e, lines, _s: seen.extend(lines) or 0
-    )
+    monkeypatch.setattr(registry, "follow", fake_follow)
     registry.run_conntrack(None, S, max_runs=2)  # type: ignore[arg-type]
     assert len(calls) == 2  # restarted after exit
     for argv, kw in calls:
         assert argv == registry.CONNTRACK_ARGV
         assert not kw.get("shell")
+        assert kw.get("stderr") is subprocess.STDOUT  # warnings reach follow()
     assert len(seen) == 2
+
+
+def test_is_event_line() -> None:
+    assert registry.is_event_line(L1_NEW)
+    assert registry.is_event_line(IPV6_NEW)  # skipped later, but not a gap
+    assert not registry.is_event_line(
+        "conntrack v1.4.8 (conntrack-tools): WARNING: We have hit ENOBUFS! We are"
+    )
 
 
 # ---------- real PostgreSQL ----------
@@ -432,3 +444,76 @@ def test_cli_replays_a_conntrack_file(
     registry.main(["--conntrack-file", str(f)])
     [row] = _rows(engine)
     assert row["state"] == "closed"
+
+
+# ---------- coverage (health marker, Anas P1) ----------
+def _cov(engine: Engine) -> list[dict[str, Any]]:
+    t = db.registry_coverage
+    with engine.connect() as c:
+        return [
+            dict(r) for r in c.execute(select(t).order_by(t.c.started_utc)).mappings()
+        ]
+
+
+def _feed(*lines: str | None) -> Any:
+    import queue
+
+    q: queue.Queue[str | None] = queue.Queue()
+    for line in lines:
+        q.put(line)
+    return q
+
+
+@requires_db
+def test_db_follow_opens_one_session_and_moves_alive(engine: Engine) -> None:
+    n = registry.follow(engine, _feed(L1_NEW, L1_DESTROY, None), S, heartbeat_s=0)
+    assert n == 2
+    [row] = _cov(engine)
+    assert row["alive_utc"] >= row["started_utc"]
+    assert len(_rows(engine)) == 1
+
+
+@requires_db
+def test_db_heartbeat_without_events(engine: Engine) -> None:
+    import queue
+    import threading
+
+    q: queue.Queue[str | None] = queue.Queue()
+    threading.Timer(0.35, q.put, args=(None,)).start()
+    registry.follow(engine, q, S, heartbeat_s=0.05)
+    [row] = _cov(engine)
+    assert (row["alive_utc"] - row["started_utc"]).total_seconds() >= 0.2
+
+
+@requires_db
+def test_db_conntrack_warning_starts_a_new_session(engine: Engine) -> None:
+    warn = "conntrack v1.4.8 (conntrack-tools): WARNING: We have hit ENOBUFS!"
+    registry.follow(engine, _feed(L1_NEW, warn, L1_DESTROY, None), S, heartbeat_s=0)
+    assert len(_cov(engine)) == 2
+    assert len(_rows(engine)) == 1
+
+
+@requires_db
+def test_db_failed_write_starts_a_new_session(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = registry.handle
+    calls = {"n": 0}
+
+    def flaky(*a: Any, **kw: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("db write failed")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(registry, "handle", flaky)
+    n = registry.follow(engine, _feed(L1_NEW, UDP_NEW, None), S, heartbeat_s=0)
+    assert n == 1
+    first, second = _cov(engine)
+    assert second["started_utc"] >= first["alive_utc"]
+
+
+@requires_db
+def test_db_unparsed_event_lines_are_not_gaps(engine: Engine) -> None:
+    registry.follow(engine, _feed(IPV6_NEW, L1_NEW, None), S, heartbeat_s=0)
+    assert len(_cov(engine)) == 1

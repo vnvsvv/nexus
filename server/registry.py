@@ -20,6 +20,11 @@ Rules:
   Postgres traffic) are skipped: they never cross a lab interface and only add noise.
 - conntrack runs with a fixed argument list, never a shell string, and is restarted
   when it exits. One bad line never stops the loop.
+- Coverage (health marker): while conntrack runs and every event is stored, the
+  current registry_coverage row's alive_utc moves forward every HEARTBEAT_SECONDS.
+  conntrack exiting, a line that is not an event (e.g. its ENOBUFS warning: events
+  were lost) or a failed write ends that row and starts a new one, so the correlator
+  can tell "no record" (covered, nothing seen) from "coverage unknown" (a gap).
 
 Run:  python -m server.registry                       (needs CAP_NET_ADMIN)
 Test: python -m server.registry --conntrack-file lines.txt
@@ -32,8 +37,11 @@ import hashlib
 import ipaddress
 import logging
 import os
+import queue
 import re
+import secrets
 import subprocess
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -51,6 +59,7 @@ log = logging.getLogger("nexus.registry")
 NOTIFY_CONNECTION = "nexus_registry"
 CONNTRACK_ARGV = ["conntrack", "-E", "-e", "NEW,DESTROY", "-o", "timestamp,extended"]
 RESTART_DELAY_SECONDS = 2.0
+HEARTBEAT_SECONDS = 5.0
 
 # [1794738606.012345]     [NEW] ipv4     2 tcp      6 120 SYN_SENT src=... dport=...
 LINE = re.compile(
@@ -323,8 +332,135 @@ def process_lines(engine: Engine, lines: Iterable[str], s: RegistrySettings) -> 
     return written
 
 
+# ---------- coverage (health marker) ----------
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def coverage_start(engine: Engine) -> str:
+    """Open a new coverage row (a new unbroken session). Returns its id."""
+    sid = f"regcov-{secrets.token_hex(8)}"
+    now = _now()
+    with engine.begin() as c:
+        c.execute(
+            insert(db.registry_coverage).values(
+                session_id=sid, started_utc=now, alive_utc=now
+            )
+        )
+    log.info("coverage started", extra={"fields": {"session_id": sid}})
+    return sid
+
+
+def coverage_alive(engine: Engine, sid: str) -> None:
+    """Move the session's alive_utc to now (only forward)."""
+    t = db.registry_coverage
+    with engine.begin() as c:
+        c.execute(
+            update(t)
+            .where(t.c.session_id == sid)
+            .values(alive_utc=func.greatest(t.c.alive_utc, _now()))
+        )
+
+
+def is_event_line(line: str) -> bool:
+    """True for a conntrack event line (any family/event), False for warnings/noise."""
+    return LINE.match(line.strip()) is not None
+
+
+class Session:
+    """Coverage bookkeeping for one conntrack process. Never raises."""
+
+    def __init__(self, engine: Engine, heartbeat_s: float) -> None:
+        self.engine = engine
+        self.heartbeat_s = heartbeat_s
+        self.sid: str | None = None
+        self.last_beat = 0.0
+        self.restart()
+
+    def restart(self) -> None:
+        """Start a new coverage row; on failure, retry at the next beat."""
+        try:
+            self.sid = coverage_start(self.engine)
+            self.last_beat = time.monotonic()
+        except Exception:
+            self.sid = None
+            log.exception("coverage start failed")
+
+    def gap(self, reason: str) -> None:
+        log.warning("coverage gap", extra={"fields": {"reason": reason}})
+        self.restart()
+
+    def beat(self, force: bool = False) -> None:
+        if self.sid is None:
+            self.restart()
+            return
+        if not force and time.monotonic() - self.last_beat < self.heartbeat_s:
+            return
+        try:
+            coverage_alive(self.engine, self.sid)
+            self.last_beat = time.monotonic()
+        except Exception:
+            log.exception("coverage heartbeat failed")
+            self.sid = None  # the next beat opens a new row: the gap stays visible
+
+
+def follow(
+    engine: Engine,
+    lines: queue.Queue[str | None],
+    s: RegistrySettings,
+    heartbeat_s: float = HEARTBEAT_SECONDS,
+) -> int:
+    """Apply lines from a reader thread until it sends None; keep coverage up to date.
+
+    Returns how many events wrote a row.
+    """
+    session = Session(engine, heartbeat_s)
+    written = 0
+    while True:
+        try:
+            line = lines.get(timeout=heartbeat_s)
+        except queue.Empty:
+            session.beat()
+            continue
+        if line is None:
+            break
+        if not line.strip():
+            continue
+        if not is_event_line(line):
+            # conntrack prints warnings (e.g. ENOBUFS: the kernel dropped events)
+            # on the same stream: events may be missing from here on.
+            log.warning(
+                "conntrack message", extra={"fields": {"line": line.strip()[:200]}}
+            )
+            session.gap("conntrack message")
+            continue
+        try:
+            ev = parse_line(line)
+            if ev is not None and handle(engine, ev, s):
+                written += 1
+        except Exception:
+            log.exception("line failed", extra={"fields": {"line": line.strip()[:200]}})
+            session.gap("write failed")
+            continue
+        session.beat()
+    # conntrack ended: the session ends at its last beat; a restart opens a new row.
+    return written
+
+
+def _pump(stream: Iterable[str], out: queue.Queue[str | None]) -> None:
+    """Reader thread (blocking I/O only): copy lines to the queue, then None."""
+    try:
+        for line in stream:
+            out.put(line)
+    finally:
+        out.put(None)
+
+
 def run_conntrack(
-    engine: Engine, s: RegistrySettings, max_runs: int | None = None
+    engine: Engine,
+    s: RegistrySettings,
+    max_runs: int | None = None,
+    heartbeat_s: float = HEARTBEAT_SECONDS,
 ) -> None:
     """Run conntrack -E and restart it whenever it exits (max_runs is for tests)."""
     runs = 0
@@ -333,10 +469,20 @@ def run_conntrack(
         log.info("starting conntrack", extra={"fields": {"argv": CONNTRACK_ARGV}})
         try:
             with subprocess.Popen(
-                CONNTRACK_ARGV, stdout=subprocess.PIPE, text=True, bufsize=1
+                CONNTRACK_ARGV,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
             ) as proc:
                 assert proc.stdout is not None
-                process_lines(engine, proc.stdout, s)
+                lines: queue.Queue[str | None] = queue.Queue()
+                reader = threading.Thread(
+                    target=_pump, args=(proc.stdout, lines), daemon=True
+                )
+                reader.start()
+                follow(engine, lines, s, heartbeat_s)
+                reader.join(timeout=1)
             log.warning("conntrack exited", extra={"fields": {"code": proc.returncode}})
         except OSError:
             log.exception("could not start conntrack")

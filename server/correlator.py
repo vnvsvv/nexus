@@ -188,8 +188,8 @@ def correlate(
     Never picks a winner among several strong candidates.
 
     registry_coverage_ok: True only when the registry is known to have recorded every
-    connection for this time window. Until a registry health marker exists (PR #22 M1),
-    callers pass None, so a final unmatched row never claims confirmed absence.
+    connection for this time window: process_item() asks registry_covers(); None means
+    unknown, so a final unmatched row never claims confirmed absence.
     """
     t, applied = host_time(conn, clock_offset_ms)
     scored = [
@@ -470,6 +470,22 @@ def write_correlation(
     return conn.execute(stmt.returning(t.c.id)).first() is not None
 
 
+def registry_covers(conn: Connection, t: datetime, tolerance_s: float) -> bool | None:
+    """True when one unbroken registry session covers [t - W, t + W] (Anas P1).
+
+    Then "no candidate" means the gateway really saw no such connection. None (not
+    False) otherwise: a gap, or a registry that has not reported up to t + W yet.
+    """
+    rc = db.registry_coverage
+    w = timedelta(seconds=tolerance_s)
+    row = conn.execute(
+        select(rc.c.session_id)
+        .where(rc.c.started_utc <= t - w, rc.c.alive_utc >= t + w)
+        .limit(1)
+    ).first()
+    return True if row is not None else None
+
+
 def process_item(
     engine: Engine,
     item: Any,
@@ -499,6 +515,7 @@ def process_item(
             clock_offset_ms=item.clock_offset_ms,
             tolerance_s=tolerance_s,
             pending_s=pending_s,
+            registry_coverage_ok=registry_covers(conn, t, tolerance_s),
         )
         changed = write_correlation(conn, item, corr, applied)
         linked = 0
