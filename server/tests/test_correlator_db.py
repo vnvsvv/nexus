@@ -388,7 +388,9 @@ def test_first_pending_sends_one_event_and_a_repeat_sweep_none(client, engine) -
     [event] = first
     assert event["type"] == "incident.updated" and event["id"] == INC_ID
     assert event["payload_summary"] == {
-        "connection_id": event["payload_summary"]["connection_id"],
+        "connection_id": load_fixture("incident_linux_l1.json")["connections"][0][
+            "connection_id"
+        ],
         "correlation": "pending",
     }
     assert repeat == []
@@ -431,3 +433,160 @@ def test_rolled_back_write_sends_no_event(engine) -> None:
         db.publish_event(conn, "incident.updated", "x", {"a": 1})
         raise RuntimeError("roll back")
     assert events == []
+
+
+# ---------- start-up checks + database outage (G1 follow-ups, Anas P2-P4) ----------
+def _settings(**kw: Any) -> Settings:
+    base: dict[str, Any] = {"db_url": TEST_DB_URL, "dashboard_token": None}
+    base.update(kw)
+    return Settings(**base)
+
+
+def test_startup_check_passes_with_key_and_env_ips(engine, caplog) -> None:
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    c.startup_checks(engine, _settings(endpoint_ips=IPS))
+    assert "no endpoint IPs" not in caplog.text
+
+
+def test_startup_check_refuses_without_unique_key(engine) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "ALTER TABLE incident_correlations DROP CONSTRAINT uq_inccorr_item"
+        )
+    with pytest.raises(c.StartupCheckError, match="uq_inccorr_item"):
+        c.startup_checks(engine, _settings(endpoint_ips=IPS))
+
+
+def test_startup_check_warns_without_any_endpoint_ip(engine, caplog) -> None:
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    c.startup_checks(engine, _settings())
+    assert "no endpoint IPs" in caplog.text
+
+
+def test_startup_check_accepts_ips_from_endpoints_table(engine, caplog) -> None:
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    with engine.begin() as conn:
+        conn.execute(
+            db.endpoints.insert().values(
+                endpoint_id="linux-vm-01", os="linux", ip_addresses=["192.168.10.10"]
+            )
+        )
+    c.startup_checks(engine, _settings())
+    assert "no endpoint IPs" not in caplog.text
+
+
+def test_run_survives_a_database_outage(client, engine, monkeypatch, caplog) -> None:
+    insert_gw(engine)
+    post_l1(client)
+    real_connect = psycopg.connect
+    calls = {"n": 0}
+
+    def flaky_connect(*a: Any, **kw: Any) -> psycopg.Connection:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise psycopg.OperationalError("server closed the connection")
+        return real_connect(*a, **kw)
+
+    slept: list[float] = []
+    monkeypatch.setattr(c.psycopg, "connect", flaky_connect)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    c.run(engine, _settings(endpoint_ips=IPS, pending_retry_s=10**9), max_loops=2)
+    assert "database unavailable" in caplog.text
+    assert slept == [1.0]
+    assert [r.state for r in corr_rows(engine)] == ["matched"]
+
+
+def test_run_reconnects_when_a_sweep_loses_the_database(engine, monkeypatch) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    outcomes: list[Any] = [OperationalError("SELECT", {}, Exception("gone")), {}, {}]
+
+    def fake_sweep(*a: Any, **kw: Any) -> dict[str, int]:
+        nxt = outcomes.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    slept: list[float] = []
+    monkeypatch.setattr(c, "sweep", fake_sweep)
+    monkeypatch.setattr(c, "wait_for_notify", lambda *a, **kw: 0)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.run(engine, _settings(endpoint_ips=IPS), max_loops=3)
+    assert outcomes == [] and slept == [1.0]
+
+
+def test_backoff_doubles_and_caps(engine, monkeypatch) -> None:
+    def down(*a: Any, **kw: Any) -> None:
+        raise psycopg.OperationalError("down")
+
+    slept: list[float] = []
+    monkeypatch.setattr(c.psycopg, "connect", down)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.run(engine, _settings(), max_loops=8)
+    assert slept == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+
+
+def test_main_exits_when_startup_check_fails(engine, monkeypatch) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "ALTER TABLE incident_correlations DROP CONSTRAINT uq_inccorr_item"
+        )
+    monkeypatch.setattr(
+        "server.config.load_settings", lambda: _settings(endpoint_ips=IPS)
+    )
+    monkeypatch.setattr(c.db, "get_engine", lambda url: engine)
+    ran: list[bool] = []
+    monkeypatch.setattr(c, "run", lambda *a, **kw: ran.append(True))
+    with pytest.raises(SystemExit) as ei:
+        c.main()
+    assert ei.value.code == 1 and ran == []
+
+
+def test_backoff_resets_after_a_good_session(engine, monkeypatch) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    def gone() -> Exception:
+        return OperationalError("SELECT", {}, Exception("gone"))
+
+    outcomes: list[Any] = [gone(), {}, gone(), {}, {}]
+
+    def fake_sweep(*a: Any, **kw: Any) -> dict[str, int]:
+        nxt = outcomes.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    slept: list[float] = []
+    monkeypatch.setattr(c, "sweep", fake_sweep)
+    monkeypatch.setattr(c, "wait_for_notify", lambda *a, **kw: 0)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.run(engine, _settings(endpoint_ips=IPS), max_loops=4)
+    assert outcomes == [] and slept == [1.0, 1.0]  # second outage starts at 1 s again
+
+
+def test_startup_waits_for_the_database(engine, monkeypatch) -> None:
+    real = c.startup_checks
+    calls = {"n": 0}
+
+    def flaky(*a: Any, **kw: Any) -> None:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise psycopg.OperationalError("not up yet")
+        real(*a, **kw)
+
+    slept: list[float] = []
+    monkeypatch.setattr(c, "startup_checks", flaky)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.checked_startup(engine, _settings(endpoint_ips=IPS))
+    assert calls["n"] == 3 and slept == [1.0, 2.0]
+
+
+def test_startup_gives_up_only_when_told(engine, monkeypatch) -> None:
+    def down(*a: Any, **kw: Any) -> None:
+        raise psycopg.OperationalError("down")
+
+    monkeypatch.setattr(c, "startup_checks", down)
+    monkeypatch.setattr(c, "_sleep", lambda _s: None)
+    with pytest.raises(psycopg.OperationalError):
+        c.checked_startup(engine, _settings(), max_attempts=3)
