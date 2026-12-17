@@ -8,8 +8,14 @@ Reads Sysmon events, detects with `nexus_endpoint_core` and sends incidents to t
 | `windows_adapter.py` | Sysmon XML to `HostEvent` (EID 1, 3, 5, 11, 22, 26; 23 is tolerated) |
 | `main.py` | Runs the core agent on the live log or on saved XML |
 
-> **Status.** Tested with **synthetic** Sysmon XML and, for the reader, with the Application log of a Windows 11 laptop.
-> **No real Sysmon event, VM or gateway has been used yet.** The agent takes no response action.
+> **Status.** The committed tests use **synthetic** Sysmon XML. On 2026-12-17 one real W1 run was captured on **one laptop**
+> (Windows 11, Sysmon 15.22, dev profile, both ends of the connection on that laptop). Reading the log live and replaying
+> the saved XML gave the same 16 events, none rejected; the replay gave one closed `NX-WIN-001` incident on the mock server.
+> The agent takes no response action.
+>
+> **Still unverified:** the lab profile on a real VM; TLS, token and clock from the VM; gateway correlation for W1; which
+> address is local when another machine connects (O1); the size of the Sysmon timestamp offset on the VM (see "Behaviour to
+> know").
 
 ## Run in the lab (`windows-vm-01`)
 
@@ -96,8 +102,15 @@ python tools/check_samples.py
 - **Identity.** `ProcessGuid` is the identity. An event without one is attributed by PID only if the executable and start
   time agree, and is marked `pid_start_time`; otherwise it is rejected and counted.
 - **Parents.** Only EID 1 names a parent. Nothing is guessed from a process list.
-- **Inbound connections** (`Initiated=false`) keep Sysmon's source and destination as written; which one is local is open
-  question O1 in `lab/sysmon/README.md`.
+- **Inbound connections** (`Initiated=false`) keep Sysmon's source and destination as written. In the laptop run the
+  destination was the local listener and the source the client. Both were the same machine, so a connection from another
+  machine is still to be checked (O1 in `lab/sysmon/README.md`).
+- **Early timestamps.** In the laptop run Sysmon stamped the connection (EID 3) at least 0.7 s and the DNS queries (EID 22)
+  at least 0.5 s too early, the queries even before their own process started. The adapter keeps the time as written.
+  `NX-WIN-001` needs the file before the connection, so a connection made too soon after the file can be **missed**. W1
+  waits 3 s between the two. Measure the offset on the VM: compare EID 3 `UtcTime` with the connection step in the W1
+  manifest.
+- **Late records.** EID 3 and 22 reached the log 2 to 3 s after the fact, also after the process had exited. This is handled.
 - **Losses** appear in the telemetry line under `data_loss.runtime`: `records_rejected`, `records_missed` (jumps in the
   log's own numbering) and `sensor_errors` (Sysmon EID 255). The heartbeat does not carry them.
 - **Sensor status.** If reading the log fails, the heartbeat says `down` until the agent is restarted. If the Sysmon

@@ -74,6 +74,39 @@ def test_w1_replay_delivers_the_complete_incident_and_stops(mock_server, env_fil
     assert all(item["event"]["attributes"]["replayed"] is True for item in incident["evidence"])
 
 
+def test_early_network_and_dns_timestamps_still_give_one_incident(mock_server, env_file, tmp_path):
+    """Sysmon can stamp events 3 and 22 too early, even before the start of their own process, and writes a failed
+    lookup as "-". The values here are synthetic."""
+    folder = tmp_path / "xml"
+    folder.mkdir()
+    changes = {
+        "eid3": ("2026-11-20 10:00:14.410", "2026-11-20 10:00:13.600"),
+        "eid22": ("2026-11-20 10:00:14.250", "2026-11-20 10:00:09.700"),  # powershell.exe starts at 10.081
+    }
+    for path in SAMPLES.glob("*.xml"):
+        text = path.read_text(encoding="utf-8")
+        eid = path.stem.rsplit("-", 1)[-1]
+        if eid in changes:
+            assert changes[eid][0] in text
+            text = text.replace(*changes[eid])
+        if eid == "eid22":
+            answers = "type:  5 linux-vm-01.nexus.test;::ffff:192.168.10.10;"
+            assert answers in text
+            text = text.replace(answers, "-")
+        (folder / path.name).write_text(text, encoding="utf-8")
+
+    events = {e.event_type: e for e in SysmonAdapter(xml_files(folder)).events()}
+    assert events["dns_query"].timestamp_utc == "2026-11-20T10:00:09.700Z"  # kept as written, not corrected
+    assert events["dns_query"].dns.answers == []
+
+    assert windows_main.main(["--replay-xml", str(folder), "--env-file", str(env_file)]) == 0
+    (entry,) = mock_server.STATE["incidents"].values()
+    incident = entry["incident"]
+    assert incident["status"] == "closed" and {m["rule_id"] for m in incident["rule_matches"]} == {"NX-WIN-001"}
+    (connection,) = incident["connections"]
+    assert connection["first_seen_utc"] == "2026-11-20T10:00:13.600Z"
+
+
 def test_a_process_whose_start_was_filtered_is_a_placeholder_with_its_gap(mock_server, env_file, tmp_path):
     """As on the laptop profile: cmd.exe has no event 1."""
     folder = tmp_path / "xml"
