@@ -163,7 +163,7 @@ On `Matched`:
 
 On `Ambiguous`: store all candidates; dashboard shows them; an analyst may pin one manually (recorded as `basis: inferred`, `note: "analyst pinned"`).
 
-On `Pending`: a scheduler re-runs `correlate` for pending items whenever `connection_registry` inserts rows, and once a minute; after `W` → `Unmatched` with `gap: NO_GATEWAY_RECORD`.
+On `Pending`: a scheduler re-runs `correlate` for pending items whenever `connection_registry` inserts rows, and once a minute; after `W`, a connection with no strong candidate becomes `unmatched`, and `note` says why. `NO_QUALIFYING_GATEWAY_RECORD`: only weak candidates were found. `NO_GATEWAY_RECORD`: the registry recorded without interruption during the whole of [t − T, t + T], the endpoint clock offset is known, and there is no record of this IPv4 connection. `REGISTRY_COVERAGE_UNKNOWN`: every other case. `NO_GATEWAY_RECORD` does not prove that no packet reached the gateway: a connection whose first packet the gateway drops has no conntrack record either.
 
 ### 5.4 Reverse direction (network → host)
 When `flow_service` writes a flow with `ml.label == "suspicious"` that is routed, linked to a `gateway_connections` row, and the primary copy (§5.5):
