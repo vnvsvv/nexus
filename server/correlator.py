@@ -28,12 +28,13 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import exc as sa_exc
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Engine, make_url
 
@@ -584,9 +585,96 @@ def wait_for_notify(listener: psycopg.Connection, timeout_s: float) -> int:
     return n
 
 
-def run(engine: Engine, settings: Any, *, max_loops: int | None = None) -> None:
-    """The nexus-correlator process: sweep, wait for NOTIFY or 60 s, repeat."""
+# Errors that mean "the database went away", not "this item is bad".
+DB_DOWN_ERRORS: tuple[type[BaseException], ...] = (
+    psycopg.OperationalError,
+    psycopg.InterfaceError,
+    sa_exc.OperationalError,
+    sa_exc.InterfaceError,
+)
+RECONNECT_MAX_SECONDS = 30.0
+_sleep = time.sleep  # tests replace this
+
+
+class StartupCheckError(RuntimeError):
+    """The database cannot be used safely by this worker."""
+
+
+def startup_checks(engine: Engine, settings: Any) -> None:
+    """Refuse to start without uq_inccorr_item; warn when no endpoint IP is known.
+
+    Without the unique key, a sweep and a NOTIFY can write two rows for one item
+    (server/README.md has the one-line ALTER for databases created before it existed).
+    Without any endpoint IP, every candidate gets -1 for the local IP and nothing matches.
+    """
+    with engine.connect() as conn:
+        has_key = conn.execute(
+            text(
+                "SELECT 1 FROM pg_constraint "
+                "WHERE conname = 'uq_inccorr_item' "
+                "AND conrelid = to_regclass('incident_correlations')"
+            )
+        ).first()
+        if has_key is None:
+            raise StartupCheckError(
+                "incident_correlations has no uq_inccorr_item unique key; "
+                "run the ALTER TABLE in server/README.md, then start again"
+            )
+        db_ips = conn.execute(
+            select(func.count())
+            .select_from(db.endpoints)
+            .where(func.cardinality(db.endpoints.c.ip_addresses) > 0)
+        ).scalar_one()
+    if not settings.endpoint_ips and not db_ips:
+        log.warning(
+            "no endpoint IPs known: set NEXUS_ENDPOINT_IPS, or nothing can match",
+            extra={"fields": {"env_endpoints": 0, "db_endpoints_with_ips": 0}},
+        )
+
+
+def checked_startup(
+    engine: Engine, settings: Any, max_attempts: int | None = None
+) -> None:
+    """startup_checks(), waiting for PostgreSQL if it is not up yet (boot order).
+
+    A failed check (missing uq_inccorr_item) exits with code 1 at once; an unreachable
+    database is retried with the same 1, 2, 4 ... 30 s backoff as run().
+    """
+    delay = 1.0
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            startup_checks(engine, settings)
+            return
+        except StartupCheckError as e:
+            log.error("start-up check failed", extra={"fields": {"reason": str(e)}})
+            raise SystemExit(1) from None
+        except DB_DOWN_ERRORS as e:
+            engine.dispose()
+            if max_attempts is not None and attempts >= max_attempts:
+                raise
+            log.warning(
+                "database unavailable at start-up, retrying",
+                extra={"fields": {"error": type(e).__name__, "retry_s": delay}},
+            )
+            _sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX_SECONDS)
+
+
+def _serve(
+    engine: Engine,
+    settings: Any,
+    loops_left: int | None,
+    on_sweep: Callable[[], None] | None = None,
+) -> int:
+    """One database session: LISTEN, then sweep and wait until loops_left is used up.
+
+    Returns the number of loops done. Raises one of DB_DOWN_ERRORS when the database
+    goes away; run() then reconnects.
+    """
     listener = psycopg.connect(_psycopg_dsn(settings.db_url), autocommit=True)
+    done = 0
     try:
         listener.execute(f"LISTEN {NOTIFY_INCIDENT}")
         listener.execute(f"LISTEN {NOTIFY_REGISTRY}")
@@ -594,8 +682,7 @@ def run(engine: Engine, settings: Any, *, max_loops: int | None = None) -> None:
             "correlator listening",
             extra={"fields": {"channels": [NOTIFY_INCIDENT, NOTIFY_REGISTRY]}},
         )
-        loops = 0
-        while max_loops is None or loops < max_loops:
+        while loops_left is None or done < loops_left:
             started = time.monotonic()
             counts = sweep(
                 engine,
@@ -613,12 +700,49 @@ def run(engine: Engine, settings: Any, *, max_loops: int | None = None) -> None:
                         }
                     },
                 )
-            loops += 1
-            if max_loops is not None and loops >= max_loops:
+            done += 1
+            if on_sweep is not None:
+                on_sweep()  # a completed sweep: the database is back, reset backoff
+            if loops_left is not None and done >= loops_left:
                 break
             wait_for_notify(listener, SWEEP_INTERVAL_SECONDS)
     finally:
-        listener.close()
+        try:
+            listener.close()
+        except psycopg.Error:  # closing a dead connection must not hide the real error
+            log.debug("listener close failed")
+    return done
+
+
+def run(engine: Engine, settings: Any, *, max_loops: int | None = None) -> None:
+    """The nexus-correlator process: sweep, wait for NOTIFY or 60 s, repeat.
+
+    A database outage (restart, network) does not end the process: it logs, waits
+    1, 2, 4 ... up to 30 s and reconnects; the first sweep after reconnecting catches up
+    on everything that arrived meanwhile. A failed attempt counts as one loop (tests).
+    """
+    loops = 0
+    delay = 1.0
+
+    def reset() -> None:
+        nonlocal delay
+        delay = 1.0
+
+    while max_loops is None or loops < max_loops:
+        left = None if max_loops is None else max_loops - loops
+        try:
+            loops += _serve(engine, settings, left, on_sweep=reset)
+        except DB_DOWN_ERRORS as e:
+            loops += 1
+            engine.dispose()  # drop pooled connections to the old server
+            log.warning(
+                "database unavailable, reconnecting",
+                extra={"fields": {"error": type(e).__name__, "retry_s": delay}},
+            )
+            if max_loops is not None and loops >= max_loops:
+                break
+            _sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX_SECONDS)
 
 
 def main() -> None:
@@ -627,6 +751,7 @@ def main() -> None:
     setup_logging()
     settings = load_settings()
     engine = db.get_engine(settings.db_url)
+    checked_startup(engine, settings)
     run(engine, settings)
 
 
