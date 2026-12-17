@@ -373,3 +373,111 @@ def test_alert_already_linked_keeps_its_incident(client, engine) -> None:
     post_l1(client)
     assert run_sweep(engine, at(1)) == {"matched": 1}
     assert alert_incident(engine) == "linux-vm-01:INC-OTHER"
+
+
+# ---------- start-up checks + database outage (G1 follow-ups, Anas P2-P4) ----------
+def _settings(**kw: Any) -> Settings:
+    base: dict[str, Any] = {"db_url": TEST_DB_URL, "dashboard_token": None}
+    base.update(kw)
+    return Settings(**base)
+
+
+def test_startup_check_passes_with_key_and_env_ips(engine, caplog) -> None:
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    c.startup_checks(engine, _settings(endpoint_ips=IPS))
+    assert "no endpoint IPs" not in caplog.text
+
+
+def test_startup_check_refuses_without_unique_key(engine) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "ALTER TABLE incident_correlations DROP CONSTRAINT uq_inccorr_item"
+        )
+    with pytest.raises(c.StartupCheckError, match="uq_inccorr_item"):
+        c.startup_checks(engine, _settings(endpoint_ips=IPS))
+
+
+def test_startup_check_warns_without_any_endpoint_ip(engine, caplog) -> None:
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    c.startup_checks(engine, _settings())
+    assert "no endpoint IPs" in caplog.text
+
+
+def test_startup_check_accepts_ips_from_endpoints_table(engine, caplog) -> None:
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    with engine.begin() as conn:
+        conn.execute(
+            db.endpoints.insert().values(
+                endpoint_id="linux-vm-01", os="linux", ip_addresses=["192.168.10.10"]
+            )
+        )
+    c.startup_checks(engine, _settings())
+    assert "no endpoint IPs" not in caplog.text
+
+
+def test_run_survives_a_database_outage(client, engine, monkeypatch, caplog) -> None:
+    insert_gw(engine)
+    post_l1(client)
+    real_connect = psycopg.connect
+    calls = {"n": 0}
+
+    def flaky_connect(*a: Any, **kw: Any) -> psycopg.Connection:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise psycopg.OperationalError("server closed the connection")
+        return real_connect(*a, **kw)
+
+    slept: list[float] = []
+    monkeypatch.setattr(c.psycopg, "connect", flaky_connect)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    c.run(engine, _settings(endpoint_ips=IPS, pending_retry_s=10**9), max_loops=2)
+    assert "database unavailable" in caplog.text
+    assert slept == [1.0]
+    assert [r.state for r in corr_rows(engine)] == ["matched"]
+
+
+def test_run_reconnects_when_a_sweep_loses_the_database(engine, monkeypatch) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    outcomes: list[Any] = [OperationalError("SELECT", {}, Exception("gone")), {}, {}]
+
+    def fake_sweep(*a: Any, **kw: Any) -> dict[str, int]:
+        nxt = outcomes.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    slept: list[float] = []
+    monkeypatch.setattr(c, "sweep", fake_sweep)
+    monkeypatch.setattr(c, "wait_for_notify", lambda *a, **kw: 0)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.run(engine, _settings(endpoint_ips=IPS), max_loops=3)
+    assert outcomes == [] and slept == [1.0]
+
+
+def test_backoff_doubles_and_caps(engine, monkeypatch) -> None:
+    def down(*a: Any, **kw: Any) -> None:
+        raise psycopg.OperationalError("down")
+
+    slept: list[float] = []
+    monkeypatch.setattr(c.psycopg, "connect", down)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.run(engine, _settings(), max_loops=8)
+    assert slept == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+
+
+def test_main_exits_when_startup_check_fails(engine, monkeypatch) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "ALTER TABLE incident_correlations DROP CONSTRAINT uq_inccorr_item"
+        )
+    monkeypatch.setattr(
+        "server.config.load_settings", lambda: _settings(endpoint_ips=IPS)
+    )
+    monkeypatch.setattr(c.db, "get_engine", lambda url: engine)
+    ran: list[bool] = []
+    monkeypatch.setattr(c, "run", lambda *a, **kw: ran.append(True))
+    with pytest.raises(SystemExit) as ei:
+        c.main()
+    assert ei.value.code == 1 and ran == []

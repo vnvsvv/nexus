@@ -16,6 +16,8 @@ Rules:
 - A DESTROY with no open row (for example the registry started mid-connection) is
   logged and skipped. Its first_seen_utc is unknown and is never invented.
 - IPv6, UPDATE events and unparseable lines are logged and skipped.
+- Loopback connections (127.0.0.0/8 on either side, e.g. the gateway's own psql and
+  Postgres traffic) are skipped: they never cross a lab interface and only add noise.
 - conntrack runs with a fixed argument list, never a shell string, and is restarted
   when it exits. One bad line never stops the loop.
 
@@ -229,8 +231,22 @@ def _to_row(fields: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------- database ----------
+def is_loopback(ev: ConntrackEvent) -> bool:
+    """True when either side of the original tuple is a loopback address."""
+    try:
+        return (
+            ipaddress.ip_address(ev.src_ip).is_loopback
+            or ipaddress.ip_address(ev.dst_ip).is_loopback
+        )
+    except ValueError:
+        return False
+
+
 def handle(engine: Engine, ev: ConntrackEvent, s: RegistrySettings) -> str | None:
     """Apply one event. Returns the gateway_connection_id written, or None."""
+    if is_loopback(ev):
+        log.debug("loopback skipped", extra={"fields": {"tuple": _tuple(ev)}})
+        return None
     t = db.gateway_connections
     if ev.event == "NEW":
         conn = new_connection(ev, s)

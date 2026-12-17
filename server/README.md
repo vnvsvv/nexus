@@ -13,7 +13,7 @@ This is the skeleton only. Every module states its job and its roadmap step; non
 | `manage.py` | `init-db`, `gen-token`, analyst accounts | admin CLI | R2, R3 |
 | `api.py` | FastAPI for `openapi.yaml`, auth, SSE, incident view, `/auth/*`, `/ui` | `nexus-api` | R3 |
 | `auth.py` | dashboard login: password hashing, sessions, CSRF/Origin checks | `nexus-api` | R3c |
-| `gen_cert.sh` | self-signed TLS cert into `lab/pki/` | admin CLI | R3 |
+| `gen_cert.sh` | self-signed TLS cert into `lab/pki/` (or the folder given); `NEXUS_CERT_DAYS`/`_CN`/`_SAN`, `NEXUS_CERT_FORCE=1` to replace; writes `.gitignore` `*` so the key is never committed | admin CLI | R3 |
 | `registry.py` | conntrack parser + `conntrack -E` loop | `nexus-registry` | R4 |
 | `correlator.py` | `correlate()`, pending retry, `pin()` | `nexus-correlator` | R5 (Gate G1) |
 | `model.py` | SHA-256-pinned model bundle loading (`NEXUS_MODEL_DIR`, `NEXUS_MODEL_SHA256`) | `nexus-flows` | R6 |
@@ -57,6 +57,7 @@ Correlator (R5), second terminal with the same `NEXUS_DB_URL`, plus `NEXUS_ENDPO
 ```bash
 python -m server.correlator     # sweeps on start, then on every NOTIFY nexus_incident / nexus_registry and every 60 s
 ```
+On start it exits with code 1 if `incident_correlations` lacks `uq_inccorr_item` (see below), and it logs a warning if no endpoint IP is known (neither `NEXUS_ENDPOINT_IPS` nor `endpoints.ip_addresses`), because then nothing can match. If the database goes away while it runs (restart, network), it logs `database unavailable, reconnecting`, retries after 1, 2, 4 ... 30 s and catches up with one sweep once it is back.
 **Existing database created before R6 V5c:** `init-db` adds the flow and alert indexes (`ix_gwflows_conn`, `ix_netalerts_conn`, `ix_netalerts_created`) to existing tables; run it once after pulling.
 
 **Existing database created before R5:** `init-db` does not alter existing tables. Add the correlator's unique key once (fails if duplicate rows already exist; delete them first):
@@ -105,7 +106,7 @@ The DB tests run only if the database name in `NEXUS_TEST_DB_URL` contains `test
 
 `test_ti.py` parses abuse.ch-shaped samples (commented headers, quoted fields, bad rows, zip), extracts indicators from `incident_linux_l1.json`, checks VirusTotal verdicts, the 4/min bucket, 429/401 handling with `httpx.MockTransport` (no network), and, with a test DB: the L1 acceptance row (`192.168.20.10:8443`, `lab-test`, as in `server_incident_view_linux_l1.json`) in a schema-valid view, idempotent re-runs, new incident versions, replace vs 30-day retention, failed/empty/oversized downloads keeping old rows, the Auth-Key never stored or logged and not sent to a redirect on another host, the VirusTotal queue (lab hashes included), attempt counting and daily cap across a restart, failed lookups not blocking the queue, `NOTIFY nexus_event`, and `/ti/hashes` ETag/304 matching the heartbeat version.
 
-`test_registry.py` feeds synthetic `conntrack -E -o timestamp,extended` lines (TCP NEW/DESTROY of scenario L1, UDP, ICMP, IPv6, garbage) through the parser, checks each row validates as `GatewayConnection`, that NEW + DESTROY of L1 rebuild `gateway_connection_example.json` (except the id and `flow_ids`), and, with a test DB, the insert, NOTIFY, close, replay idempotency and port reuse.
+`test_registry.py` feeds synthetic `conntrack -E -o timestamp,extended` lines (TCP NEW/DESTROY of scenario L1, UDP, ICMP, IPv6, garbage) through the parser, checks each row validates as `GatewayConnection`, that NEW + DESTROY of L1 rebuild `gateway_connection_example.json` (except the id and `flow_ids`), and, with a test DB, the insert, NOTIFY, close, replay idempotency and port reuse. Loopback connections (127.0.0.0/8 on either side, such as the gateway's own Postgres traffic) are skipped and never stored.
 
 Replay your own conntrack lines into the database without a lab:
 ```bash
@@ -150,7 +151,8 @@ python -m server.manage revoke-sessions rakan
 Same-origin HTTPS (the cookie is `Secure`, so plain HTTP only works on localhost):
 ```bash
 export NEXUS_ALLOWED_ORIGINS=https://nexus-server:8443 NEXUS_DASHBOARD_DIST=$PWD/dashboard/dist
-export NEXUS_TLS_CERT=lab/pki/server.crt NEXUS_TLS_KEY=lab/pki/server.key   # from server/gen_cert.sh
+server/gen_cert.sh               # lab/pki/server.key (600) + server.crt, 30 days, SAN nexus-server + 192.168.10.1; prints the SHA-256 fingerprint
+export NEXUS_TLS_CERT=lab/pki/server.crt NEXUS_TLS_KEY=lab/pki/server.key
 uvicorn --factory server.api:create_app --host 0.0.0.0 --port 8443 \
   --ssl-certfile "$NEXUS_TLS_CERT" --ssl-keyfile "$NEXUS_TLS_KEY"
 ```
