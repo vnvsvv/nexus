@@ -669,6 +669,20 @@ def process_item(
             # either side in the meantime is never missed.
             db.lock_connection(conn, corr.gateway_connection_id)
             linked = db.link_alerts(conn, corr.gateway_connection_id, item.incident_id)
+        if changed:
+            # Live dashboard update (SSE incident.updated), every state including the first
+            # pending; a sweep that changes nothing sends nothing.
+            db.publish_event(
+                conn,
+                "incident.updated",
+                item.incident_id,
+                {
+                    "connection_id": corr.connection_id,
+                    "correlation": corr.state,
+                    "gateway_connection_id": corr.gateway_connection_id,
+                    "alerts_linked": linked if corr.state == "matched" else None,
+                },
+            )
     if changed:
         log.info(
             "correlation %s",
