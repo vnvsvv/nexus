@@ -132,6 +132,20 @@ gateway_connections = Table(
     ),
 )
 
+# Server-only (no contract object): one row per unbroken conntrack -E session of
+# nexus-registry. The registry inserts a row when conntrack starts and moves alive_utc
+# forward every few seconds while every event is being stored; any gap (conntrack exit,
+# an error line such as ENOBUFS, a failed write) starts a new row. A time t is covered
+# when one row has started_utc <= t and alive_utc >= t (Anas P1, "registry health marker").
+registry_coverage = Table(
+    "registry_coverage",
+    metadata,
+    Column("session_id", Text, primary_key=True),
+    Column("started_utc", TS, nullable=False),
+    Column("alive_utc", TS, nullable=False),
+    Index("ix_regcov_span", "started_utc", "alive_utc"),
+)
+
 gateway_flows = Table(
     "gateway_flows",
     metadata,
