@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -42,15 +42,18 @@ class HealthReport:
 
 
 class Telemetry:
-    """``delivery_totals`` and ``paused_until_ms`` come from the ``Deliverer``; ``builder_stats`` from the builder."""
+    """``delivery_totals`` and ``paused_until_ms`` come from the ``Deliverer``; ``builder_stats`` from the builder;
+    ``runtime_losses`` from the agent (events it refused or failed on, and what its adapter lost)."""
 
     def __init__(self, store: IncidentStore, *, delivery_totals: Callable[[], dict[str, int]] | None = None,
                  paused_until_ms: Callable[[], int] | None = None, builder_stats: Callable[[], BuilderStats] | None = None,
+                 runtime_losses: Callable[[], Mapping[str, int]] | None = None,
                  clock_ms: Callable[[], int] | None = None, monotonic: Callable[[], float] | None = None) -> None:
         self.store = store
         self._totals = delivery_totals or (lambda: {})
         self._paused_until = paused_until_ms or (lambda: 0)
         self._builder_stats = builder_stats
+        self._runtime_losses = runtime_losses
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self._monotonic = monotonic or time.monotonic
         self._refused_seen = 0
@@ -87,6 +90,7 @@ class Telemetry:
         status = "degraded" if reasons else "ok"
         builder = self._builder_stats() if self._builder_stats is not None else None
         losses = {k: getattr(builder, k) for k in _BUILDER_LOSS if getattr(builder, k)} if builder is not None else {}
+        runtime = {k: n for k, n in self._runtime_losses().items() if n} if self._runtime_losses is not None else {}
         paused = self._clock_ms() < self._paused_until()
         record = {
             "sensor_status": status,
@@ -97,14 +101,16 @@ class Telemetry:
             "quarantine": {"quarantined": stats.quarantined},
             "rejection": {"rejected": stats.rejected},
             "data_loss": {"store_refused": stats.store_refused, "rejected_pruned": stats.rejected_pruned,
-                          "corrupt_rows": stats.corrupt, "corrupt_files": stats.corrupt_files, "builder": losses},
+                          "corrupt_rows": stats.corrupt, "corrupt_files": stats.corrupt_files, "builder": losses,
+                          **({"runtime": runtime} if runtime else {})},
             "store": {"rows": stats.rows, "delivered": stats.delivered, "acked_stale": stats.acked_stale,
                       "pending_bytes": stats.pending_bytes, "logical_bytes": stats.logical_bytes,
                       "physical_bytes": stats.physical_bytes, "export_failed": stats.export_failed},
         }
         # growing counters enter the signature as "any at all", so a full store does not log a line per tick
         signature = (reasons, paused, stats.quarantined, stats.rejected, stats.corrupt, stats.corrupt_files,
-                     bool(stats.store_refused), bool(stats.rejected_pruned), bool(stats.export_failed), tuple(losses))
+                     bool(stats.store_refused), bool(stats.rejected_pruned), bool(stats.export_failed), tuple(losses),
+                     tuple(sorted(runtime)))
         self._log(now, signature, record, bool(reasons))
         return HealthReport(status, stats.pending, reasons)
 

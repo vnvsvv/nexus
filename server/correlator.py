@@ -26,14 +26,16 @@ Needs no Linux capabilities.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import exc as sa_exc
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Engine, make_url
 
@@ -187,8 +189,8 @@ def correlate(
     Never picks a winner among several strong candidates.
 
     registry_coverage_ok: True only when the registry is known to have recorded every
-    connection for this time window. Until a registry health marker exists (PR #22 M1),
-    callers pass None, so a final unmatched row never claims confirmed absence.
+    connection for [t - T, t + T] and the other conditions of registry_covers() hold;
+    None means unknown, so a final unmatched row never claims a missing record.
     """
     t, applied = host_time(conn, clock_offset_ms)
     scored = [
@@ -469,6 +471,70 @@ def write_correlation(
     return conn.execute(stmt.returning(t.c.id)).first() is not None
 
 
+def _tuple_clause(g: Any, hc: HostConnection) -> Any:
+    fwd = and_(
+        g.c.orig_src_ip == hc.src_ip,
+        g.c.orig_src_port == hc.src_port,
+        g.c.orig_dst_ip == hc.dst_ip,
+        g.c.orig_dst_port == hc.dst_port,
+    )
+    rev = and_(
+        g.c.orig_src_ip == hc.dst_ip,
+        g.c.orig_src_port == hc.dst_port,
+        g.c.orig_dst_ip == hc.src_ip,
+        g.c.orig_dst_port == hc.src_port,
+    )
+    return and_(g.c.protocol == hc.protocol, or_(fwd, rev))
+
+
+def _is_ipv4(*ips: str) -> bool:
+    try:
+        return all(ipaddress.ip_address(ip).version == 4 for ip in ips)
+    except ValueError:
+        return False
+
+
+def registry_covers(
+    conn: Connection,
+    hc: HostConnection,
+    t: datetime,
+    tolerance_s: float,
+    clock_offset_ms: float | None,
+) -> bool | None:
+    """True only when "no record" can be claimed for this connection (Anas P1).
+
+    All of: the endpoint clock offset is known (else t may be in the wrong place); the
+    tuple is IPv4 (the registry skips IPv6); one unbroken registry session covers
+    [t - T, t + T]; and no row with this tuple, either direction, was open during that
+    window (conntrack sends NEW once, so a reused tuple has no candidate near t).
+    None (never False) otherwise. Even True does not prove that no packet reached the
+    gateway: a connection whose first packet the gateway drops has no record either.
+    """
+    if clock_offset_ms is None or not _is_ipv4(hc.src_ip, hc.dst_ip):
+        return None
+    rc = db.registry_coverage
+    g = db.gateway_connections
+    span = timedelta(seconds=tolerance_s)
+    lo, hi = t - span, t + span
+    covered = conn.execute(
+        select(rc.c.session_id)
+        .where(rc.c.started_utc <= lo, rc.c.alive_utc >= hi)
+        .limit(1)
+    ).first()
+    if covered is None:
+        return None
+    open_row = conn.execute(
+        select(g.c.gateway_connection_id)
+        .where(
+            _tuple_clause(g, hc),
+            g.c.first_seen_utc <= hi,
+            or_(g.c.last_seen_utc.is_(None), g.c.last_seen_utc >= lo),
+        )
+        .limit(1)
+    ).first()
+    return True if open_row is None else None
+
+
 def process_item(
     engine: Engine,
     item: Any,
@@ -498,6 +564,9 @@ def process_item(
             clock_offset_ms=item.clock_offset_ms,
             tolerance_s=tolerance_s,
             pending_s=pending_s,
+            registry_coverage_ok=registry_covers(
+                conn, hc, t, tolerance_s, item.clock_offset_ms
+            ),
         )
         changed = write_correlation(conn, item, corr, applied)
         linked = 0
@@ -507,6 +576,20 @@ def process_item(
             # either side in the meantime is never missed.
             db.lock_connection(conn, corr.gateway_connection_id)
             linked = db.link_alerts(conn, corr.gateway_connection_id, item.incident_id)
+        if changed:
+            # Live dashboard update (SSE incident.updated), every state including the first
+            # pending; a sweep that changes nothing sends nothing.
+            db.publish_event(
+                conn,
+                "incident.updated",
+                item.incident_id,
+                {
+                    "connection_id": corr.connection_id,
+                    "correlation": corr.state,
+                    "gateway_connection_id": corr.gateway_connection_id,
+                    "alerts_linked": linked if corr.state == "matched" else None,
+                },
+            )
     if changed:
         log.info(
             "correlation %s",
@@ -584,9 +667,104 @@ def wait_for_notify(listener: psycopg.Connection, timeout_s: float) -> int:
     return n
 
 
-def run(engine: Engine, settings: Any, *, max_loops: int | None = None) -> None:
-    """The nexus-correlator process: sweep, wait for NOTIFY or 60 s, repeat."""
+# Errors that mean "the database went away", not "this item is bad".
+DB_DOWN_ERRORS: tuple[type[BaseException], ...] = (
+    psycopg.OperationalError,
+    psycopg.InterfaceError,
+    sa_exc.OperationalError,
+    sa_exc.InterfaceError,
+)
+RECONNECT_MAX_SECONDS = 30.0
+_sleep = time.sleep  # tests replace this
+
+
+class StartupCheckError(RuntimeError):
+    """The database cannot be used safely by this worker."""
+
+
+def startup_checks(engine: Engine, settings: Any) -> None:
+    """Refuse to start without uq_inccorr_item; warn when no endpoint IP is known.
+
+    Without the unique key, a sweep and a NOTIFY can write two rows for one item
+    (server/README.md has the one-line ALTER for databases created before it existed).
+    Without any endpoint IP, every candidate gets -1 for the local IP and nothing matches.
+    """
+    with engine.connect() as conn:
+        has_key = conn.execute(
+            text(
+                "SELECT 1 FROM pg_constraint "
+                "WHERE conname = 'uq_inccorr_item' "
+                "AND conrelid = to_regclass('incident_correlations')"
+            )
+        ).first()
+        has_cov = conn.execute(
+            text("SELECT to_regclass('registry_coverage') IS NOT NULL")
+        ).scalar_one()
+        if not has_cov:
+            raise StartupCheckError(
+                "table registry_coverage is missing; run "
+                "python -m server.manage init-db once, then start again"
+            )
+        if has_key is None:
+            raise StartupCheckError(
+                "incident_correlations has no uq_inccorr_item unique key; "
+                "run the ALTER TABLE in server/README.md, then start again"
+            )
+        db_ips = conn.execute(
+            select(func.count())
+            .select_from(db.endpoints)
+            .where(func.cardinality(db.endpoints.c.ip_addresses) > 0)
+        ).scalar_one()
+    if not settings.endpoint_ips and not db_ips:
+        log.warning(
+            "no endpoint IPs known: set NEXUS_ENDPOINT_IPS, or nothing can match",
+            extra={"fields": {"env_endpoints": 0, "db_endpoints_with_ips": 0}},
+        )
+
+
+def checked_startup(
+    engine: Engine, settings: Any, max_attempts: int | None = None
+) -> None:
+    """startup_checks(), waiting for PostgreSQL if it is not up yet (boot order).
+
+    A failed check (missing uq_inccorr_item) exits with code 1 at once; an unreachable
+    database is retried with the same 1, 2, 4 ... 30 s backoff as run().
+    """
+    delay = 1.0
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            startup_checks(engine, settings)
+            return
+        except StartupCheckError as e:
+            log.error("start-up check failed", extra={"fields": {"reason": str(e)}})
+            raise SystemExit(1) from None
+        except DB_DOWN_ERRORS as e:
+            engine.dispose()
+            if max_attempts is not None and attempts >= max_attempts:
+                raise
+            log.warning(
+                "database unavailable at start-up, retrying",
+                extra={"fields": {"error": type(e).__name__, "retry_s": delay}},
+            )
+            _sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX_SECONDS)
+
+
+def _serve(
+    engine: Engine,
+    settings: Any,
+    loops_left: int | None,
+    on_sweep: Callable[[], None] | None = None,
+) -> int:
+    """One database session: LISTEN, then sweep and wait until loops_left is used up.
+
+    Returns the number of loops done. Raises one of DB_DOWN_ERRORS when the database
+    goes away; run() then reconnects.
+    """
     listener = psycopg.connect(_psycopg_dsn(settings.db_url), autocommit=True)
+    done = 0
     try:
         listener.execute(f"LISTEN {NOTIFY_INCIDENT}")
         listener.execute(f"LISTEN {NOTIFY_REGISTRY}")
@@ -594,8 +772,7 @@ def run(engine: Engine, settings: Any, *, max_loops: int | None = None) -> None:
             "correlator listening",
             extra={"fields": {"channels": [NOTIFY_INCIDENT, NOTIFY_REGISTRY]}},
         )
-        loops = 0
-        while max_loops is None or loops < max_loops:
+        while loops_left is None or done < loops_left:
             started = time.monotonic()
             counts = sweep(
                 engine,
@@ -613,12 +790,49 @@ def run(engine: Engine, settings: Any, *, max_loops: int | None = None) -> None:
                         }
                     },
                 )
-            loops += 1
-            if max_loops is not None and loops >= max_loops:
+            done += 1
+            if on_sweep is not None:
+                on_sweep()  # a completed sweep: the database is back, reset backoff
+            if loops_left is not None and done >= loops_left:
                 break
             wait_for_notify(listener, SWEEP_INTERVAL_SECONDS)
     finally:
-        listener.close()
+        try:
+            listener.close()
+        except psycopg.Error:  # closing a dead connection must not hide the real error
+            log.debug("listener close failed")
+    return done
+
+
+def run(engine: Engine, settings: Any, *, max_loops: int | None = None) -> None:
+    """The nexus-correlator process: sweep, wait for NOTIFY or 60 s, repeat.
+
+    A database outage (restart, network) does not end the process: it logs, waits
+    1, 2, 4 ... up to 30 s and reconnects; the first sweep after reconnecting catches up
+    on everything that arrived meanwhile. A failed attempt counts as one loop (tests).
+    """
+    loops = 0
+    delay = 1.0
+
+    def reset() -> None:
+        nonlocal delay
+        delay = 1.0
+
+    while max_loops is None or loops < max_loops:
+        left = None if max_loops is None else max_loops - loops
+        try:
+            loops += _serve(engine, settings, left, on_sweep=reset)
+        except DB_DOWN_ERRORS as e:
+            loops += 1
+            engine.dispose()  # drop pooled connections to the old server
+            log.warning(
+                "database unavailable, reconnecting",
+                extra={"fields": {"error": type(e).__name__, "retry_s": delay}},
+            )
+            if max_loops is not None and loops >= max_loops:
+                break
+            _sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX_SECONDS)
 
 
 def main() -> None:
@@ -627,6 +841,7 @@ def main() -> None:
     setup_logging()
     settings = load_settings()
     engine = db.get_engine(settings.db_url)
+    checked_startup(engine, settings)
     run(engine, settings)
 
 
