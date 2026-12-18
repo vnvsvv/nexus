@@ -9,6 +9,7 @@ get_engine() and create_all().
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -129,6 +130,20 @@ gateway_connections = Table(
         "orig_src_port",
         "first_seen_utc",
     ),
+)
+
+# Server-only (no contract object): one row per unbroken conntrack -E session of
+# nexus-registry. The registry inserts a row when conntrack starts and moves alive_utc
+# forward every few seconds while every event is being stored; any gap (conntrack exit,
+# an error line such as ENOBUFS, a failed write) starts a new row. A time t is covered
+# when one row has started_utc <= t and alive_utc >= t (Anas P1, "registry health marker").
+registry_coverage = Table(
+    "registry_coverage",
+    metadata,
+    Column("session_id", Text, primary_key=True),
+    Column("started_utc", TS, nullable=False),
+    Column("alive_utc", TS, nullable=False),
+    Index("ix_regcov_span", "started_utc", "alive_utc"),
 )
 
 gateway_flows = Table(
@@ -466,3 +481,42 @@ def link_alerts(conn: Any, gateway_connection_id: str, incident_id: str) -> int:
             .returning(network_alerts.c.alert_id)
         ).all()
     )
+
+
+# SSE bus (api /stream forwards it): {type, id, payload_summary}. Not nexus_incident, which
+# wakes the correlator and nexus-ti.
+NOTIFY_EVENT = "nexus_event"
+
+
+def publish_event(conn: Any, type_: str, id_: str, summary: dict[str, Any]) -> None:
+    """Send one dashboard event in the caller's transaction, so it goes out only if the
+    write commits. The summary keeps ids, states, labels and counts; None values are left
+    out (a NOTIFY payload must stay under 8000 bytes or the whole transaction fails)."""
+    payload = {
+        "type": type_,
+        "id": id_,
+        "payload_summary": {k: v for k, v in summary.items() if v is not None},
+    }
+    conn.execute(select(func.pg_notify(NOTIFY_EVENT, json.dumps(payload))))
+
+
+def matched_incidents(conn: Any, gateway_connection_id: str) -> list[str]:
+    """Distinct incidents whose current version has a matched correlation (pinned ones
+    included) on this gateway connection, sorted."""
+    ic, inc = incident_correlations, incidents
+    rows = conn.execute(
+        select(ic.c.incident_id)
+        .distinct()
+        .join(
+            inc,
+            (inc.c.endpoint_id == ic.c.endpoint_id)
+            & (inc.c.incident_id == ic.c.incident_id)
+            & (inc.c.incident_version == ic.c.incident_version),
+        )
+        .where(
+            (ic.c.gateway_connection_id == gateway_connection_id)
+            & (ic.c.state == "matched")
+        )
+        .order_by(ic.c.incident_id)
+    )
+    return [r.incident_id for r in rows]

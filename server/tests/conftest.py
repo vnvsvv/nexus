@@ -12,6 +12,7 @@ import os
 import secrets
 import sys
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -74,3 +75,26 @@ def engine(pg_engine: Engine) -> Iterator[Engine]:
     # Some tests put a pooled connection in autocommit mode to LISTEN; never hand that
     # connection to the next test (server-side cursors need a transaction).
     pg_engine.dispose()
+
+
+@contextmanager
+def listening(engine: Engine, channel: str) -> Iterator[list[Any]]:
+    """Collect NOTIFY payloads on `channel` sent while the block runs (JSON decoded when
+    possible). The list is filled when the block exits."""
+    received: list[Any] = []
+    with engine.connect() as listener:
+        raw = listener.connection.driver_connection
+        raw.autocommit = True
+        raw.execute(f"LISTEN {channel}")
+        try:
+            yield received
+            for n in raw.notifies(timeout=1):
+                if n.channel != channel:
+                    continue
+                try:
+                    received.append(json.loads(n.payload))
+                except ValueError:
+                    received.append(n.payload)
+        finally:
+            raw.execute("UNLISTEN *")
+            raw.autocommit = False  # back to the pool as it came

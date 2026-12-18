@@ -12,7 +12,7 @@ In a second PowerShell terminal, from dashboard/, run:
     npm ci
     npm run dev
 
-Open the printed loopback address and select the fixture incident. The browser requests the incident list and detail from the same origin. The Vite development proxy attaches the explicitly configured mock token to GET requests to the local fixture API. An unset token produces an unauthenticated request. Use only the disposable mock credential here.
+Open the printed loopback address and select the fixture incident. The browser requests the incident list and detail from the same origin. The Vite development proxy attaches the explicitly configured mock token to incident GET requests and pin POST requests to the local fixture API. Without the mock token the dashboard uses browser sessions. Use only the disposable mock credential here.
 
 ## Live updates
 
@@ -30,6 +30,10 @@ For local integration development, set `NEXUS_GATEWAY_URL` to the HTTPS gateway 
 2. Sign out, then sign in as a responder. On a disposable ambiguous incident, choose a candidate, enter an analyst note, and pin it. Check that the subsequent incident read shows the chosen gateway record and inferred correlation.
 3. With a responder session, confirm the gateway rejects a pin request missing the CSRF header. With a viewer session and a valid CSRF header, confirm it rejects the same pin.
 4. Check that sign-out revokes the session. With reduced timeouts on a test gateway, check absolute expiry while the page is open and idle expiry on the next protected request.
+
+### Response checks in the lab
+
+Viewers and the fixture UI see history only. With a test responder, open a process or destination preview, inspect the exact JSON, and cancel with Escape. Only a confirmed dry run submits a command. Both block actions simulate a destination-wide block across sources. Use the block command ID for an unblock preview. Verify the gateway receipt and history separately. Check history before retrying a lost request.
 
 ## Checks
 

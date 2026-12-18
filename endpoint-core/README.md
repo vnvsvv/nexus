@@ -63,7 +63,8 @@ working agent or a complete detection pipeline**.
   Nothing in this repository populates it yet: the agent runtime does not fetch the hash list, so this rule never fires.
 * **Linux:** `NX-LIN-001` and `NX-LIN-003` now detect on synthetic events and on the `NX-LIN-001` fixture, but **automated
   Linux detection is still not proven end to end**: `endpoint-linux/` does not start the agent runtime yet, and no
-  test runs real Tetragon output through it. The same holds for Windows: there is no Windows adapter yet.
+  test runs real Tetragon output through it. **Windows:** `endpoint-windows/` starts the agent with
+  the Sysmon adapter, tested with synthetic Sysmon XML only: no real Sysmon has fed it yet.
 * A rule that uses `regex` is disabled (and `strict=True` refuses to start) unless an approved, time-bounded backend
   is passed. `RegexBackend` is only the interface: **no implementation exists**. No shipped rule uses `regex`.
 
@@ -1243,6 +1244,8 @@ flight still delays the next step (see "For the runtime").
 
 **Telemetry.** `Telemetry.tick()` logs one JSON object every 60 s and at once on a state change, with four separate
 categories: `delivery_failures`, `quarantine`, `rejection` and `data_loss`. It holds counts and fixed codes only.
+`data_loss.runtime` appears when the agent refused or failed on an event (`events_rejected`, `event_errors`) or its adapter
+reports `losses()`.
 `outbox_depth` is the number of pending rows. `sensor_status` is `degraded` while a persist was refused in the last 5 min,
 pending rows or bytes are above 80 % of their cap, rows have waited 10 min without one successful delivery, quarantined or
 corrupt rows exist, this run moved an unreadable store aside, or the files are larger than 150 % of the logical cap.

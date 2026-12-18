@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from conftest import requires_db
+from conftest import listening, requires_db
 from nexus_ml.features import FEATURE_ORDER, from_dataset_row
 from scapy.all import IP, TCP, Ether, Raw, wrpcap
 
@@ -610,3 +610,110 @@ def test_suspicious_duplicate_of_a_benign_primary_raises_no_alert(engine, tmp_pa
     run(engine, pcap, StubClassifier("benign"), interface=LIN)
     assert run(engine, pcap, interface=WIN)["deduplicated"] == 1
     assert alerts(engine) == []
+
+
+# ---------- V5d: a late flow announces itself to every matched incident ----------
+def add_match(
+    engine, gid: str, incident_id: str, *, version: int = 1, current: int = 1
+) -> None:
+    """Incident at version `current` with a matched correlation written for `version`."""
+    with engine.begin() as c:
+        c.execute(
+            db.incidents.insert().values(
+                endpoint_id="linux-vm-01",
+                incident_id=incident_id,
+                incident_version=current,
+                document={},
+            )
+        )
+        c.execute(
+            db.incident_correlations.insert().values(
+                endpoint_id="linux-vm-01",
+                incident_id=incident_id,
+                incident_version=version,
+                connection_id="c1",
+                gateway_connection_id=gid,
+                state="matched",
+            )
+        )
+
+
+@requires_db
+def test_late_flow_notifies_every_matched_incident_once(engine, tmp_path):
+    gid = add_connection(engine, 40000, ingress=LIN)
+    add_match(engine, gid, "linux-vm-01:INC-A")
+    add_match(engine, gid, "linux-vm-01:INC-B")
+    add_match(engine, gid, "linux-vm-01:INC-OLD", version=1, current=2)
+    with listening(engine, db.NOTIFY_EVENT) as events:
+        run(engine, write_pcap(tmp_path / "k.pcap", EXCHANGE))
+    assert sorted(e["id"] for e in events) == [
+        "linux-vm-01:INC-A",
+        "linux-vm-01:INC-B",
+    ]
+    [flow] = stored(engine)
+    for e in events:
+        assert e["type"] == "incident.updated"
+        assert e["payload_summary"] == {
+            "flow_id": flow.flow_id,
+            "gateway_connection_id": gid,
+            "ml_label": "suspicious",
+        }
+
+
+@requires_db
+def test_replayed_flow_sends_no_event(engine, tmp_path):
+    gid = add_connection(engine, 40000, ingress=LIN)
+    add_match(engine, gid, "linux-vm-01:INC-A")
+    pcap = write_pcap(tmp_path / "k.pcap", EXCHANGE)
+    run(engine, pcap)
+    with listening(engine, db.NOTIFY_EVENT) as events:
+        assert run(engine, pcap) == Counter(seen=1, duplicate=1)
+    assert events == []
+
+
+@requires_db
+def test_duplicate_copy_event_names_its_primary(engine, tmp_path):
+    gid = add_connection(engine, 40000, ingress=LIN)
+    add_match(engine, gid, "linux-vm-01:INC-A")
+    pcap = write_pcap(tmp_path / "k.pcap", EXCHANGE)
+    run(engine, pcap, interface=LIN)
+    with listening(engine, db.NOTIFY_EVENT) as events:
+        run(engine, pcap, interface=WIN)
+    [event] = events
+    assert event["payload_summary"]["duplicate_of"] == flow_on(engine, LIN).flow_id
+
+
+@requires_db
+def test_flow_without_a_matched_incident_sends_no_event(engine, tmp_path):
+    gid = add_connection(engine, 40000, ingress=LIN)
+    add_incident_correlation(engine, gid, state="ambiguous")
+    pcap = write_pcap(tmp_path / "k.pcap", EXCHANGE)
+    unlinked = write_pcap(tmp_path / "u.pcap", EXCHANGE, client_port=40009)
+    with listening(engine, db.NOTIFY_EVENT) as events:
+        run(engine, pcap)
+        assert run(engine, unlinked)["unlinked"] == 1
+    assert events == []
+
+
+@requires_db
+def test_incident_with_two_matched_rows_on_one_connection_gets_one_event(
+    engine, tmp_path
+):
+    """Two host connections of one incident (or a pinned and a matched row) can point at
+    the same gateway connection: still one event for that incident."""
+    gid = add_connection(engine, 40000, ingress=LIN)
+    add_match(engine, gid, "linux-vm-01:INC-A")
+    with engine.begin() as c:
+        c.execute(
+            db.incident_correlations.insert().values(
+                endpoint_id="linux-vm-01",
+                incident_id="linux-vm-01:INC-A",
+                incident_version=1,
+                connection_id="c2",
+                gateway_connection_id=gid,
+                state="matched",
+            )
+        )
+    with listening(engine, db.NOTIFY_EVENT) as events:
+        run(engine, write_pcap(tmp_path / "k.pcap", EXCHANGE))
+    assert [e["id"] for e in events] == ["linux-vm-01:INC-A"]

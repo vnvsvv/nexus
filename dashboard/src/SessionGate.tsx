@@ -1,5 +1,5 @@
 import {useEffect, useState, type ReactNode} from "react";
-import {fixtureMode, getSession, SessionError, signIn, signOut, type Session} from "./session";
+import {fixtureMode, getSession, loginFailure, sessionDeadline, SessionError, signIn, signOut, type Session} from "./session";
 import {watchUnauthorized} from "./api";
 
 import {useCallback} from "react";
@@ -28,9 +28,7 @@ function Login({expired, onSession}: {expired?: boolean; onSession: (session: Se
       try {
         onSession(await signIn(String(fields.get("username") ?? ""), password));
       } catch (failure) {
-        setError(failure instanceof SessionError && failure.status === 401
-          ? "Invalid username or password."
-          : "Sign-in failed. Check the gateway connection and try again.");
+        setError(loginFailure(failure));
       } finally {
         setBusy(false);
       }
@@ -75,7 +73,7 @@ export function SessionGate({children}: {
   useEffect(() => {
     if (!session) return;
     const stopWatching = watchUnauthorized(session, expire);
-    const deadline = Date.parse(session.expires_utc);
+    const deadline = sessionDeadline(session);
     let timer: number;
     const checkExpiry = () => {
       window.clearTimeout(timer);

@@ -34,15 +34,19 @@ TI_PK = {
     "ti_enriched": ["endpoint_id", "incident_id", "incident_version"],
     "ti_state": ["key"],
 }
+# Server-only registry health marker (G1 follow-up, Anas P1), not part of §6.
+REGISTRY_PK = {"registry_coverage": ["session_id"]}
 
 
 # ---------- no database needed ----------
 def test_all_eleven_tables_exist() -> None:
-    assert set(db.metadata.tables) == set(EXPECTED_PK) | set(SESSION_PK) | set(TI_PK)
+    assert set(db.metadata.tables) == set(EXPECTED_PK) | set(SESSION_PK) | set(
+        TI_PK
+    ) | set(REGISTRY_PK)
 
 
 @pytest.mark.parametrize(
-    "table,pk", sorted({**EXPECTED_PK, **SESSION_PK, **TI_PK}.items())
+    "table,pk", sorted({**EXPECTED_PK, **SESSION_PK, **TI_PK, **REGISTRY_PK}.items())
 )
 def test_primary_keys(table: str, pk: list[str]) -> None:
     assert [c.name for c in db.metadata.tables[table].primary_key.columns] == pk
