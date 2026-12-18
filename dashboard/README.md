@@ -14,6 +14,10 @@ In a second PowerShell terminal, from dashboard/, run:
 
 Open the printed loopback address and select the fixture incident. The browser requests the incident list and detail from the same origin. The Vite development proxy attaches the explicitly configured mock token to incident GET requests and pin POST requests to the local fixture API. Without the mock token the dashboard uses browser sessions. Use only the disposable mock credential here.
 
+## Live updates
+
+On a session-backed gateway the header shows stream status. Check a second tab while an incident changes. The incident list refreshes on named incident, alert and response events. A detail page ignores other incident IDs. Updates within 250 ms share a refresh. Disconnect and reconnect to verify the page catches up. A stream failure checks the analyst session before returning to sign-in. The fixture server needs no stream.
+
 ## Gateway deployment
 
 Run `npm ci` and `npm run build`, then point the gateway's `NEXUS_DASHBOARD_DIST` at `dashboard/dist`. Add the gateway's HTTPS origin to `NEXUS_ALLOWED_ORIGINS` and open `/ui/`. The gateway serves the SPA and handles its session cookie. The dashboard checks the session before loading incident data, keeps the CSRF token in memory, and returns to sign-in at the advertised absolute expiry or when the gateway rejects a protected request with a 401 (including idle expiry or revocation).
