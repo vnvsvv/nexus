@@ -37,7 +37,7 @@ test("responder-only dry runs preview exact params and use the gateway receipt",
     return Response.json(data, {status});
   };
   const {sendDryRun} = await vite.ssrLoadModule("/src/api.ts");
-  const {Actions, makePreview} = await vite.ssrLoadModule("/src/ResponsePanel.tsx");
+  const {Actions, makePreview, historyStatus} = await vite.ssrLoadModule("/src/ResponsePanel.tsx");
   const render = session => renderToStaticMarkup(createElement(Actions, {view, session, choose() {}}));
   assert.equal(render(viewer), "");
   assert.equal(render(null), "");
@@ -53,6 +53,13 @@ test("responder-only dry runs preview exact params and use the gateway receipt",
   assert.throws(() => make({action:"terminate_process", process: {...process, pid:4}}));
   view.server.response_history.push({command:block, result:null});
   assert.match(render(gateway), /Unblock/);
+  const delivered = {...block, status: "delivered"};
+  assert.equal(historyStatus({command: delivered, result: null}), "delivered, no result");
+  assert.equal(historyStatus({command: {...block, status: "queued"}, result: null}), "queued");
+  const result = JSON.parse(await readFile(new URL(
+    "../../contracts/fixtures/response_result_example.json", import.meta.url,
+  )));
+  assert.equal(historyStatus({command: {...delivered, command_id: result.command_id}, result}), result.status);
   const cmd = make({action:"unblock", block});
   assert.deepEqual(cmd.params, {block_id:block.command_id});
   assert.equal(cmd.dry_run, true);
