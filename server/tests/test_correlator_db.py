@@ -13,7 +13,7 @@ from typing import Any
 
 import psycopg
 import pytest
-from conftest import TEST_DB_URL, load_fixture, requires_db
+from conftest import TEST_DB_URL, listening, load_fixture, requires_db
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
@@ -136,7 +136,7 @@ def test_pending_becomes_unmatched_after_window(client, engine) -> None:
     run_sweep(engine, at(c.PENDING_RETRY_SECONDS + 1))
     [row] = corr_rows(engine)
     assert (row.state, row.gateway_connection_id) == ("unmatched", None)
-    assert row.note == c.NOTE_COVERAGE_UNKNOWN  # no registry health marker yet
+    assert row.note == c.NOTE_COVERAGE_UNKNOWN  # no registry_coverage row
     assert (
         run_sweep(engine, at(c.PENDING_RETRY_SECONDS + 120)) == {}
     )  # final: no more work
@@ -373,3 +373,332 @@ def test_alert_already_linked_keeps_its_incident(client, engine) -> None:
     post_l1(client)
     assert run_sweep(engine, at(1)) == {"matched": 1}
     assert alert_incident(engine) == "linux-vm-01:INC-OTHER"
+
+
+# ---------- V5d: live incident.updated on nexus_event ----------
+INC_ID = "linux-vm-01:INC-20261115T103007-0001"
+
+
+def test_first_pending_sends_one_event_and_a_repeat_sweep_none(client, engine) -> None:
+    post_l1(client)
+    with listening(engine, db.NOTIFY_EVENT) as first:
+        assert run_sweep(engine, at(1)) == {"pending": 1}
+    with listening(engine, db.NOTIFY_EVENT) as repeat:
+        run_sweep(engine, at(2))
+    [event] = first
+    assert event["type"] == "incident.updated" and event["id"] == INC_ID
+    assert event["payload_summary"] == {
+        "connection_id": load_fixture("incident_linux_l1.json")["connections"][0][
+            "connection_id"
+        ],
+        "correlation": "pending",
+    }
+    assert repeat == []
+
+
+def test_match_event_counts_the_alerts_it_linked(client, engine) -> None:
+    insert_gw(engine)
+    add_alert(engine)
+    post_l1(client)
+    with listening(engine, db.NOTIFY_EVENT) as events:
+        assert run_sweep(engine, at(1)) == {"matched": 1}
+    [event] = events
+    summary = event["payload_summary"]
+    assert (summary["correlation"], summary["gateway_connection_id"]) == (
+        "matched",
+        "gw:conn-00500",
+    )
+    assert summary["alerts_linked"] == 1
+
+
+def test_pending_then_unmatched_sends_two_events(client, engine) -> None:
+    post_l1(client)
+    with listening(engine, db.NOTIFY_EVENT) as events:
+        run_sweep(engine, at(1))
+        run_sweep(engine, at(c.PENDING_RETRY_SECONDS + 1))
+        run_sweep(engine, at(c.PENDING_RETRY_SECONDS + 120))
+    assert [e["payload_summary"]["correlation"] for e in events] == [
+        "pending",
+        "unmatched",
+    ]
+    assert "alerts_linked" not in events[1]["payload_summary"]
+
+
+def test_rolled_back_write_sends_no_event(engine) -> None:
+    with (
+        listening(engine, db.NOTIFY_EVENT) as events,
+        pytest.raises(RuntimeError),
+        engine.begin() as conn,
+    ):
+        db.publish_event(conn, "incident.updated", "x", {"a": 1})
+        raise RuntimeError("roll back")
+    assert events == []
+
+
+# ---------- start-up checks + database outage (G1 follow-ups, Anas P2-P4) ----------
+def _settings(**kw: Any) -> Settings:
+    base: dict[str, Any] = {"db_url": TEST_DB_URL, "dashboard_token": None}
+    base.update(kw)
+    return Settings(**base)
+
+
+def test_startup_check_passes_with_key_and_env_ips(engine, caplog) -> None:
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    c.startup_checks(engine, _settings(endpoint_ips=IPS))
+    assert "no endpoint IPs" not in caplog.text
+
+
+def test_startup_check_refuses_without_unique_key(engine) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "ALTER TABLE incident_correlations DROP CONSTRAINT uq_inccorr_item"
+        )
+    with pytest.raises(c.StartupCheckError, match="uq_inccorr_item"):
+        c.startup_checks(engine, _settings(endpoint_ips=IPS))
+
+
+def test_startup_check_warns_without_any_endpoint_ip(engine, caplog) -> None:
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    c.startup_checks(engine, _settings())
+    assert "no endpoint IPs" in caplog.text
+
+
+def test_startup_check_accepts_ips_from_endpoints_table(engine, caplog) -> None:
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    with engine.begin() as conn:
+        conn.execute(
+            db.endpoints.insert().values(
+                endpoint_id="linux-vm-01", os="linux", ip_addresses=["192.168.10.10"]
+            )
+        )
+    c.startup_checks(engine, _settings())
+    assert "no endpoint IPs" not in caplog.text
+
+
+def test_run_survives_a_database_outage(client, engine, monkeypatch, caplog) -> None:
+    insert_gw(engine)
+    post_l1(client)
+    real_connect = psycopg.connect
+    calls = {"n": 0}
+
+    def flaky_connect(*a: Any, **kw: Any) -> psycopg.Connection:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise psycopg.OperationalError("server closed the connection")
+        return real_connect(*a, **kw)
+
+    slept: list[float] = []
+    monkeypatch.setattr(c.psycopg, "connect", flaky_connect)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    caplog.set_level("WARNING", logger="nexus.correlator")
+    c.run(engine, _settings(endpoint_ips=IPS, pending_retry_s=10**9), max_loops=2)
+    assert "database unavailable" in caplog.text
+    assert slept == [1.0]
+    assert [r.state for r in corr_rows(engine)] == ["matched"]
+
+
+def test_run_reconnects_when_a_sweep_loses_the_database(engine, monkeypatch) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    outcomes: list[Any] = [OperationalError("SELECT", {}, Exception("gone")), {}, {}]
+
+    def fake_sweep(*a: Any, **kw: Any) -> dict[str, int]:
+        nxt = outcomes.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    slept: list[float] = []
+    monkeypatch.setattr(c, "sweep", fake_sweep)
+    monkeypatch.setattr(c, "wait_for_notify", lambda *a, **kw: 0)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.run(engine, _settings(endpoint_ips=IPS), max_loops=3)
+    assert outcomes == [] and slept == [1.0]
+
+
+def test_backoff_doubles_and_caps(engine, monkeypatch) -> None:
+    def down(*a: Any, **kw: Any) -> None:
+        raise psycopg.OperationalError("down")
+
+    slept: list[float] = []
+    monkeypatch.setattr(c.psycopg, "connect", down)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.run(engine, _settings(), max_loops=8)
+    assert slept == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+
+
+def test_main_exits_when_startup_check_fails(engine, monkeypatch) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "ALTER TABLE incident_correlations DROP CONSTRAINT uq_inccorr_item"
+        )
+    monkeypatch.setattr(
+        "server.config.load_settings", lambda: _settings(endpoint_ips=IPS)
+    )
+    monkeypatch.setattr(c.db, "get_engine", lambda url: engine)
+    ran: list[bool] = []
+    monkeypatch.setattr(c, "run", lambda *a, **kw: ran.append(True))
+    with pytest.raises(SystemExit) as ei:
+        c.main()
+    assert ei.value.code == 1 and ran == []
+
+
+# ---------- registry coverage (health marker, Anas P1) ----------
+def insert_cov(engine, start: float, alive: float, sid: str = "regcov-test") -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            db.registry_coverage.insert().values(
+                session_id=sid, started_utc=at(start), alive_utc=at(alive)
+            )
+        )
+
+
+def _final_unmatched(client, engine) -> Any:
+    post_l1(client)
+    run_sweep(engine, at(1))
+    run_sweep(engine, at(c.PENDING_RETRY_SECONDS + 1))
+    [row] = corr_rows(engine)
+    assert row.state == "unmatched"
+    return row
+
+
+def set_offset(engine, offset_ms: float | None) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            update(db.endpoints)
+            .where(db.endpoints.c.endpoint_id == "linux-vm-01")
+            .values(clock_offset_ms=offset_ms)
+        )
+
+
+def test_covered_window_says_no_gateway_record(client, engine) -> None:
+    insert_cov(engine, -3600, 3600)
+    set_offset(engine, 0.0)  # clock offset known (heartbeat)
+    assert _final_unmatched(client, engine).note == c.NOTE_NO_RECORD
+
+
+def test_unknown_clock_offset_is_unknown(client, engine) -> None:
+    insert_cov(engine, -3600, 3600)  # e.g. a manual submit with no heartbeat
+    assert _final_unmatched(client, engine).note == c.NOTE_COVERAGE_UNKNOWN
+
+
+def test_tuple_open_before_the_window_is_unknown(client, engine) -> None:
+    """conntrack sent NEW long before t; the row is still open, so no candidate within
+    T, but the gateway did record this tuple: never claim NO_GATEWAY_RECORD."""
+    insert_cov(engine, -3600, 3600)
+    set_offset(engine, 0.0)
+    insert_gw(
+        engine,
+        first_seen_utc="2026-11-15T10:00:00.000Z",
+        last_seen_utc=None,
+        state="new",
+    )
+    assert _final_unmatched(client, engine).note == c.NOTE_COVERAGE_UNKNOWN
+
+
+def test_tuple_closed_before_the_window_still_counts_as_no_record(
+    client, engine
+) -> None:
+    insert_cov(engine, -3600, 3600)
+    set_offset(engine, 0.0)
+    insert_gw(
+        engine,
+        first_seen_utc="2026-11-15T10:00:00.000Z",
+        last_seen_utc="2026-11-15T10:05:00.000Z",
+        state="closed",
+    )
+    assert _final_unmatched(client, engine).note == c.NOTE_NO_RECORD
+
+
+def test_startup_check_refuses_without_coverage_table(engine) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE registry_coverage")
+    with pytest.raises(c.StartupCheckError, match="init-db"):
+        c.startup_checks(engine, _settings(endpoint_ips=IPS))
+
+
+def test_session_ending_inside_window_is_unknown(client, engine) -> None:
+    insert_cov(engine, -3600, 2)  # registry died 2 s after t, before t + W (5 s)
+    assert _final_unmatched(client, engine).note == c.NOTE_COVERAGE_UNKNOWN
+
+
+def test_session_starting_inside_window_is_unknown(client, engine) -> None:
+    insert_cov(engine, -2, 3600)  # registry started 2 s before t: t - W not covered
+    assert _final_unmatched(client, engine).note == c.NOTE_COVERAGE_UNKNOWN
+
+
+def test_two_sessions_with_a_gap_are_unknown(client, engine) -> None:
+    insert_cov(engine, -3600, -1, "regcov-a")
+    insert_cov(engine, 1, 3600, "regcov-b")  # 2 s gap around t
+    assert _final_unmatched(client, engine).note == c.NOTE_COVERAGE_UNKNOWN
+
+
+def test_coverage_never_changes_a_match(client, engine) -> None:
+    insert_cov(engine, -3600, 3600)
+    insert_gw(engine)
+    post_l1(client)
+    assert run_sweep(engine, at(1)) == {"matched": 1}
+
+
+def _hc(**kw: Any) -> Any:
+    doc = load_fixture("incident_linux_l1.json")["connections"][0] | kw
+    return c.HostConnection.model_validate(doc)
+
+
+def test_registry_covers_edges(engine) -> None:
+    insert_cov(engine, -5, 5)
+    with engine.connect() as conn:
+        assert c.registry_covers(conn, _hc(), HOST_T, 5.0, 0.0) is True
+        assert c.registry_covers(conn, _hc(), HOST_T, 5.001, 0.0) is None
+        assert c.registry_covers(conn, _hc(), HOST_T, 5.0, None) is None
+        v6 = _hc(src_ip="fd00::10", dst_ip="fd00::20")
+        assert c.registry_covers(conn, v6, HOST_T, 5.0, 0.0) is None
+
+
+def test_backoff_resets_after_a_good_session(engine, monkeypatch) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    def gone() -> Exception:
+        return OperationalError("SELECT", {}, Exception("gone"))
+
+    outcomes: list[Any] = [gone(), {}, gone(), {}, {}]
+
+    def fake_sweep(*a: Any, **kw: Any) -> dict[str, int]:
+        nxt = outcomes.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    slept: list[float] = []
+    monkeypatch.setattr(c, "sweep", fake_sweep)
+    monkeypatch.setattr(c, "wait_for_notify", lambda *a, **kw: 0)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.run(engine, _settings(endpoint_ips=IPS), max_loops=4)
+    assert outcomes == [] and slept == [1.0, 1.0]  # second outage starts at 1 s again
+
+
+def test_startup_waits_for_the_database(engine, monkeypatch) -> None:
+    real = c.startup_checks
+    calls = {"n": 0}
+
+    def flaky(*a: Any, **kw: Any) -> None:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise psycopg.OperationalError("not up yet")
+        real(*a, **kw)
+
+    slept: list[float] = []
+    monkeypatch.setattr(c, "startup_checks", flaky)
+    monkeypatch.setattr(c, "_sleep", slept.append)
+    c.checked_startup(engine, _settings(endpoint_ips=IPS))
+    assert calls["n"] == 3 and slept == [1.0, 2.0]
+
+
+def test_startup_gives_up_only_when_told(engine, monkeypatch) -> None:
+    def down(*a: Any, **kw: Any) -> None:
+        raise psycopg.OperationalError("down")
+
+    monkeypatch.setattr(c, "startup_checks", down)
+    monkeypatch.setattr(c, "_sleep", lambda _s: None)
+    with pytest.raises(psycopg.OperationalError):
+        c.checked_startup(engine, _settings(), max_attempts=3)
