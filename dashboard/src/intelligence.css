@@ -1,0 +1,9 @@
+.indicator { border-top: 1px solid #d5dfdc; padding: .8rem 0; }
+.indicator h3 { margin: 0; font-size: .95rem; }
+.finding { margin-top: .8rem; }
+.finding p { margin: .3rem 0; color: #455d5c; font-size: .875rem; }
+.finding [data-verdict="malicious"] { background: #fee2e2; color: #941919; }
+.finding [data-verdict="suspicious"] { background: #ffedce; color: #823b09; }
+.finding [data-verdict="clean"] { background: #daf5ea; color: #145c42; }
+.finding [data-verdict="unknown"] { background: #edf1f4; color: #415362; }
+.finding [data-verdict="lab-test"] { background: #ece8ff; color: #524193; }

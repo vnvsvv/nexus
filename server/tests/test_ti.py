@@ -677,7 +677,7 @@ def test_refresh_feeds_download_auth_and_due(engine) -> None:
     ti.run_once(engine, cfg, None, now=NOW + timedelta(minutes=5), client=client)
     assert seen == []  # ok feeds wait refresh_hours, failed ones 15 min
     ti.run_once(engine, cfg, None, now=NOW + timedelta(minutes=16), client=client)
-    assert [r.url.host for r in seen] == ["urlhaus.abuse.ch"]
+    assert [r.url.host for r in seen] == ["urlhaus-api.abuse.ch"]
     seen.clear()
     ti.run_once(
         engine, cfg, None, now=NOW + timedelta(hours=6, minutes=1), client=client
@@ -1158,7 +1158,7 @@ def test_preflight_online_with_keys(engine) -> None:
             return httpx.Response(200, text=MB_CSV)
         if host == "feodotracker.abuse.ch":
             return httpx.Response(200, text="<html>login required</html>")
-        if host == "urlhaus.abuse.ch":
+        if host == "urlhaus-api.abuse.ch":
             return httpx.Response(401)
         return httpx.Response(200, json=vt_body(66))
 
@@ -1341,3 +1341,49 @@ def test_setup_script_is_valid_bash() -> None:
     text = script.read_text()
     # keys are only ever loaded from the TI env file, never written by the script
     assert "NEXUS_ABUSECH_AUTH_KEY=\n" in text and "NEXUS_VT_API_KEY=\n" in text
+
+
+def test_urlhaus_default_is_keyed_v2_export() -> None:
+    """abuse.ch answers 410 Gone to the old keyless csv_recent URL (2026-10-21)."""
+    url = ti.TiConfig().urlhaus_url
+    assert url.startswith("https://urlhaus-api.abuse.ch/v2/files/exports/")
+    assert "{auth_key}" in url  # skipped (WARN) until NEXUS_ABUSECH_AUTH_KEY is set
+
+
+def test_download_410_explains_retired_url(tmp_path) -> None:
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(410)))
+    with pytest.raises(RuntimeError, match="HTTP 410: abuse.ch retired this URL"):
+        ti.download("https://example.org/old.csv", tmp_path / "f", CFG, client)
+
+
+@requires_db
+def test_failing_urlhaus_download_never_stores_or_logs_key(engine, caplog) -> None:
+    """URLhaus v2 puts the key in the path too; a transport error that quotes the URL
+    must reach ti_state and the log redacted."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"connection reset: {req.url}", request=req)
+
+    cfg = ti.TiConfig(
+        lab_file=LAB_FILE,
+        abusech_auth_key="URLHAUSKEY",
+        malwarebazaar_url="off",
+        feodo_url="off",
+    )
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with caplog.at_level(logging.DEBUG):
+        out = ti.run_once(engine, cfg, None, now=NOW, client=client)
+    assert "connection reset" in out["urlhaus"] and "URLHAUSKEY" not in out["urlhaus"]
+    with engine.connect() as conn:
+        state = conn.execute(
+            select(db.ti_state.c.value).where(db.ti_state.c.key == "feed:urlhaus")
+        ).scalar_one()
+    assert state["ok"] is False and "{auth_key}" in state["from"]
+    assert "URLHAUSKEY" not in json.dumps(state)
+    logged = [r for r in caplog.records if r.getMessage() == "feed download failed"]
+    assert logged  # the warning was captured, with its structured fields...
+    assert "URLHAUSKEY" not in json.dumps([vars(r).get("fields") for r in logged])
+    assert "URLHAUSKEY" not in caplog.text  # ...and nothing shows the key
+    assert "MalwareBazaar and URLhaus are skipped" in ti.format_checks(
+        ti.preflight(engine, ti.TiConfig(lab_file=LAB_FILE), now=NOW)
+    )
