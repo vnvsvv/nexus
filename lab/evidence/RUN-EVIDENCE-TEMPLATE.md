@@ -11,6 +11,7 @@ Copy this file for each run and fill it. Rules:
 - Run: `<L1 | W1 | other>`, number `<1, 2, ...>`, date (UTC) `<YYYY-MM-DD>`.
 - Who ran the commands: `<name(s)>`. Who reviewed: `<name(s)>`.
 - Incident submission: `<manual with post_manual_incident.py | agent>`.
+- Command lines in the stored incident: `<yes | no>` (the manual Linux sender strips them; an agent may send them).
 - Host events: `<live capture | REPLAY of a copy of the real sensor log, taken after the run | synthetic>`. If replay or synthetic, say why and how the copy was made.
 - Receiver: `<receiver-vm | windows-vm-01 | other>` at `<ip:port>`. If it is not the VM the scenario targets, say so.
 - Traffic stayed inside the approved isolated lab network: `<yes/no>`.
@@ -76,6 +77,7 @@ Agree across all three: `<yes/no>`. Differences: `<...>`
 
 - State `<matched/unmatched/...>`, score `<>`, gateway connection id `<>`, candidates `<>`
 - Time gap `dt` between host and gateway first_seen: `<seconds>`. Score check: `1.0 + 0.5 + 0.5 + max(0, 0.5 - dt/T) = <>`
+- That formula is the best case. In `server/correlator.py` `score()`, a wrong direction gives -0.5 instead of +0.5, and a local IP the endpoint does not own gives -1.0 instead of +0.5.
 - "Lag" (if reported) means: `<state exactly which two timestamps>`
 - View schema check: `<HTTP code, schema errors>`
 
