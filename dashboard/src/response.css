@@ -1,0 +1,9 @@
+.responses .target { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; border-top: 1px solid #d5dfdc; padding: .75rem 0; }
+.responses .target span { flex: 1 1 15rem; }
+.responses button { padding: .45rem .75rem; border: 1px solid #14605f; border-radius: .35rem; background: white; }
+.responses button:disabled { opacity: .55; cursor: not-allowed; }
+.responses dialog { width: min(92vw, 38rem); color: inherit; border: 0; border-radius: .75rem; padding: 1.5rem; }
+.responses dialog::backdrop { background: #102f36a8; }
+.responses dialog pre { background: #f3f5f2; padding: 1rem; white-space: pre-wrap; }
+.responses dialog button + button { margin-left: .5rem; background: #14605f; color: white; }
+.responses [role="alert"] { color: #941919; }
