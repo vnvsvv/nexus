@@ -1,0 +1,55 @@
+# nexus-flows@IFACE: NFStream capture + ML scoring on one lab interface (server/flows.py,
+# R6). One instance per capture NIC, e.g. nexus-flows@ens34 and nexus-flows@ens35.
+# Least privilege: its own system user, only CAP_NET_RAW + CAP_NET_ADMIN (packet capture
+# and promiscuous mode), no new privileges, read-only system. MemoryDenyWriteExecute is
+# off: libpcap/nDPI inside NFStream may need executable mappings (turn it on only after
+# a live test).
+# Needs in /etc/nexus/nexus.env: NEXUS_DB_URL, NEXUS_INTERFACE_SUBNETS, NEXUS_GATEWAY_IPS,
+# NEXUS_MODEL_DIR + NEXUS_MODEL_SHA256 (model outside /home, e.g. /opt/nexus/models).
+# Before starting: GRO/LRO/GSO/TSO off on the capture NICs (Anas's pre-integration note),
+#   sudo ethtool -K ens34 gro off lro off gso off tso off   (and check with ethtool -k)
+# Install:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid nexus nexus-flows
+#   sudo cp server/systemd/nexus-flows@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now nexus-flows@ens34 nexus-flows@ens35
+# Rollback: systemctl disable --now nexus-flows@ens34 nexus-flows@ens35 (name each instance;
+#   disable does not accept patterns); rm the unit; daemon-reload.
+[Unit]
+Description=NEXUS flow capture on %i (nexus-flows)
+After=network-online.target postgresql.service nexus-registry.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nexus-flows
+Group=nexus
+WorkingDirectory=/opt/nexus/repo
+EnvironmentFile=/etc/nexus/nexus.env
+ExecStart=/opt/nexus/venv/bin/python -m server.flows --interface %i
+Restart=on-failure
+RestartSec=5
+
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# AF_PACKET for capture, AF_NETLINK for interface queries, the rest for PostgreSQL.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+RestrictNamespaces=true
+LockPersonality=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+UMask=0077
+SystemCallArchitectures=native
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target
