@@ -5,6 +5,7 @@
 - ✅ Sysmon dev profile `VALIDATED 2026-11-18` on the Windows 11 laptop (Sysmon 15.22; matrix P1–P4, N2–N5, H passed). Open: N1 browser check only partial, reboot persistence untested, cross-host `Initiated=false` direction (O1) unverified; see `lab/sysmon/README.md` §3.3
 - 🟡 Sysmon lab-VM profile `nexus-sysmon.xml` still `UNVALIDATED`: load it on `windows-vm-01` and run the lab checks in `docs/08-LAB-SETUP.md` §5, then replace `UNVALIDATED` with `VALIDATED YYYY-MM-DD` in its header
 - 🟡 `lab/scenarios/noise.ps1` written, **not yet run on Windows**
+- 🟡 Windows Sysmon adapter and agent (`endpoint-windows/`): tested with synthetic Sysmon XML only. Open: real Sysmon events, `windows-vm-01`, W1 against the real gateway
 ## Omar — endpoint-linux / lab / eval harness
 - 🟡 lab VMs
 - 🟡 WP1 adapter verified with exec, exit, file permission and IPv4 loopback captures. Sanitized replays are in `endpoint-linux/tests/data/`. Routed TCP and live reader recovery remain unverified.
