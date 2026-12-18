@@ -1,5 +1,5 @@
 import createClient from "openapi-fetch";
-import type { paths } from "./schema";
+import type { components, paths } from "./schema";
 import { fixtureMode, SessionError, type Session } from "./session";
 
 import { checkAfterForbidden } from "./session";
@@ -52,4 +52,22 @@ export async function pinCandidate(incident: string, connection: string, gateway
   checkSession(response, session);
   if (response.status === 403 && session) await checkAfterForbidden(session);
   if (!response.ok) throw new SessionError(response.status);
+}
+
+export async function sendDryRun(body: components["schemas"]["response_command.schema"], session: Session) {
+  if (session.role !== "responder" || body.dry_run !== true) throw new SessionError(403);
+  const {response, data, error} = await client.POST("/response/commands", {
+    body, headers: {"X-CSRF-Token": session.csrf_token},
+  });
+  checkSession(response, session);
+  if (response.status === 503) throw new Error("Response commands are disabled on this server.");
+  if (!response.ok) {
+    const problem = error as components["schemas"]["Error"] | undefined;
+    const details = Array.isArray(problem?.details) ? problem.details.filter(d => typeof d === "string") : [];
+    throw new Error(["HTTP " + response.status, problem?.error, ...details].filter(Boolean).join(" · "));
+  }
+  if (response.status !== 201 || !data?.command_id || typeof data.dry_run !== "boolean") {
+    throw new Error("Unexpected receipt. Check response history before trying again.");
+  }
+  return data;
 }
