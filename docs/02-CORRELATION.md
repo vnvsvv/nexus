@@ -161,7 +161,7 @@ On `Matched`:
 - Add server-side relationship `NETWORK_FLOW` with `basis: observed`, `evidence: [gateway_connection_id] + flow_ids`.
 - Attach every `gateway_flows` row linked to that connection, including `ml` verdicts — **normal flows are attached too**. Flows that arrive later (expiry) trigger `incident.updated`.
 
-On `Ambiguous`: store all candidates; dashboard shows them; an analyst may pin one manually (recorded as `basis: inferred`, `note: "analyst pinned"`).
+On `Ambiguous`: store all candidates; dashboard shows them; an analyst may pin one manually (recorded as `basis: inferred`, `note: "analyst pinned"`). When a newer incident version is again `Ambiguous` for the same connection and the pinned gateway connection is still a candidate, the pin is carried to that version (`basis: inferred`, the analyst's note plus the originally pinned version); any other result for the new version stands as computed, and a wrong pin follows later versions until an unpin route exists.
 
 On `Pending`: a scheduler re-runs `correlate` for pending items whenever `connection_registry` inserts rows, and once a minute; after `W`, a connection with no strong candidate becomes `unmatched`, and `note` says why. `NO_QUALIFYING_GATEWAY_RECORD`: only weak candidates were found. `NO_GATEWAY_RECORD`: the registry recorded without interruption during the whole of [t − T, t + T], the endpoint clock offset is known, and there is no record of this IPv4 connection. `REGISTRY_COVERAGE_UNKNOWN`: every other case. `NO_GATEWAY_RECORD` does not prove that no packet reached the gateway: a connection whose first packet the gateway drops has no conntrack record either.
 
