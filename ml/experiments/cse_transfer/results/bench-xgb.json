@@ -1,0 +1,12 @@
+{
+  "model": "xgb",
+  "rows": 1000,
+  "threads": 1,
+  "warmup": 50,
+  "p50_ms": 0.38255,
+  "p95_ms": 1.1640549999999996,
+  "private_before_mib": 780.54296875,
+  "private_after_mib": 782.80078125,
+  "delta_mib": 2.2578125,
+  "joblib_bytes": 190171
+}
