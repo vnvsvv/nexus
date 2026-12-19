@@ -193,7 +193,20 @@ Bashar's dashboard dev server (`dashboard/`, Vite) proxies `/api/v1/incidents*` 
 `test_model.py` builds a 3-tree throwaway bundle in `tmp_path` and checks that a wrong or malformed `NEXUS_MODEL_SHA256` is refused before `model.joblib` is unpickled, that a bundle with another feature order or `feature_version` is refused, that a set but invalid `NEXUS_MODEL_DIR` never falls back to `DummyClassifier`, and that the fixture flow scores to a schema-valid `MLPrediction`.
 
 ## Run in the lab
-TODO (R9). Registry only, on the gateway: `NEXUS_DB_URL=... python -m server.registry` (needs `CAP_NET_ADMIN` for `conntrack -E`; runs `conntrack` with a fixed argument list and restarts it when it exits).
+By hand (G1 lab run): registry, correlator and API in three terminals, registry first (`NEXUS_DB_URL=... python -m server.registry` needs `CAP_NET_ADMIN` for `conntrack -E`; it runs `conntrack` with a fixed argument list and restarts it when it exits).
+
+As services (R9), `server/systemd/`: one unit per process, each with its own least-privilege settings; the header of each unit has its install and rollback steps. Order: run `server/deploy/setup-ti.sh` first (user/group `nexus`, `/etc/nexus/nexus.env`, `init-db`), then
+| unit | user | capabilities | needs in `/etc/nexus/nexus.env` |
+|---|---|---|---|
+| `nexus-registry.service` | `nexus-registry` | `CAP_NET_ADMIN` | `NEXUS_DB_URL`, `NEXUS_ENDPOINT_IPS`, `NEXUS_GATEWAY_IPS`, `NEXUS_INTERFACE_SUBNETS` |
+| `nexus-correlator.service` | `nexus` | none | `NEXUS_DB_URL`, `NEXUS_ENDPOINT_IPS`, `MATCH_TOLERANCE_SECONDS`, `PENDING_RETRY_SECONDS` |
+| `nexus-api.service` | `nexus` | none | `NEXUS_API_HOST`, `NEXUS_TLS_CERT`, `NEXUS_TLS_KEY` (under `/etc/nexus/pki`, not `/home`), `NEXUS_ALLOWED_ORIGINS` |
+| `nexus-flows@IFACE.service` | `nexus-flows` | `CAP_NET_RAW`, `CAP_NET_ADMIN` | model + interface settings; one instance per capture NIC |
+| `nexus-ti.service`, `nexus-response.service` | see their sections | | |
+
+`nexus-api` refuses to start (`ExecStartPre=/usr/bin/test ...`) when `NEXUS_API_HOST` is empty or the cert or key is not readable by the `nexus` user, so a missing setting never makes it listen on every interface or serve plain HTTP. The TLS key is `nexus:nexus` mode 400 (owner only): `nexus-registry` and `nexus-flows` are also in group `nexus`, and flows parses untrusted packets. The API listens only on `NEXUS_API_HOST` (192.168.10.1 in the lab), which the management network 192.168.56.0/24 does not reach by default. The analyst's browser runs on the laptop host: add a route to the lab subnet through the gateway's management address (Windows, as admin: `route add 192.168.10.0 mask 255.255.255.0 192.168.56.10`) and open `https://192.168.10.1:8443`, which must then be the value in `NEXUS_ALLOWED_ORIGINS`. Rollback of flows: `systemctl disable --now nexus-flows@ens34 nexus-flows@ens35` (name each instance; `disable` takes no patterns).
+
+The units are checked by `server/tests/test_systemd_units.py` (no root, no systemd needed); `systemd-analyze verify` on the gateway is the real check after install.
 
 Flows (R6), one process per internal interface: `NEXUS_DB_URL=... python -m server.flows --interface ens-lin` (needs `CAP_NET_RAW`). Replay a capture instead: `--pcap file.pcap`. Turn GRO/LRO/GSO/TSO off on the capture interfaces first and check with `ethtool -k`, or packet sizes and bins are wrong. Run one process per internal interface: a routed connection is captured on both, and the copy on the connection's ingress interface is kept as primary (the other gets `duplicate_of`). A suspicious, routed, linked primary flow inserts one `network_alerts` row per connection and sends `NOTIFY nexus_alert` (payload `alert_id`); its `incident_id` comes from the correlator's matched row for that connection, now or when the correlator matches later. Unlinked suspicious flows raise no alert (counter `suspicious_unlinked`).
 
