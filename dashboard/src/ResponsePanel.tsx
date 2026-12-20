@@ -61,6 +61,11 @@ export function Actions({view, session, choose}: Props & {choose: (cmd: Command)
   </>;
 }
 
+export function historyStatus({command, result}: View["server"]["response_history"][number]) {
+  if (result) return result.status;
+  return command.status === "delivered" ? "delivered, no result" : command.status;
+}
+
 export function ResponsePanel({view, session}: Props) {
   const {revalidate} = useRevalidator();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -107,7 +112,7 @@ export function ResponsePanel({view, session}: Props) {
     <h3>History</h3>
     {!view.server.response_history.length && <p>No commands recorded.</p>}
     {view.server.response_history.map(({command, result}) => <details key={command.command_id}>
-      <summary>{command.action.replaceAll("_", " ")} · {command.dry_run ? "Dry run" : "Live"} · {result?.status ?? command.status} · {command.created_utc}</summary>
+      <summary>{command.action.replaceAll("_", " ")} · {command.dry_run ? "Dry run" : "Live"} · {historyStatus({command, result})} · {command.created_utc}</summary>
       <p>{command.command_id} · {command.requested_by}</p>
       <pre>{JSON.stringify({params: command.params, result}, null, 2)}</pre>
     </details>)}
