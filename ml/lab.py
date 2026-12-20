@@ -1,16 +1,18 @@
 """Read-only G2 measurement from gateway JSON and independent training counters."""
 
 import argparse
+import json
 import os
 import re
-from http.client import HTTPConnection, HTTPException
-import json
+import ssl
 import sys
 from datetime import datetime, timedelta
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
 
-from nexus_contracts import FlowRecord, validate_against_schema
 from nexus_ml.features import FEATURE_ORDER, from_dataset_row, validated_vector
+
+from nexus_contracts import FlowRecord, validate_against_schema
 from tools.feature_parity import compare_vector
 
 
@@ -57,23 +59,21 @@ def parity(data: dict, row: dict) -> dict:
         raise ValueError("expected a single independent dataset row")
     if flow.scope != "routed" or flow.duplicate_of is not None:
         raise ValueError("select a routed primary flow")
+    src = (flow.src_ip, flow.src_port)
+    dst = (flow.dst_ip, flow.dst_port)
+    source = (row["IPV4_SRC_ADDR"], row["L4_SRC_PORT"])
+    target = (row["IPV4_DST_ADDR"], row["L4_DST_PORT"])
+    if flow.protocol == row["PROTOCOL"] and (src, dst) == (target, source):
+        raise ValueError("reversed flow direction")
+    if (src, dst, flow.protocol) != (source, target, row["PROTOCOL"]):
+        raise ValueError("different flow tuple")
+    delta = utc(row["FIRST_SEEN_UTC"]) - utc(flow.first_seen_utc)
+    delta_ms = delta / timedelta(milliseconds=1)
+    if abs(delta) > timedelta(milliseconds=1):
+        raise ValueError(
+            f"different segment start: reference minus gateway {delta_ms:g} ms (limit 1 ms)"
+        )
     expected = from_dataset_row(row)
-    if (
-        flow.src_ip,
-        flow.src_port,
-        flow.dst_ip,
-        flow.dst_port,
-        flow.protocol,
-        utc(flow.first_seen_utc),
-    ) != (
-        row["IPV4_SRC_ADDR"],
-        row["L4_SRC_PORT"],
-        row["IPV4_DST_ADDR"],
-        row["L4_DST_PORT"],
-        row["PROTOCOL"],
-        utc(row["FIRST_SEEN_UTC"]),
-    ):
-        raise ValueError("different flow direction, tuple or segment start")
     actual = [data["features"][name] for name in FEATURE_ORDER]
     differences = [
         message.replace("fixture ", "training ")
@@ -81,6 +81,7 @@ def parity(data: dict, row: dict) -> dict:
     ]
     return {
         "flow_id": flow.flow_id,
+        "start_delta_ms": delta_ms,
         "matched": len(FEATURE_ORDER) - len(differences),
         "names": list(FEATURE_ORDER),
         "gateway": actual,
@@ -93,13 +94,14 @@ def scenario(name: str, data: list) -> dict:
     report = read(str(Path(__file__).parent / "reports" / "ids-rf-001.json"))
     threshold = report["threshold"]
     seen = set()
-    count = flagged = 0
+    eligible_ids, excluded_ids, flagged_ids = [], [], []
     for item in rows(data):
         flow = record(item)
         if flow.flow_id in seen:
             raise ValueError("duplicate flow_id")
         seen.add(flow.flow_id)
         if flow.scope != "routed" or flow.duplicate_of is not None:
+            excluded_ids.append(flow.flow_id)
             continue
         ml = flow.ml
         if (
@@ -109,8 +111,10 @@ def scenario(name: str, data: list) -> dict:
             or (ml.score >= threshold) != (ml.label == "suspicious")
         ):
             raise ValueError("missing, inconsistent or non-baseline prediction")
-        count += 1
-        flagged += int(ml.label == "suspicious")
+        eligible_ids.append(flow.flow_id)
+        if ml.label == "suspicious":
+            flagged_ids.append(flow.flow_id)
+    count, flagged = len(eligible_ids), len(flagged_ids)
     if not count:
         raise ValueError("no eligible scenario flows")
     return {
@@ -118,7 +122,10 @@ def scenario(name: str, data: list) -> dict:
         "model": "ids-rf-001",
         "threshold": threshold,
         "eligible": count,
-        "excluded": len(seen) - count,
+        "excluded": len(excluded_ids),
+        "eligible_flow_ids": eligible_ids,
+        "excluded_flow_ids": excluded_ids,
+        "flagged_flow_ids": flagged_ids,
         "flagged": flagged,
         "fraction": flagged / count,
     }
@@ -149,14 +156,48 @@ def noise(start: str, end: str, data: list) -> dict:
     }
 
 
-def live(flow_id: str) -> dict:
-    """Use the local gateway only. No proxies, redirects or token in command arguments."""
+def noise_run(manifest: dict, alerts: list, incidents: list) -> dict:
+    """Use one noise.ps1 window for gateway alerts and the named endpoint."""
+    if not isinstance(manifest, dict) or manifest.get("scenario") != "NOISE":
+        raise ValueError("expected a NOISE manifest")
+    endpoint = manifest["endpoint_id"]
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        raise ValueError("missing endpoint_id")
+    result = noise(manifest["start_utc"], manifest["end_utc"], alerts)
+    lo, hi = utc(result["start"]), utc(result["end"])
+    seen = {}
+    for item in rows(incidents):
+        if item["endpoint_id"] != endpoint:
+            continue
+        key = item["incident_id"]
+        when = utc(item["detected_at_utc"])
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or seen.setdefault(key, when) != when
+        ):
+            raise ValueError("missing or conflicting incident identity")
+    count = sum(lo <= when < hi for when in seen.values())
+    return {
+        **result,
+        "endpoint_id": endpoint,
+        "endpoint_incidents": count,
+        "endpoint_incidents_per_hour": count * 3600 / result["seconds"],
+    }
+
+
+def live(flow_id: str, ca_file: str | None = None) -> dict:
+    """Use loopback or the fixed TLS lab gateway. No proxies, redirects or token in command arguments."""
     if not re.fullmatch(r"gw:flow-[0-9A-Za-z-]+", flow_id):
         raise ValueError("invalid flow_id")
     token = os.environ.get("NEXUS_DASHBOARD_TOKEN", "")
     if not token or not re.fullmatch(r"[!-~]+", token):
         raise ValueError("missing or invalid gateway script token")
-    client = HTTPConnection("127.0.0.1", 8000, timeout=10)
+    if ca_file is not None:
+        context = ssl.create_default_context(cafile=ca_file)
+        client = HTTPSConnection("192.168.10.1", 8443, timeout=10, context=context)
+    else:
+        client = HTTPConnection("127.0.0.1", 8000, timeout=10)
     try:
         client.request(
             "GET",
@@ -185,6 +226,19 @@ def main() -> int:
     p.add_argument(
         "--live", action="store_true", help="flow is an ID on the local gateway"
     )
+    p.add_argument(
+        "--ca-file", help="use verified HTTPS on 192.168.10.1:8443 with --live"
+    )
+    p = commands.add_parser(
+        "pcap-row", help="one isolated IPv4 TCP capture to UQ counters"
+    )
+    p.add_argument("capture")
+    p = commands.add_parser(
+        "noise-run", help="gateway and endpoint counts for a NOISE manifest"
+    )
+    p.add_argument("manifest")
+    p.add_argument("alerts")
+    p.add_argument("incidents")
     p = commands.add_parser("scenario", help="attributed FlowRecord array for one run")
     p.add_argument("name", choices=["L1", "N1"])
     p.add_argument("flows")
@@ -196,9 +250,20 @@ def main() -> int:
     p.add_argument("alerts")
     args = parser.parse_args()
     try:
-        if args.mode == "parity":
+        if args.mode == "pcap-row":
+            from ml.pcap_row import pcap_row
+
+            result = pcap_row(args.capture)
+        elif args.mode == "noise-run":
+            result = noise_run(
+                read(args.manifest), read(args.alerts), read(args.incidents)
+            )
+        elif args.mode == "parity":
+            if args.ca_file is not None and not args.live:
+                parser.error("--ca-file requires --live")
             result = parity(
-                live(args.flow) if args.live else read(args.flow), read(args.row)
+                live(args.flow, args.ca_file) if args.live else read(args.flow),
+                read(args.row),
             )
         elif args.mode == "scenario":
             result = scenario(args.name, read(args.flows))

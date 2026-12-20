@@ -93,6 +93,9 @@ def test_scenario(tmp_path, flow, name):
         result["fraction"],
         result["excluded"],
     ) == (2, 1, 0.5, 2)
+    assert result["eligible_flow_ids"] == [flow["flow_id"], other["flow_id"]]
+    assert result["excluded_flow_ids"] == [dup["flow_id"], internal["flow_id"]]
+    assert result["flagged_flow_ids"] == [flow["flow_id"]]
 
 
 @pytest.mark.parametrize(
@@ -152,3 +155,158 @@ def test_live_reader(monkeypatch, flow, row):
     monkeypatch.delenv("NEXUS_DASHBOARD_TOKEN")
     with pytest.raises(ValueError, match="token"):
         lab.live(flow["flow_id"])
+
+
+def test_alignment_only(tmp_path, flow, row):
+    row["FIRST_SEEN_UTC"] = "2026-11-15T10:30:06.013Z"
+    result = run(tmp_path, "parity", flow, row)
+    assert result["start_delta_ms"] == 1 and result["matched"] == 24
+    row["DURATION_IN"] += 1
+    assert run(tmp_path, "parity", flow, row, code=1)["matched"] < 24
+    row["FIRST_SEEN_UTC"] = "2026-11-15T10:30:06.010Z"
+    assert "segment start" in run(tmp_path, "parity", flow, row, code=2)
+
+
+def test_identity_errors(tmp_path, flow, row):
+    row.update(
+        IPV4_SRC_ADDR=flow["dst_ip"],
+        IPV4_DST_ADDR=flow["src_ip"],
+        L4_SRC_PORT=flow["dst_port"],
+        L4_DST_PORT=flow["src_port"],
+    )
+    assert "direction" in run(tmp_path, "parity", flow, row, code=2)
+    row["L4_SRC_PORT"] += 1
+    assert "tuple" in run(tmp_path, "parity", flow, row, code=2)
+
+
+def test_manifest_window(tmp_path):
+    manifest = dict(scenario="NOISE", start_utc=START, end_utc=END, endpoint_id="win")
+    alerts = [
+        dict(alert_id="a", created_utc=START),
+        dict(alert_id="b", created_utc=END),
+    ]
+    inc = dict(endpoint_id="win", incident_id="a", detected_at_utc=START)
+    data = [
+        inc,
+        inc,
+        dict(inc, incident_id="b", detected_at_utc=END),
+        dict(inc, incident_id="c", endpoint_id="lin"),
+    ]
+    result = run(tmp_path, "noise-run", manifest, alerts, data)
+    assert (
+        result["start"],
+        result["end"],
+        result["alerts"],
+        result["endpoint_incidents"],
+    ) == (START, END, 1, 1)
+    assert result["endpoint_incidents_per_hour"] == result["alerts_per_hour"] == 2
+    assert "conflicting" in run(
+        tmp_path,
+        "noise-run",
+        manifest,
+        [],
+        [inc, dict(inc, detected_at_utc=END)],
+        code=2,
+    )
+    assert "NOISE" in run(
+        tmp_path, "noise-run", dict(manifest, scenario="L1"), [], [], code=2
+    )
+
+
+def test_gateway_tls(monkeypatch, flow):
+    import io
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(ROOT))
+    from ml import lab
+
+    monkeypatch.setenv("NEXUS_DASHBOARD_TOKEN", "fixture-only")
+    factory = Mock()
+    context = Mock()
+    monkeypatch.setattr(lab, "HTTPSConnection", factory)
+    monkeypatch.setattr(lab.ssl, "create_default_context", context)
+    reply = io.BytesIO(json.dumps(flow).encode())
+    reply.status = 200
+    factory.return_value.getresponse.return_value = reply
+    assert lab.live(flow["flow_id"], "ca.pem") == flow
+    context.assert_called_once_with(cafile="ca.pem")
+    factory.assert_called_once_with(
+        "192.168.10.1", 8443, timeout=10, context=context.return_value
+    )
+    reply.status = 403
+    with pytest.raises(ValueError, match="HTTP 403"):
+        lab.live(flow["flow_id"], "ca.pem")
+
+
+def test_independent_capture(tmp_path, flow):
+    pytest.importorskip("scapy")
+    from datetime import datetime
+
+    from nexus_ml.features import FEATURE_ORDER, from_dataset_row
+    from scapy.layers.inet import IP, TCP
+    from scapy.layers.l2 import Ether
+    from scapy.utils import wrpcap
+
+    # IP lengths (including headers). The Ethernet headers must not contribute.
+    exchange = [
+        (True, "S", 60),
+        (False, "SA", 60),
+        (True, "A", 128),
+        (True, "PA", 129),
+        (False, "PA", 256),
+        (False, "PA", 257),
+        (True, "PA", 512),
+        (False, "PA", 513),
+        (False, "PA", 1024),
+        (False, "PA", 1025),
+        (False, "PA", 1514),
+        (False, "A", 1600),
+        (True, "FA", 52),
+        (False, "R", 40),
+    ]
+    packets = []
+    for i, (out, flags, size) in enumerate(exchange):
+        a, b = ("src", "dst") if out else ("dst", "src")
+        pkt = (
+            Ether(src="00:00:00:00:00:01", dst="00:00:00:00:00:02")
+            / IP(src=flow[a + "_ip"], dst=flow[b + "_ip"])
+            / TCP(sport=flow[a + "_port"], dport=flow[b + "_port"], flags=flags)
+            / (b"x" * (size - 40))
+        )
+        pkt.time = datetime.fromisoformat(flow["first_seen_utc"]).timestamp() + i / 100
+        packets.append(pkt)
+    path = str(tmp_path / "one.pcap")
+    wrpcap(path, packets)
+    row = run(tmp_path, "pcap-row", path)
+    assert row["FIRST_SEEN_UTC"] == flow["first_seen_utc"]
+    assert (row["IN_BYTES"], row["OUT_BYTES"], row["IN_PKTS"], row["OUT_PKTS"]) == (
+        881,
+        6289,
+        5,
+        9,
+    )
+    assert (
+        row["DURATION_IN"],
+        row["DURATION_OUT"],
+        row["FLOW_DURATION_MILLISECONDS"],
+    ) == (120, 120, 130)
+    assert (row["TCP_FLAGS"], row["CLIENT_TCP_FLAGS"], row["SERVER_TCP_FLAGS"]) == (
+        31,
+        27,
+        30,
+    )
+    assert (row["LONGEST_FLOW_PKT"], row["SHORTEST_FLOW_PKT"]) == (1600, 40)
+    assert [v for k, v in row.items() if k.startswith("NUM_PKTS_")] == [5, 2, 2, 2, 2]
+    flow["last_seen_utc"] = "2026-11-15T10:30:06.142Z"
+    flow["features"] = dict(zip(FEATURE_ORDER, from_dataset_row(row), strict=True))
+    assert run(tmp_path, "parity", flow, row)["matched"] == 24
+    for subset, error in [
+        (packets[1:], "SYN"),
+        (packets[:-2], "close"),
+        (packets + packets, "ambiguous"),
+    ]:
+        wrpcap(path, subset)
+        assert error in run(tmp_path, "pcap-row", path, code=2)
+    packets[-1].time += 16
+    wrpcap(path, packets)
+    assert "timeout" in run(tmp_path, "pcap-row", path, code=2)
