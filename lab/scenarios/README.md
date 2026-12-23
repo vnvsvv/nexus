@@ -15,7 +15,20 @@ Run order for the final demo: L1 (story), W1 (cross-OS parity + gaps), L2 (autom
 
 Benign noise generator (`noise.sh` / `noise.ps1`): loops of `ls`/`dir`, `grep`/`Select-String`, file copies and deletes in a work folder (`noise.ps1`: `C:\Lab\noise`, or `-WorkDir $env:TEMP\nexus-noise` for extra lab realism), HTTP GETs to the other VM's web server, an occasional DNS lookup of `noise.nexus.test`, every 2–10 s, for the duration of an evaluation run. Expected: zero incidents.
 
-`noise.ps1` (Windows PowerShell 5.1, unelevated, **not yet run on a real Windows machine**) writes `C:\Lab\manifests\NOISE-<start>.json` with `start_utc`, `end_utc`, `expected_incidents: 0` and counters, so `nexus-eval noise --window START END` can use it. It avoids `-ExecutionPolicy Bypass`, `-enc`, `C:\Lab\staging`, `C:\Lab\bin` and many-port connections so NX-WIN-001/002/003 stay quiet. Run: `Unblock-File C:\Lab\scenarios\noise.ps1; powershell -NoProfile -ExecutionPolicy RemoteSigned -File C:\Lab\scenarios\noise.ps1 -Minutes 60`. `noise.sh` still lacks the window manifest; Omar adds it in the same format.
+`noise.ps1` (Windows PowerShell 5.1, unelevated, **not yet run on a real Windows machine**) writes `C:\Lab\manifests\NOISE-<start>.json` with `start_utc`, `end_utc`, `expected_incidents: 0` and counters, so `nexus-eval noise --window START END` can use it. It avoids `-ExecutionPolicy Bypass`, `-enc`, `C:\Lab\staging`, `C:\Lab\bin` and many-port connections so NX-WIN-001/002/003 stay quiet. Run: `Unblock-File C:\Lab\scenarios\noise.ps1; powershell -NoProfile -ExecutionPolicy RemoteSigned -File C:\Lab\scenarios\noise.ps1 -Minutes 60`.
+
+`noise.sh` (Linux, bash 5 and GNU `date`, **not yet run in the lab**) writes the same NOISE manifest (same fields, names, order and UTC time format as `noise.ps1`) when it ends, also on Ctrl+C or SIGTERM (exit code 130 or 143). Like the Linux scenarios it writes a new private file (mode 0600) `NOISE-<start>-<random>.json` in `/lab/manifests` (created with mode 0700 if missing) and never overwrites an existing one. `root_binary` is the bash that runs the script; `work_dir` is `/tmp`; `counts` has the same keys as `noise.ps1`, with `dns` always 0 because the Linux script does no lookups. The counts are actions attempted; `http_ok` and `http_fail` come from curl's exit status. Run: `NEXUS_ENDPOINT_ID=linux-vm-01 ./noise.sh 60`. Options, all environment variables with the lab values as defaults:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NEXUS_TARGET` | `192.168.20.10` | web server of the other VM |
+| `NEXUS_PORT` | `8443` | its port |
+| `NEXUS_ENDPOINT_ID` | `linux-vm-01` | `endpoint_id` in the manifest (`a-z`, `0-9`, `-`) |
+| `NEXUS_MANIFEST_DIR` | `/lab/manifests` | where the manifest is written; checked before the run starts |
+| `NEXUS_WORK_DIR` | `/tmp` | folder for the small file copy and delete |
+| `NEXUS_NOISE_SECONDS` | (minutes x 60) | run for this many seconds; for tests and development only |
+
+Both scripts now stop at the requested time: a sleep is cut short at the end time, and `start_utc` and the end time come from the same instant. `end_utc - start_utc` is therefore the requested minutes plus at most the action in progress (a `curl` waits up to 3 s) and a few tens of milliseconds of shell overhead. A run of exactly 60 minutes can still be a few milliseconds over 3600 s; `ml.lab noise-run` accepts 1800 to 3600 s, so use 59 minutes or less when the window must pass that check. Offline test of `noise.sh` (a closed localhost port, no lab target): `PYTHONPATH=.:endpoint-linux python -m pytest -q endpoint-linux/tests/test_noise_scenario.py`. `noise.ps1` has not been run after this change.
 
 ## L1 on the isolated lab
 
