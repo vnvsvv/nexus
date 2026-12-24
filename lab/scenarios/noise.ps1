@@ -35,8 +35,9 @@ param(
 $ErrorActionPreference = "SilentlyContinue"
 New-Item -ItemType Directory -Force -Path $WorkDir, "C:\Lab\manifests" | Out-Null
 $now = { (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ") }
-$startUtc = & $now
-$end = (Get-Date).AddMinutes($Minutes)
+$startTime = Get-Date
+$startUtc = $startTime.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+$end = $startTime.AddMinutes($Minutes)   # same instant as start_utc: the run never lasts longer than -Minutes by design
 $url = "http://${Target}:${Port}/"
 $python = Get-Command python -ErrorAction SilentlyContinue
 $counts = [ordered]@{ iterations = 0; cmd = 0; python = 0; curl = 0; file_copy = 0; file_delete = 0; dns = 0; http_ok = 0; http_fail = 0 }
@@ -77,7 +78,11 @@ try {
             $counts.dns++
         }
 
-        Start-Sleep -Seconds (Get-Random -Minimum $MinDelay -Maximum ($MaxDelay + 1))
+        # sleep MinDelay..MaxDelay seconds, but never past the end time
+        $remainingMs = [Math]::Floor(($end - (Get-Date)).TotalMilliseconds)
+        if ($remainingMs -le 0) { break }
+        $delayMs = (Get-Random -Minimum $MinDelay -Maximum ($MaxDelay + 1)) * 1000
+        Start-Sleep -Milliseconds ([int][Math]::Min($delayMs, $remainingMs))
     }
 }
 finally {
