@@ -73,3 +73,63 @@ Proceed only on success. Use FlowClassifier.load with the extracted directory.
 The reviewed digest is also in ml/reports/ids-rf-001.json. The saved training
 metadata records scikit-learn 1.6.1. Joblib 1.6.0 is the verified Windows
 reader version; the original run did not record its writer version.
+
+## G2 lab measurements
+
+Run from the repository root on Python 3.11 with the contracts and ML package installed. Test with `python -m pytest ml/tests/test_lab.py`. The API test uses a simulated reader and the shared flow fixture. These commands only measure existing evidence. Keep raw evidence on the lab machines. Record the commit, run ID, UTC interval, model digest, capture settings and export completeness with each result.
+
+### One known L1 segment
+
+Use Python 3.11 and install the offline reader in the lab virtual environment. Scapy is optional for the other commands. The PCAP test skips without it.
+
+```sh
+python -m pip install -e . -e "./ml[lab]"
+python -m pytest -q ml/tests/test_lab.py
+```
+
+1. Coordinate one short, isolated IPv4 TCP curl from linux-vm-01 to the approved lab service at 192.168.20.10 port 8443. Capture on **nexus-gw** on the primary flow's Ethernet ingress interface (for example `ens34`, confirmed by Rakan). Start tcpdump before curl, stop after teardown and check for drops. Avoid `-i any` because the reader rejects Linux cooked frames. Record the UTC times before and after, interface, offload settings from `ethtool -k`, curl local port and run ID. Keep the PCAP private.
+2. Match the primary routed FlowRecord to the L1 connection using the manifest, connection mapping, time window, addresses, ports and protocol. Confirm its capture_interface is the one you recorded. A VM-side trace or a different interface can serve as a diagnostic, but cannot establish this same-interface check. Repeat if the tuple was reused, the interface differs, packets were lost or the match is ambiguous.
+3. In the lab, set IFACE to the confirmed interface. Use a fresh private directory. The following capture filter assumes the lab fixture addresses. Adjust both to the actual approved tuple if needed. The second command isolates the curl local port after capture.
+
+```sh
+tcpdump -i "$IFACE" -s 0 -w /private/l1.pcap 'ip and tcp and host 192.168.10.10 and host 192.168.20.10 and port 8443'
+# After the request and teardown, stop capture and set LOCAL_PORT from curl.
+tcpdump -r /private/l1.pcap -w /private/one.pcap "tcp and port $LOCAL_PORT"
+python -m ml.lab pcap-row /private/one.pcap > /private/l1-row.json
+python -m ml.lab parity /private/flow.json /private/l1-row.json
+```
+
+The reference reader uses Scapy directly, without NFStream, the API vector or gateway timestamps. It produces one UQ-style dataset_row with the directed tuple and FIRST_SEEN_UTC. It counts the IPv4 total length, directional packets and bytes, cumulative TCP flag masks, extrema and size bins. It floors packet times to milliseconds before subtracting first from last in each direction and overall. The training converter then derives the mean and four rates. Both readers see packets on the same host. Agreement tests packet counting and feature calculations. Separate evidence is needed to establish capture completeness or the original dataset exporter's conventions.
+
+Use an untagged Ethernet capture of one complete exchange starting with SYN and SYN-ACK and ending with both FINs or a reset. The reader rejects fragments, repeated client SYNs, mixed tuples and timeout boundaries (15 s idle or 60 s active). Repeated SYNs can be retransmissions. Recapture an unambiguous short run instead of combining segments.
+
+**Matching** requires the same directed five-tuple. The allowed start difference is ±1 ms for timestamp quantization on the same gateway. The signed start_delta_ms is reference minus gateway. A direction, tuple or start error has a distinct diagnostic. The allowance applies only to identifying the segment. All 24 pre-clipping features still follow the shared comparison policy, including exact durations. Exit 0 means agreement, 1 reports differences and 2 means invalid evidence or a failed request.
+
+**Gateway access**. The saved flow.json above is the trusted JSON response of GET /api/v1/network/flows/{flow_id}. Use it if the service is unavailable during analysis. For a live read, use the gateway's existing NEXUS_DASHBOARD_TOKEN environment and choose the configured listener.
+
+```sh
+# G1 TLS listener, with the lab CA and a certificate valid for 192.168.10.1
+python -m ml.lab parity --live --ca-file /private/lab-ca.pem "$FLOW_ID" /private/l1-row.json
+# Only for a verified local HTTP listener on the gateway at 127.0.0.1:8000
+python -m ml.lab parity --live "$FLOW_ID" /private/l1-row.json
+```
+
+There is no automatic fallback, proxy or redirect. Do not turn off certificate verification or put tokens in command arguments, reports or messages.
+
+### Frozen baseline in the isolated lab
+
+On the external CSE sample, ROC AUC was 0.136 for RF and 0.191 for XGBoost. Both values fall below 0.5, so check whether flow encoding and direction differ across datasets. The scores alone cannot establish the cause. Keep the thresholds frozen for lab evaluation.
+
+```sh
+python -m ml.lab noise-run /private/NOISE.json /private/alerts.json /private/incidents.json > /private/noise-result.json
+python -m ml.lab scenario L1 /private/l1-flows.json > /private/l1-result.json
+python -m ml.lab scenario N1 /private/n1-flows.json > /private/n1-result.json
+```
+
+Use the actual [noise.ps1](../lab/scenarios/noise.ps1) or [noise.sh](../lab/scenarios/noise.sh) manifest for NOISE.json. Plan 30 to 60 minutes. Both noise commands accept 1,800 through 3,615 seconds inclusive. The 15-second allowance covers an action finishing just after the hour. Keep the original manifest times. Events during the overrun count. Confirm continuous collection, synchronized clocks, ids-rf-001 and no competing runs. Both counts exclude the exact end of the window. Both hourly rates use the full measured duration.
+
+- Supply a complete NetworkAlert array with alert_id and created_utc. Include linked and unlinked alerts. The gateway endpoint returns at most 500 entries. Verify coverage with the gateway owner or obtain a complete export. The original `noise START END alerts.json` command reports only gateway alerts.
+- Supply a complete IncidentSummary array with endpoint_id, incident_id and detected_at_utc. The tool counts distinct incident IDs for the manifest endpoint and distinct gateway alert IDs across the lab. It reports separate totals and rates per hour. Compare with Omar's endpoint evaluation for the same manifest window and endpoint. An empty export means zero only with confirmed coverage.
+- For each scenario use its manifest window, tuples and gateway mappings to export **all** associated FlowRecord segments, including benign predictions. Keep the selection query, input and manifest next to the result. The JSON includes eligible_flow_ids, excluded_flow_ids and flagged_flow_ids so the counts can be audited. The reader excludes duplicate_of and gateway-internal observations and rejects missing or inconsistent baseline predictions. Report the flagged fraction of eligible segments separately from incident recall.
+
+The tool cannot establish export completeness or ground truth. Keep thresholds frozen and responses in dry-run mode. Mark missing evidence as unmeasured.
