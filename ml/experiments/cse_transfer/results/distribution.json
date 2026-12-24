@@ -1,0 +1,58 @@
+{
+  "UNSW": {
+    "0": {
+      "flow_duration_ms": 0.9416818672956048,
+      "out_pkts": 0.0074241033565312356,
+      "server_tcp_flags": 0.22879367034192702,
+      "tcp_flags": 0.22757084267639507,
+      "in_bytes": 0.0,
+      "duration_in_ms": 0.9424922447746628,
+      "duration_out_ms": 0.9431864391026014,
+      "shortest_flow_pkt": 0.0,
+      "median_min_pkt": 52.0,
+      "median_in_pkts": 19.0,
+      "median_in_bytes": 1684.0
+    },
+    "1": {
+      "flow_duration_ms": 0.8969701220367513,
+      "out_pkts": 0.3825220928601487,
+      "server_tcp_flags": 0.40749053163136484,
+      "tcp_flags": 0.38687052882592227,
+      "in_bytes": 0.0,
+      "duration_in_ms": 0.8994248842754945,
+      "duration_out_ms": 0.9109973348295693,
+      "shortest_flow_pkt": 0.0,
+      "median_min_pkt": 40.0,
+      "median_in_pkts": 10.0,
+      "median_in_bytes": 555.0
+    }
+  },
+  "CSE": {
+    "0": {
+      "flow_duration_ms": 0.960010448846084,
+      "out_pkts": 0.07094993639832818,
+      "server_tcp_flags": 0.5239528439033254,
+      "tcp_flags": 0.4653711611848083,
+      "in_bytes": 0.0,
+      "duration_in_ms": 0.9656778121024896,
+      "duration_out_ms": 0.9637243321824459,
+      "shortest_flow_pkt": 0.0,
+      "median_min_pkt": 40.0,
+      "median_in_pkts": 2.0,
+      "median_in_bytes": 128.0
+    },
+    "1": {
+      "flow_duration_ms": 0.16792168674698796,
+      "out_pkts": 0.014892904953145917,
+      "server_tcp_flags": 0.043842034805890225,
+      "tcp_flags": 0.037985274431057564,
+      "in_bytes": 0.0,
+      "duration_in_ms": 0.16900937081659972,
+      "duration_out_ms": 0.267570281124498,
+      "shortest_flow_pkt": 0.0,
+      "median_min_pkt": 40.0,
+      "median_in_pkts": 5.0,
+      "median_in_bytes": 526.0
+    }
+  }
+}
