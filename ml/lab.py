@@ -131,11 +131,17 @@ def scenario(name: str, data: list) -> dict:
     }
 
 
+# A final action in the noise generator can finish just after the planned hour.
+NOISE_OVERRUN_SECONDS = 15
+
+
 def noise(start: str, end: str, data: list) -> dict:
     lo, hi = utc(start), utc(end)
     seconds = (hi - lo).total_seconds()
-    if not 1800 <= seconds <= 3600:
-        raise ValueError("supply a 30 to 60 minute benign window")
+    if not 1800 <= seconds <= 3600 + NOISE_OVERRUN_SECONDS:
+        raise ValueError(
+            f"supply a 30 to 60 minute benign window (up to {NOISE_OVERRUN_SECONDS} s overrun)"
+        )
     seen = {}
     for alert in rows(data):
         key = alert["alert_id"]

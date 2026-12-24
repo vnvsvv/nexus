@@ -111,6 +111,37 @@ def test_duplicate_flow(tmp_path, flow):
     assert "duplicate flow_id" in run(tmp_path, "scenario", "N1", [flow, flow], code=2)
 
 
+@pytest.mark.parametrize("extra_seconds", [0, 1, 10, 15])
+def test_noise_run_measures_full_window(monkeypatch, extra_seconds):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from ml import lab
+
+    hour = "2026-11-15T11:30:00Z"
+    end = f"2026-11-15T11:30:{extra_seconds:02d}Z"
+    manifest = dict(scenario="NOISE", endpoint_id="win", start_utc=START, end_utc=end)
+    alerts = [dict(alert_id="a", created_utc=hour), dict(alert_id="b", created_utc=end)]
+    incidents = [dict(endpoint_id="win", incident_id="i", detected_at_utc=hour)]
+    result = lab.noise_run(manifest, alerts, incidents)
+    count = int(extra_seconds > 0)
+    assert result["seconds"] == 3600 + extra_seconds
+    assert result["end"] == end
+    assert result["alerts"] == result["endpoint_incidents"] == count
+    expected = count * 3600 / (3600 + extra_seconds)
+    assert result["alerts_per_hour"] == pytest.approx(expected)
+    assert result["endpoint_incidents_per_hour"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "end", ["2026-11-15T10:59:59.999Z", "2026-11-15T11:30:15.001Z"]
+)
+def test_noise_rejects_outside_bounds(monkeypatch, end):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from ml import lab
+
+    with pytest.raises(ValueError, match="30"):
+        lab.noise(START, end, [])
+
+
 def test_noise(tmp_path):
     a = {"alert_id": "a", "created_utc": START}
     b = {"alert_id": "b", "created_utc": END}

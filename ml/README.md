@@ -87,7 +87,7 @@ python -m pip install -e . -e "./ml[lab]"
 python -m pytest -q ml/tests/test_lab.py
 ```
 
-1. Coordinate one short, isolated IPv4 TCP curl from linux-vm-01 to the approved lab service at 192.168.20.10 port 8443. Rakan identifies the **gateway Ethernet interface** handling the primary observation (for example ens34). Start tcpdump there before the request, stop after teardown and check for capture drops. Record the UTC times before and after, interface, offload settings from `ethtool -k`, curl local port and run ID. Keep the PCAP private.
+1. Coordinate one short, isolated IPv4 TCP curl from linux-vm-01 to the approved lab service at 192.168.20.10 port 8443. Capture on **nexus-gw** on the primary flow's Ethernet ingress interface (for example `ens34`, confirmed by Rakan). Start tcpdump before curl, stop after teardown and check for drops. Avoid `-i any` because the reader rejects Linux cooked frames. Record the UTC times before and after, interface, offload settings from `ethtool -k`, curl local port and run ID. Keep the PCAP private.
 2. Match the primary routed FlowRecord to the L1 connection using the manifest, connection mapping, time window, addresses, ports and protocol. Confirm its capture_interface is the one you recorded. A VM-side trace or a different interface can serve as a diagnostic, but cannot establish this same-interface check. Repeat if the tuple was reused, the interface differs, packets were lost or the match is ambiguous.
 3. In the lab, set IFACE to the confirmed interface. Use a fresh private directory. The following capture filter assumes the lab fixture addresses. Adjust both to the actual approved tuple if needed. The second command isolates the curl local port after capture.
 
@@ -99,7 +99,7 @@ python -m ml.lab pcap-row /private/one.pcap > /private/l1-row.json
 python -m ml.lab parity /private/flow.json /private/l1-row.json
 ```
 
-The reference reader uses Scapy directly, without NFStream, the API vector or gateway timestamps. It produces one UQ-style dataset_row with the directed tuple and FIRST_SEEN_UTC. It counts the IPv4 total length, directional packets and bytes, cumulative TCP flag masks, extrema and size bins. It floors packet times to milliseconds before subtracting first from last in each direction and overall. The training converter then derives the mean and four rates. This tests independent packet accounting and agreement between the two feature paths. It cannot establish the original dataset exporter's conventions.
+The reference reader uses Scapy directly, without NFStream, the API vector or gateway timestamps. It produces one UQ-style dataset_row with the directed tuple and FIRST_SEEN_UTC. It counts the IPv4 total length, directional packets and bytes, cumulative TCP flag masks, extrema and size bins. It floors packet times to milliseconds before subtracting first from last in each direction and overall. The training converter then derives the mean and four rates. Both readers see packets on the same host. Agreement tests packet counting and feature calculations. Separate evidence is needed to establish capture completeness or the original dataset exporter's conventions.
 
 Use an untagged Ethernet capture of one complete exchange starting with SYN and SYN-ACK and ending with both FINs or a reset. The reader rejects fragments, repeated client SYNs, mixed tuples and timeout boundaries (15 s idle or 60 s active). Repeated SYNs can be retransmissions. Recapture an unambiguous short run instead of combining segments.
 
@@ -118,13 +118,15 @@ There is no automatic fallback, proxy or redirect. Do not turn off certificate v
 
 ### Frozen baseline in the isolated lab
 
+On the external CSE sample, ROC AUC was 0.136 for RF and 0.191 for XGBoost. Both values fall below 0.5, so check whether flow encoding and direction differ across datasets. The scores alone cannot establish the cause. Keep the thresholds frozen for lab evaluation.
+
 ```sh
 python -m ml.lab noise-run /private/NOISE.json /private/alerts.json /private/incidents.json > /private/noise-result.json
 python -m ml.lab scenario L1 /private/l1-flows.json > /private/l1-result.json
 python -m ml.lab scenario N1 /private/n1-flows.json > /private/n1-result.json
 ```
 
-Use the actual [noise.ps1](../lab/scenarios/noise.ps1) manifest for NOISE.json. Choose a 45-minute run to leave room for the final iteration within the 30–60 minute limit. Confirm continuous collection, synchronized clocks, ids-rf-001 and no competing runs. Both counts use [start_utc, end_utc) and the measured elapsed time.
+Use the actual [noise.ps1](../lab/scenarios/noise.ps1) or [noise.sh](../lab/scenarios/noise.sh) manifest for NOISE.json. Plan 30 to 60 minutes. Both noise commands accept 1,800 through 3,615 seconds inclusive. The 15-second allowance covers an action finishing just after the hour. Keep the original manifest times. Events during the overrun count. Confirm continuous collection, synchronized clocks, ids-rf-001 and no competing runs. Both counts exclude the exact end of the window. Both hourly rates use the full measured duration.
 
 - Supply a complete NetworkAlert array with alert_id and created_utc. Include linked and unlinked alerts. The gateway endpoint returns at most 500 entries. Verify coverage with the gateway owner or obtain a complete export. The original `noise START END alerts.json` command reports only gateway alerts.
 - Supply a complete IncidentSummary array with endpoint_id, incident_id and detected_at_utc. The tool counts distinct incident IDs for the manifest endpoint and distinct gateway alert IDs across the lab. It reports separate totals and rates per hour. Compare with Omar's endpoint evaluation for the same manifest window and endpoint. An empty export means zero only with confirmed coverage.
