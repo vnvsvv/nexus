@@ -670,3 +670,164 @@ PYTHONPATH=endpoint-linux python3.11 -m nexus_eval compare \
   `acquisition_verified: false`.
 - If the run's `run-status.json` says INCOMPLETE, quote the M7 report together
   with that label and its reasons.
+
+## Correlation evaluation (`correlation`, docs/07 section 2.3)
+
+`correlation` scores saved server incident views against the same scenario
+manifests. It is offline: it reads files, adds no server route and changes no
+contract. `compare` is unchanged. `test_eval_correlation.py` checks the SHA-256
+of its reports for five fixture cases against `compare-golden.sha256.json`, which
+unmodified `origin/main` (`ada429f`) produced. `tests/compare_golden.py` explains
+how to reproduce those digests from a pristine export of that commit.
+
+### Run
+
+```bash
+PYTHONPATH=endpoint-linux python3.11 -m nexus_eval correlation \
+  --views ./views \
+  --manifests ./manifests \
+  --time-tolerance-seconds 2.0 \
+  --out corr.md --json-out corr.json \
+  --provenance measured
+```
+
+- `--views` is one JSON file (a `ServerIncidentView` or a list of them) or a
+  directory of immediate `*.json` files sorted by name. Each view passes the
+  shared `server_incident_view` schema and the strict `ServerIncidentView` model.
+  The embedded incident gets the same checks as `compare --incidents`.
+- **One view per incident.** A second view of the same `incident_id`, of any
+  version and even an identical copy, is refused with `DUPLICATE_INCIDENT_VIEW`
+  (exit 2). Snapshots are never merged.
+- `--time-tolerance-seconds` is required, with no default. It is printed in both
+  reports.
+- `--provenance`, the exit codes (`0`, `2`, `3`), the output-collision checks and
+  the staged report writes are the same as for `compare`.
+
+### Which view belongs to which run
+
+Run association is `compare`'s, computed on the views' embedded incidents and
+used as is. A run with no associated incident is `VIEW_MISSING`. An ambiguous or
+insufficient association is `RUN_NOT_ASSOCIATED`. In both cases the run's
+expected connections stay in the denominators. Linked incidents are scored
+together. Each expected manifest connection is tied to an incident connection
+with the same full tuple, owned by the process that `compare` verified for the
+step, and first seen inside the step's exact window (both endpoint clock). The
+expected tuple always comes from the manifest. The gateway record of a match is
+compared with the manifest, never with the incident.
+
+### Expected connections
+
+- L2/L3: every socket observation step, which the writer records only for an
+  established attempt. An established attempt without a socket step is
+  `GROUND_TRUTH_INCOMPLETE`.
+- L1: a curl-observed connection step with `http_status` 200. Without HTTP 200,
+  or with a missing tuple field, the step is `GROUND_TRUTH_INCOMPLETE`.
+- Refused, timed-out, error and unknown attempts are not expected. They are
+  listed separately and never counted.
+- **Listeners.** L2 needs a listener on `192.168.20.10:9000`, and L3 needs
+  listeners on ports `9100`-`9129`. Without them every attempt is refused, no
+  connection is expected, and coverage, precision and ambiguity rate are N/A
+  ("not available"), not 0 %. Check the `not_established_attempts` counts before
+  you quote a figure.
+
+Each expected connection gets one outcome: `MATCHED`, `AMBIGUOUS`,
+`ANALYST_PINNED`, `PENDING`, `UNMATCHED`, `NO_CORRELATION_ROW`,
+`CONNECTION_NOT_IN_INCIDENT`, `CONNECTION_UNVERIFIED_IN_INCIDENT`,
+`CONNECTION_JOIN_AMBIGUOUS`, `CONNECTION_CLAIMED_BY_SEVERAL_RUNS`,
+`MEMBER_VIEWS_DISAGREE`, `GROUND_TRUTH_INCOMPLETE`, `VIEW_MISSING` or
+`RUN_NOT_ASSOCIATED`. Every outcome stays in the denominator.
+
+### Metrics
+
+| Metric | Calculation |
+|---|---|
+| Coverage | `MATCHED` / expected |
+| Precision | automatic matches whose gateway record (found in `network_evidence` by `gateway_connection_id`) agrees with the manifest's full tuple and whose `first_seen_utc` is within the manifest window ± tolerance / **all** automatic matches in the associated incidents |
+| Ambiguity rate | (`AMBIGUOUS` + `ANALYST_PINNED`) / expected |
+
+- An automatic match that ties to no expected manifest connection is listed
+  as `MATCHED_NOT_IN_MANIFEST`. It is counted in the precision denominator and
+  never as correct.
+- An automatic match that ties to exactly one refused, timed-out, error or
+  unknown manifest attempt is `MATCHED_UNSUCCESSFUL_ATTEMPT`. The tie needs the
+  attempt's verified process, its destination IP and port, and a first-seen time
+  inside the attempt window, and that attempt must fit no other incident
+  connection. The attempt was real, so this is not a wrong match. It has its own
+  count (`matched_unsuccessful_attempts`) and is outside both sides of precision.
+- Any other automatic match that ties to no manifest connection (including a
+  non-unique attempt tie) counts against precision only if its gateway record
+  belongs to a manifest connection of that run: it has the same
+  `gateway_connection_id` as a credited match, or its tuple equals an expected
+  tuple with a first-seen time inside that window ± tolerance. Then it is
+  `MATCHED_NOT_IN_MANIFEST`. Otherwise it is `MATCHED_NOT_JUDGED`, for example an
+  unrelated DNS lookup. That is outside both sides of precision, with its own
+  count (`matched_not_judged`) and the gateway tuple listed. A match that ties to
+  an expected connection but is not credited always stays in the denominator.
+- **Left out of the metrics.** Every connection and attempt that no metric counts
+  is listed under `outside_metrics`, with its count and state per category:
+  `MATCHED_NOT_JUDGED`, `MATCHED_UNSUCCESSFUL_ATTEMPT`,
+  `ANALYST_PIN_NOT_IN_MANIFEST`, `NOT_MATCHED_NOT_IN_MANIFEST` (ambiguous,
+  pending, unmatched or no correlation row) and `NOT_ESTABLISHED_ATTEMPT`
+  (refused, timeout, error or unknown). The Markdown shows them as a table.
+- Analyst pins (`matched` with `basis: inferred`) are listed separately. They are
+  never automatic matches. For coverage and ambiguity they count as ambiguous,
+  and they are kept out of precision.
+- Other precision verdicts: `TUPLE_DISAGREES`, `TIME_OUTSIDE_TOLERANCE`
+  (`delta_ms` to the window bound), `TIME_DOES_NOT_IDENTIFY_OCCURRENCE` (port
+  reuse: the time also fits another step with the same tuple),
+  `GATEWAY_RECORD_MISSING_FROM_VIEW`, `GATEWAY_RECORD_DUPLICATED_IN_VIEW` and
+  `MATCHED_WITHOUT_GATEWAY_ID`.
+- A zero denominator is N/A (`null`), never 0 % or 100 %. Counts are shown next to
+  every ratio, per run, per scenario and in total. Each scenario also gets the
+  mean, min and max of its per-run values, with the number of runs that had none.
+- Pending time and end-to-end latency are reported as "not measured". Noise is
+  not evaluated.
+- `clock_offset_applied_ms` is printed when the view has it. No time is
+  corrected.
+
+### Test with fixtures
+
+```bash
+PYTHONPATH=.:endpoint-linux python3.11 -m pytest -q endpoint-linux/tests/test_eval_correlation.py
+PYTHONPATH=endpoint-linux python3.11 -m nexus_eval correlation \
+  --views contracts/fixtures/server_incident_view_linux_l1.json \
+  --manifests endpoint-linux/tests/data/eval/l1-synthetic-manifest.json \
+  --time-tolerance-seconds 2.0 \
+  --out /tmp/nexus-corr-example.md --json-out /tmp/nexus-corr-example.json \
+  --provenance synthetic
+```
+
+The fixture example scores coverage 1/1, precision 1/1 and ambiguity 0/1. That
+is a synthetic demonstration of the harness, not a result.
+
+### Run against mock server
+
+`python tools/mock_server.py --port 8000` serves fixture data. Save a view with
+`curl -s -H "Authorization: Bearer $NEXUS_TOKEN" http://127.0.0.1:8000/api/v1/incidents/<incident_id> > views/<name>.json`
+(the mock token is in `tools/mock_server.py`) and use `--provenance synthetic`. A mock-server view is fixture data, not
+integration.
+
+### Run in the lab
+
+**Saving views.** For each incident, poll `GET /api/v1/incidents/{id}` until the
+incident version stops changing and no correlation is `pending`, up to a maximum
+wait that you state in advance (for example 10 minutes, the server's
+`PENDING_RETRY_SECONDS`). If the limit is reached, save the view anyway. The
+report then shows how many connections are still `PENDING`, so nothing is
+hidden. Core appends later connections as new versions (L3: 15, 20, 25 and then
+30 connections in the synthetic test), and the server correlates every
+connection of each new version, so an early view shows fewer connections or
+`PENDING` rows. For L3, coverage below 30/30 means an early view or a loss, not
+the design.
+
+Name each file with the run, the incident version and the UTC save time, for
+example `L3-run1-v4-20270104T101500Z.json`. Save one view per incident.
+
+**Run evidence.** Record, next to the views, manifests and both reports:
+- each view's file name, incident version and UTC save time;
+- the maximum wait, and whether it was reached with correlations still pending;
+- the server's `MATCH_TOLERANCE_SECONDS` and the `--time-tolerance-seconds`
+  used here.
+
+**Listeners.** L2 and L3 need their receivers (see above), or every attempt is
+refused and the ratios are "not available".

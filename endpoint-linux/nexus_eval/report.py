@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from contextlib import ExitStack
 from html import escape
 from pathlib import Path
@@ -474,9 +475,14 @@ def audit_lines(audit: dict[str, Any]) -> list[str]:
     return lines
 
 
-def write_reports(report: dict[str, Any], markdown: Path, data: Path) -> None:
+def write_reports(
+    report: dict[str, Any],
+    markdown: Path,
+    data: Path,
+    render: Callable[[dict[str, Any]], str] = render_summary,
+) -> None:
     outputs = [
-        (markdown, render_summary(report)),
+        (markdown, render(report)),
         (
             data,
             json.dumps(
