@@ -229,6 +229,26 @@ def test_nx_lin_001_shell_depth_under_the_interpreter(shipped, hops, fires):
     assert bool(found(feed(engine, graph, *chain), "NX-LIN-001")) is fires
 
 
+def test_nx_lin_001_fires_when_children_forked_without_exec_read_and_connect(shipped):
+    # A fork without exec has a new Tetragon exec_id, no process_start, and its parent's binary (Omar, 2026-12-25).
+    # Its first event creates a graph node linked to the shell, so `descendant_of: shell` still binds it; its exit
+    # is then in the graph, and with no rule on process_exit it is activity either way.
+    story = l1()
+    for name in ("cat", "curl"):
+        del story[name]
+    attrs = {"identity_resolution": "unknown"}
+    story["read"] = lin("file_access", "bash-fork1", 2.1, parent="bash", binary=BASH, attributes=attrs)
+    story["net"] = lin("network_connect", "bash-fork2", 4.0, parent="bash", binary=BASH, attributes=attrs)
+    exits = [lin("process_exit", f"bash-fork{n}", 5.0, parent="bash", binary=BASH) for n in (1, 2)]
+    engine, graph = engine_for(shipped, LIN)
+    results = feed(engine, graph, *story.values(), *exits)
+    (match,) = found(results, "NX-LIN-001")
+    assert dict(match.process_by_step) == {"interp": f"{LIN}:py", "shell": f"{LIN}:bash", "read": f"{LIN}:bash-fork1",
+                                           "net": f"{LIN}:bash-fork2"}
+    assert [r.disposition for r in results[-2:]] == ["no_rules", "no_rules"]
+    assert engine.stats().events_ignored_not_in_graph == 0
+
+
 def test_nx_lin_001_a_read_outside_the_shells_lineage_does_not_count(shipped):
     story = l1()
     story["cat"] = lin("process_start", "cat", 2, parent="py", binary=CAT)        # a sibling of bash, not its child
@@ -640,6 +660,19 @@ def test_nx_lin_003_a_connection_from_a_child_is_not_the_same_process(shipped):
     start = lin("process_start", "beacon", 0, parent="login", binary="/lab/bin/beacon")
     child_net = lin("network_connect", "child", 1, parent="beacon", binary=CURL)
     assert found(feed(engine, graph, start, child_net), "NX-LIN-003") == []
+
+
+def test_nx_lin_003_misses_a_connection_from_a_child_forked_without_exec(shipped):
+    # Known gap (Omar, 2026-12-25): a fork without exec gets a new Tetragon exec_id and no process_start, so its
+    # connection belongs to another process instance with the same binary, and `lineage: same` does not bind it.
+    # This pins the current behaviour; widening NX-LIN-003 is a rule decision, not made here.
+    engine, graph = engine_for(shipped, LIN)
+    start = lin("process_start", "beacon", 0, parent="login", binary="/lab/bin/beacon")
+    forked_net = lin("network_connect", "beacon-fork", 1, parent="beacon", binary="/lab/bin/beacon",
+                     attributes={"identity_resolution": "unknown"})
+    results = feed(engine, graph, start, forked_net)
+    assert found(results, "NX-LIN-003") == [] and results[1].disposition == "evaluated"
+    assert graph.get(f"{LIN}:beacon-fork").parent_process_instance_id == f"{LIN}:beacon"
 
 
 def test_nx_lin_003_identity_is_the_process_instance_not_the_pid(shipped):
