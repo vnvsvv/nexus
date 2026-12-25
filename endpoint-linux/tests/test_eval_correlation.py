@@ -251,7 +251,10 @@ def test_l1_fixture_view_matches_and_agrees(tmp_path):
     assert (
         "End-to-end latency: not measured" in md and "Pending time: not measured" in md
     )
-    assert "| L1 | 1 | 1 | 1 | 1/1 (100.0%) | 1/1 (100.0%) | 0 | 0 | 0/1 (0.0%) |" in md
+    assert (
+        "| L1 | 1 | 1 | 1 | 1/1 (100.0%) | 1/1 (100.0%) | 0 | 0 | 0 | 0/1 (0.0%) |"
+        in md
+    )
 
 
 def test_clock_offset_is_absent_when_the_view_has_none(tmp_path):
@@ -368,39 +371,151 @@ def test_expected_tuple_comes_from_the_manifest_not_the_incident(tmp_path):
     run = report["runs"][0]
     assert outcomes(report) == {"CONNECTION_NOT_IN_INCIDENT": 1}
     assert ratio(run["figures"]["coverage"]) == (0, 1, 0.0)
-    # The incident's own match does not agree with any manifest connection.
-    assert verdicts(report) == {"MATCHED_NOT_IN_MANIFEST": 1}
-    assert ratio(run["figures"]["precision"]) == (0, 1, 0.0)
+    # The incident's own match has neither a credited gateway id nor the manifest
+    # tuple, so it is not judged; the manifest connection still gets no credit.
+    assert verdicts(report) == {}
+    assert run["figures"]["matched_not_judged"] == 1
+    assert ratio(run["figures"]["precision"]) == (0, 0, None)
 
 
-def test_matched_connection_not_in_manifest_counts_in_precision(tmp_path):
-    view = l1_view()
-    extra = deepcopy(view["incident"]["connections"][0]) | {
-        "connection_id": "conn-extra",
-        "src_port": 51600,
-    }
+def with_extra(view, conn_fields, correlation, gateway=None):
+    """SYNTHETIC: one more incident connection with its correlation and gateway record."""
+    base = deepcopy(view["incident"]["connections"][0])
+    extra = base | {"connection_id": "conn-extra"} | conn_fields
     view["incident"]["connections"].append(extra)
     view["server"]["correlations"].append(
-        {
-            "connection_id": "conn-extra",
-            "state": "matched",
-            "gateway_connection_id": "gw:conn-extra",
-            "score": 2.5,
-            "candidates": [],
-            "basis": "observed",
-        }
+        {"connection_id": "conn-extra", "candidates": [], "basis": "observed"}
+        | correlation
     )
-    view["server"]["network_evidence"].append(
-        {"gateway_connection": gateway_for(extra, "gw:conn-extra"), "flows": []}
-    )
+    if gateway is not None:
+        view["server"]["network_evidence"].append(
+            {
+                "gateway_connection": gateway_for(extra, "gw:conn-extra") | gateway,
+                "flows": [],
+            }
+        )
+    return view
+
+
+MATCH = {"state": "matched", "gateway_connection_id": "gw:conn-extra", "score": 2.5}
+
+
+def test_unrelated_match_is_not_judged(tmp_path):
+    view = with_extra(l1_view(), {"src_port": 51600}, MATCH, {})
     report = corr(tmp_path, [view], l1_manifest())
     run = report["runs"][0]
     assert ratio(run["figures"]["coverage"]) == (1, 1, 1.0)
+    assert ratio(run["figures"]["precision"]) == (1, 1, 1.0)
+    assert run["figures"]["matched_not_judged"] == 1
+    assert run["matched_not_in_manifest"] == []
+    (entry,) = run["matched_not_judged"]
+    assert entry["connection_id"] == "conn-extra"
+    assert entry["gateway_tuple"]["src_port"] == 51600
+    assert (
+        entry["reason"]
+        == "its gateway record belongs to no manifest connection of this run"
+    )
+    assert run["outside_metrics"]["counts"]["MATCHED_NOT_JUDGED"] == {"matched": 1}
+    assert report["total"]["matched_not_judged"] == 1
+    assert "Automatic matches not judged" in report["_md"]
+
+
+def test_unrelated_dns_match_leaves_precision_unchanged(tmp_path):
+    baseline = corr(tmp_path, [l1_view()], l1_manifest(), name="base")["runs"][0]
+    dns = {
+        "protocol": "UDP",
+        "src_port": 41000,
+        "dst_ip": "192.168.30.1",
+        "dst_port": 53,
+    }
+    report = corr(tmp_path, [with_extra(l1_view(), dns, MATCH, {})], l1_manifest())
+    run = report["runs"][0]
+    assert run["figures"]["precision"] == baseline["figures"]["precision"]
+    assert run["figures"]["coverage"] == baseline["figures"]["coverage"]
+    (entry,) = run["matched_not_judged"]
+    assert entry["gateway_tuple"] == {
+        "protocol": "UDP",
+        "direction": "outbound",
+        "src_ip": "192.168.10.10",
+        "src_port": 41000,
+        "dst_ip": "192.168.30.1",
+        "dst_port": 53,
+    }
+    assert "UDP 192.168.10.10:41000 -&gt; 192.168.30.1:53" in report["_md"]
+
+
+def test_match_sharing_a_credited_gateway_record_counts_against_precision(tmp_path):
+    view = with_extra(
+        l1_view(),
+        {"src_port": 51600},
+        MATCH | {"gateway_connection_id": "gw:conn-00500"},
+    )
+    run = corr(tmp_path, [view], l1_manifest())["runs"][0]
     assert ratio(run["figures"]["precision"]) == (1, 2, 0.5)
     (entry,) = run["matched_not_in_manifest"]
-    assert entry["connection_id"] == "conn-extra"
-    assert entry["reason"] == "no expected manifest connection fits it"
-    assert "conn-extra" in report["_md"]
+    assert (
+        entry["reason"]
+        == "its gateway record gw:conn-00500 is the one credited to steps/5"
+    )
+    assert run["figures"]["matched_not_judged"] == 0
+
+
+@pytest.mark.parametrize(
+    "first_seen,judged",
+    [("2026-11-15T10:30:09.100Z", True), ("2026-11-15T10:30:09.101Z", False)],
+)
+def test_match_whose_gateway_record_has_an_expected_tuple(tmp_path, first_seen, judged):
+    # The incident reports another source port; the gateway record is the manifest's.
+    gateway = {"orig_src_port": 51542, "first_seen_utc": first_seen}
+    view = with_extra(l1_view(), {"src_port": 51600}, MATCH, gateway)
+    run = corr(tmp_path, [view], l1_manifest())["runs"][0]
+    if judged:
+        assert ratio(run["figures"]["precision"]) == (1, 2, 0.5)
+        assert run["matched_not_in_manifest"][0]["reason"] == (
+            "its gateway record has the tuple of steps/5 within the tolerance"
+        )
+    else:
+        assert ratio(run["figures"]["precision"]) == (1, 1, 1.0)
+        assert run["figures"]["matched_not_judged"] == 1
+
+
+def test_every_connection_left_out_of_the_metrics_is_counted_with_its_state(tmp_path):
+    view = with_extra(l1_view(), {"src_port": 51600}, {"state": "pending"})
+    pin = deepcopy(view["incident"]["connections"][0]) | {
+        "connection_id": "conn-pin",
+        "src_port": 51601,
+    }
+    view["incident"]["connections"].append(pin)
+    view["server"]["correlations"].append(
+        {
+            "connection_id": "conn-pin",
+            "state": "matched",
+            "gateway_connection_id": "gw:conn-pin",
+            "score": 2.0,
+            "candidates": [],
+            "basis": "inferred",
+            "note": "analyst pinned by a: b",
+        }
+    )
+    lonely = deepcopy(view["incident"]["connections"][0]) | {
+        "connection_id": "conn-norow",
+        "src_port": 51602,
+    }
+    view["incident"]["connections"].append(lonely)
+    report = corr(tmp_path, [view], l1_manifest())
+    counts = report["runs"][0]["outside_metrics"]["counts"]
+    assert counts == {
+        "MATCHED_NOT_JUDGED": {},
+        "MATCHED_UNSUCCESSFUL_ATTEMPT": {},
+        "ANALYST_PIN_NOT_IN_MANIFEST": {"matched": 1},
+        "NOT_MATCHED_NOT_IN_MANIFEST": {"no correlation row": 1, "pending": 1},
+        "NOT_ESTABLISHED_ATTEMPT": {},
+    }
+    assert report["total"]["outside_metrics"] == counts
+    md = report["_md"]
+    assert "| NOT_MATCHED_NOT_IN_MANIFEST | pending | 1 |" in md
+    assert "| ANALYST_PIN_NOT_IN_MANIFEST | matched | 1 |" in md
+    assert "conn-norow" in md
 
 
 def test_analyst_pin_is_listed_and_treated_as_ambiguous(tmp_path):
@@ -931,7 +1046,7 @@ def test_match_of_a_timed_out_attempt_is_outside_precision(tmp_path):
     assert ratio(run["figures"]["precision"]) == (30, 30, 1.0)
 
 
-def test_match_fitting_two_unsuccessful_attempts_stays_not_in_manifest(tmp_path):
+def test_match_fitting_two_unsuccessful_attempts_is_not_judged(tmp_path):
     version = l3_with_extra_connects([(6.505, 50031, 9200)])
     manifest = l3_manifest_with_attempts()
     manifest["attempts"].append(
@@ -945,36 +1060,36 @@ def test_match_fitting_two_unsuccessful_attempts_stays_not_in_manifest(tmp_path)
     )
     run = corr(tmp_path, [matched_view(version)], manifest)["runs"][0]
     assert run["figures"]["matched_unsuccessful_attempts"] == 0
-    (entry,) = run["matched_not_in_manifest"]
+    (entry,) = run["matched_not_judged"]
     assert (
-        entry["reason"]
+        entry["attempt_note"]
         == "fits several unsuccessful manifest attempts: attempts/30, attempts/33"
     )
-    assert ratio(run["figures"]["precision"]) == (30, 31, 30 / 31)
+    assert ratio(run["figures"]["precision"]) == (30, 30, 1.0)
 
 
-def test_attempt_fitting_two_matches_stays_not_in_manifest(tmp_path):
+def test_attempt_fitting_two_matches_is_not_judged(tmp_path):
     version = l3_with_extra_connects([(6.503, 50031, 9200), (6.507, 50032, 9200)])
     run = corr(tmp_path, [matched_view(version)], l3_manifest_with_attempts())["runs"][
         0
     ]
     assert run["figures"]["matched_unsuccessful_attempts"] == 0
-    assert [e["reason"] for e in run["matched_not_in_manifest"]] == [
+    assert [e["attempt_note"] for e in run["matched_not_judged"]] == [
         "attempts/30 (unsuccessful) fits several incident connections"
     ] * 2
-    assert ratio(run["figures"]["precision"]) == (30, 32, 30 / 32)
+    assert ratio(run["figures"]["precision"]) == (30, 30, 1.0)
 
 
-def test_match_outside_the_attempt_window_stays_not_in_manifest(tmp_path):
+def test_match_outside_the_attempt_window_is_not_judged(tmp_path):
     version = l3_with_extra_connects([(6.52, 50031, 9200)])
     run = corr(tmp_path, [matched_view(version)], l3_manifest_with_attempts())["runs"][
         0
     ]
     assert run["figures"]["matched_unsuccessful_attempts"] == 0
-    assert (
-        run["matched_not_in_manifest"][0]["reason"]
-        == "no expected manifest connection fits it"
+    assert run["matched_not_judged"][0]["reason"] == (
+        "its gateway record belongs to no manifest connection of this run"
     )
+    assert "attempt_note" not in run["matched_not_judged"][0]
 
 
 # ------------------------------------------------------------ remaining outcomes
@@ -1091,3 +1206,10 @@ def test_connection_claimed_by_several_runs(tmp_path):
     assert verdicts(report, 0) == {"MATCHED_NOT_IN_MANIFEST": 1}
     assert verdicts(report, 1) == {"AGREES": 1, "MATCHED_NOT_IN_MANIFEST": 1}
     assert ratio(report["total"]["precision"]) == (1, 2, 0.5)
+
+
+def test_limitations_say_port_reuse_is_synthetic_only(tmp_path):
+    report = corr(tmp_path, [l1_view()], l1_manifest())
+    text = "Port reuse was tested with synthetic data only, not in the lab."
+    assert text in report["limitations"]
+    assert f"- {text}" in report["_md"]

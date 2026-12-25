@@ -76,6 +76,21 @@ MATCHED_NOT_IN_MANIFEST = "MATCHED_NOT_IN_MANIFEST"
 # An automatic match uniquely tied to a refused, timed-out, error or unknown manifest
 # attempt: a real attempt, not a wrong match. Counted on its own, outside precision.
 MATCHED_UNSUCCESSFUL_ATTEMPT = "MATCHED_UNSUCCESSFUL_ATTEMPT"
+# An automatic match that ties to no manifest connection and whose gateway record
+# belongs to none of the run's manifest connections (for example the run's DNS
+# lookup): nothing can judge it, so it is outside both sides of precision.
+MATCHED_NOT_JUDGED = "MATCHED_NOT_JUDGED"
+# Other categories of connections left out of the metrics (listed with their state).
+ANALYST_PIN_NOT_IN_MANIFEST = "ANALYST_PIN_NOT_IN_MANIFEST"
+NOT_MATCHED_NOT_IN_MANIFEST = "NOT_MATCHED_NOT_IN_MANIFEST"
+NOT_ESTABLISHED_ATTEMPT = "NOT_ESTABLISHED_ATTEMPT"
+OUTSIDE_CATEGORIES = (
+    MATCHED_NOT_JUDGED,
+    MATCHED_UNSUCCESSFUL_ATTEMPT,
+    ANALYST_PIN_NOT_IN_MANIFEST,
+    NOT_MATCHED_NOT_IN_MANIFEST,
+    NOT_ESTABLISHED_ATTEMPT,
+)
 VERDICTS = (
     AGREES,
     TUPLE_DISAGREES,
@@ -103,6 +118,7 @@ LIMITATIONS = [
     "Refused, timed-out, error and unknown attempts are listed, never counted.",
     "Analyst pins are listed and treated as ambiguous; they are never automatic matches.",
     "Noise is not evaluated.",
+    "Port reuse was tested with synthetic data only, not in the lab.",
 ]
 
 
@@ -325,6 +341,7 @@ def figures(
     expected: list[dict[str, Any]],
     precision_rows: list[dict[str, Any]],
     unsuccessful: int,
+    not_judged: int,
 ) -> dict[str, Any]:
     outcomes = Counter(row["outcome"] for row in expected)
     verdicts = Counter(row["verdict"] for row in precision_rows)
@@ -334,6 +351,7 @@ def figures(
         "outcomes": {code: outcomes[code] for code in OUTCOMES},
         "precision_verdicts": {code: verdicts[code] for code in VERDICTS},
         "matched_unsuccessful_attempts": unsuccessful,
+        "matched_not_judged": not_judged,
         "coverage": fraction(outcomes[MATCHED], total),
         "precision": fraction(verdicts[AGREES], len(precision_rows)),
         "ambiguity_rate": fraction(
@@ -368,12 +386,36 @@ def aggregate(runs: list[dict[str, Any]], items: dict[str, Any]) -> dict[str, An
         for run in runs
         for entry in run["matched_unsuccessful_attempts"]
     }
+    not_judged = {
+        (entry["incident_id"], entry["connection_id"])
+        for run in runs
+        for entry in run["matched_not_judged"]
+    } - {tuple(key.rsplit("/", 1)) for key in precision}
     out = {"runs": len(runs)} | figures(
-        list(expected.values()), list(precision.values()), len(unsuccessful)
+        list(expected.values()),
+        list(precision.values()),
+        len(unsuccessful),
+        len(not_judged),
     )
     out["per_run"] = {
         name: spread([run["figures"][name]["value"] for run in runs])
         for name in ("coverage", "precision", "ambiguity_rate")
+    }
+    outside: dict[str, Counter[str]] = {code: Counter() for code in OUTSIDE_CATEGORIES}
+    seen_outside: set[tuple[Any, ...]] = set()
+    for run in runs:
+        for entry in run["outside_metrics"]["connections"]:
+            identity = (
+                (entry["incident_id"], entry["connection_id"])
+                if "connection_id" in entry
+                else (run["manifest"]["name"], entry["manifest_attempt"])
+            )
+            if identity in seen_outside:
+                continue
+            seen_outside.add(identity)
+            outside[entry["category"]][entry["state"]] += 1
+    out["outside_metrics"] = {
+        code: dict(sorted(c.items())) for code, c in outside.items()
     }
     out["not_established_attempts"] = dict(
         sorted(
@@ -424,6 +466,59 @@ def attempt_ties(
                     by_connection.setdefault(pair, []).append(index)
                     by_attempt.setdefault(index, []).append(pair)
     return by_connection, by_attempt
+
+
+def unique_gateway(
+    index: "IncidentIndex", correlation: Correlation
+) -> GatewayConnection | None:
+    found = index.gateways.get(correlation.gateway_connection_id or "", [])
+    return found[0] if len(found) == 1 else None
+
+
+def gateway_belongs(
+    run: Run,
+    result: dict[str, Any],
+    index: "IncidentIndex",
+    correlation: Correlation,
+    tolerance: timedelta,
+) -> str | None:
+    """Why an untied match's gateway record belongs to a manifest connection of this
+    run, or None: the gateway id of a credited match, or the full tuple of an
+    expected connection with a first-seen time inside its window +- tolerance."""
+    gateway_id = correlation.gateway_connection_id
+    for item in result["expected"]:
+        if (
+            item["outcome"] == MATCHED
+            and gateway_id
+            and item["correlation"].get("gateway_connection_id") == gateway_id
+        ):
+            return (
+                f"its gateway record {gateway_id} is the one credited to {item['key']}"
+            )
+    gateway = unique_gateway(index, correlation)
+    if gateway is None:
+        return None
+    seen = utc(gateway.first_seen_utc)
+    for item in result["expected"]:
+        if "manifest_step" not in item:
+            continue
+        step = run.manifest.steps[item["manifest_step"]]
+        if any(getattr(step, field) is None for field in TUPLE_FIELDS):
+            continue
+        lo, hi = run.manifest.bounds(step)
+        if (
+            gateway_tuple(gateway, step.direction) == manifest_tuple(step)
+            and lo - tolerance <= seen <= hi + tolerance
+        ):
+            return f"its gateway record has the tuple of {item['key']} within the tolerance"
+    return None
+
+
+def outside_counts(outside: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    counts: dict[str, Counter[str]] = {code: Counter() for code in OUTSIDE_CATEGORIES}
+    for entry in outside:
+        counts[entry["category"]][entry["state"]] += 1
+    return {code: dict(sorted(c.items())) for code, c in counts.items()}
 
 
 def run_attempt_outcome(result: dict[str, Any], index: int) -> str:
@@ -546,32 +641,56 @@ def evaluate_correlation(
             consumed.update((k, c) for k, c in item.get("_member_matches", []))
             consumed.add((key, connection_id))
 
-    # Pass 3: automatic matches that tie to no expected manifest connection, and pins.
-    for result in results:
-        extras, pins, unsuccessful = [], [], []
+    # Pass 3: every connection of the associated incidents that no expected row
+    # credited: judged against precision, or listed outside the metrics with its state.
+    for run, result in zip(runs, results, strict=True):
+        extras, pins, unsuccessful, not_judged, outside = [], [], [], [], []
         by_connection, by_attempt = result.pop("_attempt_ties")
+        tied_here = {
+            (key, connection_id)
+            for item in result["expected"]
+            for key, tied in item["_ties"].items()
+            for connection_id in tied
+        }
         for ref in result["incidents"]:
             key = ref["incident_id"]
             index = by_id[key]
-            for connection_id, correlation in sorted(index.correlations.items()):
-                if correlation.state != "matched":
-                    continue
-                entry = {"incident_id": key, "connection_id": connection_id}
-                entry |= correlation_ref(correlation)
+            for connection_id in sorted({*index.correlations, *index.connections}):
+                correlation = index.correlations.get(connection_id)
+                entry: dict[str, Any] = {
+                    "incident_id": key,
+                    "connection_id": connection_id,
+                }
+                if correlation is not None:
+                    entry |= correlation_ref(correlation)
+                else:
+                    entry["state"] = "no correlation row"
                 host = index.connections.get(connection_id)
                 if host is not None:
                     entry["incident_tuple"] = host_tuple(host)
                 else:
                     entry["reason"] = "the incident holds no connection with this id"
+                pair = (key, connection_id)
+                if correlation is None or correlation.state != "matched":
+                    if pair not in tied_here:
+                        outside.append(
+                            entry | {"category": NOT_MATCHED_NOT_IN_MANIFEST}
+                        )
+                    continue
                 if is_pin(correlation):
-                    tied = ties.get((key, connection_id), [])
+                    tied = ties.get(pair, [])
                     entry["tied_to"] = [step for _, step in tied]
                     pins.append(entry)
+                    if pair not in tied_here:
+                        outside.append(
+                            entry | {"category": ANALYST_PIN_NOT_IN_MANIFEST}
+                        )
                     continue
-                if (key, connection_id) in consumed:
+                if pair in consumed:
                     continue
-                tied = ties.get((key, connection_id), [])
+                tied = ties.get(pair, [])
                 if tied:
+                    # Tied to an expected connection but not credited: stays judged.
                     entry["reason"] = (
                         "tied to an expected connection that is not credited: "
                         + ", ".join(
@@ -583,27 +702,41 @@ def evaluate_correlation(
                             )
                         )
                     )
-                elif "reason" not in entry:
-                    attempts = by_connection.get((key, connection_id), [])
+                else:
+                    attempts = by_connection.get(pair, [])
                     if len(attempts) == 1 and len(by_attempt[attempts[0]]) == 1:
                         entry["manifest_attempt"] = attempts[0]
                         entry["attempt_outcome"] = run_attempt_outcome(
                             result, attempts[0]
                         )
                         unsuccessful.append(entry)
+                        outside.append(
+                            entry | {"category": MATCHED_UNSUCCESSFUL_ATTEMPT}
+                        )
                         continue
                     if len(attempts) > 1:
-                        entry["reason"] = (
+                        entry["attempt_note"] = (
                             "fits several unsuccessful manifest attempts: "
                             + ", ".join(f"attempts/{a}" for a in attempts)
                         )
                     elif attempts:
-                        entry["reason"] = (
+                        entry["attempt_note"] = (
                             f"attempts/{attempts[0]} (unsuccessful) fits several"
                             " incident connections"
                         )
-                    else:
-                        entry["reason"] = "no expected manifest connection fits it"
+                    judged = gateway_belongs(run, result, index, correlation, tolerance)
+                    if judged is None:
+                        entry.setdefault(
+                            "reason",
+                            "its gateway record belongs to no manifest connection of this run",
+                        )
+                        gateway = unique_gateway(index, correlation)
+                        if gateway is not None:
+                            entry["gateway_tuple"] = gateway_tuple(gateway, "outbound")
+                        not_judged.append(entry)
+                        outside.append(entry | {"category": MATCHED_NOT_JUDGED})
+                        continue
+                    entry["reason"] = judged
                 pkey = f"{key}/{connection_id}"
                 precision[pkey] = entry | {"verdict": MATCHED_NOT_IN_MANIFEST}
                 result["_precision_keys"].append(pkey)
@@ -611,6 +744,20 @@ def evaluate_correlation(
         result["matched_not_in_manifest"] = extras
         result["analyst_pins"] = pins
         result["matched_unsuccessful_attempts"] = unsuccessful
+        result["matched_not_judged"] = not_judged
+        outside += [
+            {
+                "category": NOT_ESTABLISHED_ATTEMPT,
+                "state": attempt["outcome"],
+                "manifest_attempt": attempt["manifest_attempt"],
+                "target": attempt["target"],
+            }
+            for attempt in result["not_established_attempts"]["attempts"]
+        ]
+        result["outside_metrics"] = {
+            "counts": outside_counts(outside),
+            "connections": outside,
+        }
 
     items = {"precision": precision}
     for result in results:
@@ -618,6 +765,7 @@ def evaluate_correlation(
             result["expected"],
             [precision[k] for k in result["_precision_keys"]],
             len(result["matched_unsuccessful_attempts"]),
+            len(result["matched_not_judged"]),
         )
     scenarios = {
         name: aggregate([r for r in results if r["scenario"] == name], items)
@@ -762,6 +910,7 @@ def table_row(label: str, data: dict[str, Any]) -> str:
         metric(data["precision"]),
         str(extra),
         str(data["matched_unsuccessful_attempts"]),
+        str(data["matched_not_judged"]),
         metric(data["ambiguity_rate"]),
         *(str(outcomes[code]) for _, code in OUTCOME_COLUMNS),
         str(sum(data["not_established_attempts"].values())),
@@ -780,6 +929,7 @@ def table_header() -> list[str]:
         "Precision (agree/automatic matches)",
         "Matched not in manifest",
         "Matched unsuccessful attempts",
+        "Matched not judged",
         "Ambiguity rate (ambiguous+pinned)",
         *(name for name, _ in OUTCOME_COLUMNS),
         "Not-established attempts",
@@ -819,7 +969,8 @@ def render_correlation(report: dict[str, Any]) -> str:
             "Coverage = matched / expected. Precision = automatic matches whose gateway "
             "record agrees with the manifest tuple and time / all automatic matches in the "
             "associated incidents (including those not in the manifest, excluding "
-            "matches of unsuccessful manifest attempts). Ambiguity rate = "
+            "matches of unsuccessful manifest attempts and matches whose gateway record "
+            "belongs to no manifest connection of the run). Ambiguity rate = "
             "(ambiguous + analyst-pinned) / expected. N/A means a zero denominator."
         ),
         "",
@@ -966,6 +1117,53 @@ def run_lines(run: dict[str, Any]) -> list[str]:
                 f"- `{inline(entry['incident_id'])}` {inline(entry['connection_id'])} "
                 f"{inline(tuple_text(entry.get('incident_tuple', {})))}: "
                 f"attempts/{entry['manifest_attempt']} ({entry['attempt_outcome']})"
+            )
+    if run["matched_not_judged"]:
+        lines += [
+            "",
+            "Automatic matches not judged (gateway record belongs to no manifest connection of this run; not counted in precision):",
+            "",
+        ]
+        for entry in run["matched_not_judged"]:
+            shown = entry.get("gateway_tuple") or entry.get("incident_tuple", {})
+            lines.append(
+                f"- `{inline(entry['incident_id'])}` {inline(entry['connection_id'])} "
+                f"{inline(tuple_text(shown))}: {inline(entry['reason'])}"
+                + (
+                    f" ({inline(entry['attempt_note'])})"
+                    if "attempt_note" in entry
+                    else ""
+                )
+            )
+    counts = run["outside_metrics"]["counts"]
+    rows = [
+        (code, state, n)
+        for code, states in counts.items()
+        for state, n in states.items()
+    ]
+    if rows:
+        lines += [
+            "",
+            "Connections and attempts left out of the metrics:",
+            "",
+            "| Category | State | Count |",
+            "|---|---|---|",
+        ]
+        lines += [f"| {code} | {inline(state)} | {n} |" for code, state, n in rows]
+        unlisted = [
+            entry
+            for entry in run["outside_metrics"]["connections"]
+            if entry["category"]
+            in (NOT_MATCHED_NOT_IN_MANIFEST, ANALYST_PIN_NOT_IN_MANIFEST)
+        ]
+        if unlisted:
+            lines.append("")
+        for entry in unlisted:
+            lines.append(
+                f"- {entry['category']}: `{inline(entry['incident_id'])}` "
+                f"{inline(entry['connection_id'])} "
+                f"{inline(tuple_text(entry.get('incident_tuple', {})))}, state "
+                f"{inline(entry['state'])}"
             )
     attempts = run["not_established_attempts"]
     if attempts["attempts"]:

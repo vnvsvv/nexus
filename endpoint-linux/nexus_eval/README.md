@@ -754,7 +754,21 @@ Each expected connection gets one outcome: `MATCHED`, `AMBIGUOUS`,
   inside the attempt window, and that attempt must fit no other incident
   connection. The attempt was real, so this is not a wrong match. It has its own
   count (`matched_unsuccessful_attempts`) and is outside both sides of precision.
-  A tie that is not unique stays `MATCHED_NOT_IN_MANIFEST`.
+- Any other automatic match that ties to no manifest connection (including a
+  non-unique attempt tie) counts against precision only if its gateway record
+  belongs to a manifest connection of that run: it has the same
+  `gateway_connection_id` as a credited match, or its tuple equals an expected
+  tuple with a first-seen time inside that window ± tolerance. Then it is
+  `MATCHED_NOT_IN_MANIFEST`. Otherwise it is `MATCHED_NOT_JUDGED`, for example an
+  unrelated DNS lookup. That is outside both sides of precision, with its own
+  count (`matched_not_judged`) and the gateway tuple listed. A match that ties to
+  an expected connection but is not credited always stays in the denominator.
+- **Left out of the metrics.** Every connection and attempt that no metric counts
+  is listed under `outside_metrics`, with its count and state per category:
+  `MATCHED_NOT_JUDGED`, `MATCHED_UNSUCCESSFUL_ATTEMPT`,
+  `ANALYST_PIN_NOT_IN_MANIFEST`, `NOT_MATCHED_NOT_IN_MANIFEST` (ambiguous,
+  pending, unmatched or no correlation row) and `NOT_ESTABLISHED_ATTEMPT`
+  (refused, timeout, error or unknown). The Markdown shows them as a table.
 - Analyst pins (`matched` with `basis: inferred`) are listed separately. They are
   never automatic matches. For coverage and ambiguity they count as ambiguous,
   and they are kept out of precision.
@@ -795,11 +809,25 @@ integration.
 
 ### Run in the lab
 
-Save one view per incident from the real server (`GET /api/v1/incidents/{id}`)
-**after the incident stops growing and no correlation is pending**. Then check
-again that the version has not changed. Core appends later connections as new
-versions (L3: 15, 20, 25 and then 30 connections in the synthetic test), and the
-server correlates every connection of each new version. An early view therefore
-shows fewer connections or `PENDING` rows. For L3, coverage below 30/30 means an
-early view or a loss, not the design. Keep the views, manifests and both reports
-together, and record the tolerance and the server's `MATCH_TOLERANCE_SECONDS`.
+**Saving views.** For each incident, poll `GET /api/v1/incidents/{id}` until the
+incident version stops changing and no correlation is `pending`, up to a maximum
+wait that you state in advance (for example 10 minutes, the server's
+`PENDING_RETRY_SECONDS`). If the limit is reached, save the view anyway. The
+report then shows how many connections are still `PENDING`, so nothing is
+hidden. Core appends later connections as new versions (L3: 15, 20, 25 and then
+30 connections in the synthetic test), and the server correlates every
+connection of each new version, so an early view shows fewer connections or
+`PENDING` rows. For L3, coverage below 30/30 means an early view or a loss, not
+the design.
+
+Name each file with the run, the incident version and the UTC save time, for
+example `L3-run1-v4-20270104T101500Z.json`. Save one view per incident.
+
+**Run evidence.** Record, next to the views, manifests and both reports:
+- each view's file name, incident version and UTC save time;
+- the maximum wait, and whether it was reached with correlations still pending;
+- the server's `MATCH_TOLERANCE_SECONDS` and the `--time-tolerance-seconds`
+  used here.
+
+**Listeners.** L2 and L3 need their receivers (see above), or every attempt is
+refused and the ratios are "not available".
