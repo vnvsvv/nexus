@@ -387,13 +387,41 @@ def test_an_event_that_was_not_applied_to_the_graph_is_reported(shipped, caplog)
     assert result.disposition == "not_in_graph" and engine.stats().events_ignored_not_in_graph == 2
     assert len([r for r in caplog.records if "not_in_graph" in r.getMessage()]) == 1            # rate-limited: first only
     assert engine.arrival_count == 0 and dict(engine.state_sizes()) == EMPTY_STATE
-    fresh, other_graph = RuleEngine(shipped), ProcessGraph()
-    exit_event = mk(etype="process_exit", proc="never-seen")                    # A1 ignores such an exit; the engine stays quiet
-    assert other_graph.apply(exit_event) is None
-    caplog.clear()
+
+
+def test_an_unseen_process_event_that_no_rule_listens_to_is_activity_not_loss(shipped, caplog):
+    # The exit of a process started before the capture: A1 ignores it, and no shipped rule uses process_exit, so it
+    # can never cost a detection. It counts as no_rules (activity), not not_in_graph (loss); the same for dns_query.
+    listened = {step.event_type for rule in shipped.rules for step in rule.steps}
+    listened |= {rule.threshold.event_type for rule in shipped.rules if rule.threshold is not None}
+    assert "process_exit" not in listened and "dns_query" not in listened
+    engine, graph = RuleEngine(shipped), ProcessGraph()
+    exit_event = mk(etype="process_exit", proc="never-seen")
+    assert graph.apply(exit_event) is None
     with caplog.at_level(logging.WARNING, logger=LOG):
-        assert fresh.evaluate(other_graph, exit_event).disposition == "not_in_graph"
-    assert fresh.stats().events_ignored_not_in_graph == 1 and not caplog.records
+        assert engine.evaluate(graph, exit_event).disposition == "no_rules"
+        assert engine.evaluate(graph, mk(etype="dns_query", proc="never-seen-either")).disposition == "no_rules"
+    stats = engine.stats()
+    assert (stats.events_ignored_no_rules, stats.events_ignored_not_in_graph) == (2, 0) and not caplog.records
+    assert engine.arrival_count == 0 and dict(engine.state_sizes()) == EMPTY_STATE
+
+
+def test_an_unseen_process_event_that_a_rule_listens_to_stays_a_loss(tmp_path, caplog):
+    # Fail closed: once a rule uses process_exit, the exit of a never-seen process is not_in_graph again, still
+    # without a warning (A1 ignores such exits by design); other event types still warn.
+    def on_exit(data: dict[str, Any]) -> None:
+        data["steps"][0]["event_type"] = "process_exit"
+    exit_rule = variant("NX-ANY-001", on_exit, tmp_path)
+    engine, graph = RuleEngine(RuleSet((exit_rule,), ())), ProcessGraph()
+    exit_event = mk(etype="process_exit", proc="never-seen")
+    assert graph.apply(exit_event) is None
+    with caplog.at_level(logging.WARNING, logger=LOG):
+        assert engine.evaluate(graph, exit_event).disposition == "not_in_graph"
+    assert engine.stats().events_ignored_not_in_graph == 1 and engine.stats().events_ignored_no_rules == 0
+    assert not caplog.records
+    with caplog.at_level(logging.WARNING, logger=LOG):                         # no rule for process_start here
+        assert engine.evaluate(graph, mk(proc="never-seen-start")).disposition == "no_rules"
+    assert engine.stats().events_ignored_not_in_graph == 1 and not caplog.records
 
 
 def test_events_of_another_endpoint_or_os_never_reach_the_state(shipped, caplog):
