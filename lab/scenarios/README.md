@@ -120,6 +120,29 @@ New-NetFirewallRule -DisplayName "NEXUS L2-L3 receiver (temporary)" `
   -LocalPort 9000,9100-9129 -Profile Any
 ```
 
+Create this allow rule **before** the first start of the receiver. If
+Windows still shows a prompt about Python, do not click Allow (that opens
+Python to every source) and do not click Cancel (that creates block rules,
+which override our allow rule). Stop the receiver and check the rules first.
+
+Before each run, check that there is no inbound block rule for Python:
+
+```powershell
+Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True | Get-NetFirewallApplicationFilter | Where-Object Program -like '*python*'
+```
+
+It should print nothing. If it prints a rule, check that it is the one
+Windows created for Python, then remove only that rule.
+
+After the `ready:` line and before L2 or L3, check one port from linux-vm-01.
+This adds one accepted connection to port 9000's count:
+
+```bash
+timeout 3 bash -c '</dev/tcp/192.168.20.10/9000' && echo open
+```
+
+These commands have not been tested on Windows.
+
 Remove it as soon as the run is over, and check that it is gone:
 
 ```powershell
