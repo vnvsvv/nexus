@@ -89,6 +89,70 @@ identity. The executable build and sensor observation still need lab
 verification. The writers leave expected incident root unknown because
 Core can choose an ancestor of the workload.
 
+### Receiver for L2 and L3 (`tcp_receiver.py`)
+
+Start this on windows-vm-01 (Python 3.11, standard library only) **before**
+running L2 or L3. It binds only to `192.168.20.10`, ports `9000` and
+`9100-9129`, and closes any connection that does not come from
+`192.168.10.10`. Accepted connections are read up to 1024 bytes for at most
+2 s and discarded. It sends nothing and writes no files. At most 16
+connections are open at once and 500 are accepted per run. No option changes
+an address or a port. If any of the 31 ports cannot be bound it closes the
+others, names the port on stderr and exits 1. The `ready:` line is printed
+only when all 31 ports are listening. It uses `SO_EXCLUSIVEADDRUSE` on
+Windows. The summary at the end, also after Ctrl+C, lists per port the
+connections accepted, rejected by source and dropped by a cap.
+
+```powershell
+python C:\Lab\scenarios\tcp_receiver.py --seconds 600
+```
+
+`--seconds` is required (1 to 3600). Choose a time that covers the whole run,
+then run L2 and L3 on the Linux VM after the `ready:` line appears.
+
+Windows Firewall needs a temporary inbound rule. Run in an elevated
+PowerShell on windows-vm-01, before starting the receiver:
+
+```powershell
+New-NetFirewallRule -DisplayName "NEXUS L2-L3 receiver (temporary)" `
+  -Direction Inbound -Action Allow -Protocol TCP `
+  -LocalAddress 192.168.20.10 -RemoteAddress 192.168.10.10 `
+  -LocalPort 9000,9100-9129 -Profile Any
+```
+
+Create this allow rule **before** the first start of the receiver. If
+Windows still shows a prompt about Python, do not click Allow (that opens
+Python to every source) and do not click Cancel (that creates block rules,
+which override our allow rule). Stop the receiver and check the rules first.
+
+Before each run, check that there is no inbound block rule for Python:
+
+```powershell
+Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True | Get-NetFirewallApplicationFilter | Where-Object Program -like '*python*'
+```
+
+It should print nothing. If it prints a rule, check that it is the one
+Windows created for Python, then remove only that rule.
+
+After the `ready:` line and before L2 or L3, check one port from linux-vm-01.
+This adds one accepted connection to port 9000's count:
+
+```bash
+timeout 3 bash -c '</dev/tcp/192.168.20.10/9000' && echo open
+```
+
+These commands have not been tested on Windows.
+
+Remove it as soon as the run is over, and check that it is gone:
+
+```powershell
+Remove-NetFirewallRule -DisplayName "NEXUS L2-L3 receiver (temporary)"
+Get-NetFirewallRule -DisplayName "NEXUS L2-L3 receiver (temporary)" -ErrorAction SilentlyContinue
+```
+
+The receiver has been tested only on loopback (see below). It has not been
+run on Windows.
+
 ### Offline verification
 
 Run the offline tests from the repository root after installing the shared
@@ -97,6 +161,7 @@ contracts, Core and test dependencies.
 ```sh
 export PYTHONPATH=.:endpoint-linux:endpoint-core
 python -m pytest -q endpoint-linux/tests/test_m8_scenarios.py endpoint-linux/tests/test_eval_m8.py
+python -m pytest -q endpoint-linux/tests/test_tcp_receiver.py   # receiver, loopback only
 ```
 
 The scenario tests replace the sockets and pacing with test doubles.
