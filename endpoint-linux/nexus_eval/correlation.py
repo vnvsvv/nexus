@@ -73,6 +73,9 @@ GATEWAY_RECORD_MISSING_FROM_VIEW = "GATEWAY_RECORD_MISSING_FROM_VIEW"
 GATEWAY_RECORD_DUPLICATED_IN_VIEW = "GATEWAY_RECORD_DUPLICATED_IN_VIEW"
 MATCHED_WITHOUT_GATEWAY_ID = "MATCHED_WITHOUT_GATEWAY_ID"
 MATCHED_NOT_IN_MANIFEST = "MATCHED_NOT_IN_MANIFEST"
+# An automatic match uniquely tied to a refused, timed-out, error or unknown manifest
+# attempt: a real attempt, not a wrong match. Counted on its own, outside precision.
+MATCHED_UNSUCCESSFUL_ATTEMPT = "MATCHED_UNSUCCESSFUL_ATTEMPT"
 VERDICTS = (
     AGREES,
     TUPLE_DISAGREES,
@@ -319,7 +322,9 @@ def correlation_ref(correlation: Correlation) -> dict[str, Any]:
 
 
 def figures(
-    expected: list[dict[str, Any]], precision_rows: list[dict[str, Any]]
+    expected: list[dict[str, Any]],
+    precision_rows: list[dict[str, Any]],
+    unsuccessful: int,
 ) -> dict[str, Any]:
     outcomes = Counter(row["outcome"] for row in expected)
     verdicts = Counter(row["verdict"] for row in precision_rows)
@@ -328,6 +333,7 @@ def figures(
         "expected": total,
         "outcomes": {code: outcomes[code] for code in OUTCOMES},
         "precision_verdicts": {code: verdicts[code] for code in VERDICTS},
+        "matched_unsuccessful_attempts": unsuccessful,
         "coverage": fraction(outcomes[MATCHED], total),
         "precision": fraction(verdicts[AGREES], len(precision_rows)),
         "ambiguity_rate": fraction(
@@ -357,8 +363,13 @@ def aggregate(runs: list[dict[str, Any]], items: dict[str, Any]) -> dict[str, An
     precision = {
         key: items["precision"][key] for run in runs for key in run["_precision_keys"]
     }
+    unsuccessful = {
+        (entry["incident_id"], entry["connection_id"])
+        for run in runs
+        for entry in run["matched_unsuccessful_attempts"]
+    }
     out = {"runs": len(runs)} | figures(
-        list(expected.values()), list(precision.values())
+        list(expected.values()), list(precision.values()), len(unsuccessful)
     )
     out["per_run"] = {
         name: spread([run["figures"][name]["value"] for run in runs])
@@ -373,6 +384,54 @@ def aggregate(runs: list[dict[str, Any]], items: dict[str, Any]) -> dict[str, An
         )
     )
     return out
+
+
+def attempt_ties(
+    run: Run,
+    identities: dict[int, str],
+    members: list[str],
+    by_id: dict[str, "IncidentIndex"],
+) -> tuple[dict[tuple[str, str], list[int]], dict[int, list[tuple[str, str]]]]:
+    """Incident connections that fit an unsuccessful manifest attempt: the attempt's
+    verified process, its destination IP and port, and a first-seen time inside the
+    attempt window. Returned both ways, so a caller can require a unique tie."""
+    manifest = run.manifest
+    by_connection: dict[tuple[str, str], list[int]] = {}
+    by_attempt: dict[int, list[tuple[str, str]]] = {}
+    for index, attempt in enumerate(manifest.attempts):
+        if attempt.outcome == "established":
+            continue
+        lo, hi = manifest.bounds(attempt)
+        owners = [
+            step
+            for step, process in run.processes.items()
+            if process.pid == attempt.pid
+            and manifest.bounds(process)[0] <= lo
+            and hi <= manifest.bounds(process)[1]
+        ]
+        if len(owners) != 1 or owners[0] not in identities:
+            continue
+        owner = identities[owners[0]]
+        target = (norm("ip", attempt.target.dst_ip), attempt.target.dst_port)
+        for key in members:
+            for conn in by_id[key].incident.connections:
+                if (
+                    conn.process_instance_id == owner
+                    and (norm("ip", conn.dst_ip), conn.dst_port) == target
+                    and lo <= utc(conn.first_seen_utc) <= hi
+                ):
+                    pair = (key, conn.connection_id)
+                    by_connection.setdefault(pair, []).append(index)
+                    by_attempt.setdefault(index, []).append(pair)
+    return by_connection, by_attempt
+
+
+def run_attempt_outcome(result: dict[str, Any], index: int) -> str:
+    return next(
+        a["outcome"]
+        for a in result["not_established_attempts"]["attempts"]
+        if a["manifest_attempt"] == index
+    )
 
 
 def evaluate_correlation(
@@ -444,6 +503,7 @@ def evaluate_correlation(
             "incidents": [by_id[key].ref() for key in members],
             "expected": expected,
             "not_established_attempts": attempts,
+            "_attempt_ties": attempt_ties(run, identities, members, by_id),
         }
         if row["status"] != "EVALUATED" and row.get("incident_candidates"):
             result["association"]["incident_candidates"] = [
@@ -488,7 +548,8 @@ def evaluate_correlation(
 
     # Pass 3: automatic matches that tie to no expected manifest connection, and pins.
     for result in results:
-        extras, pins = [], []
+        extras, pins, unsuccessful = [], [], []
+        by_connection, by_attempt = result.pop("_attempt_ties")
         for ref in result["incidents"]:
             key = ref["incident_id"]
             index = by_id[key]
@@ -523,18 +584,40 @@ def evaluate_correlation(
                         )
                     )
                 elif "reason" not in entry:
-                    entry["reason"] = "no expected manifest connection fits it"
+                    attempts = by_connection.get((key, connection_id), [])
+                    if len(attempts) == 1 and len(by_attempt[attempts[0]]) == 1:
+                        entry["manifest_attempt"] = attempts[0]
+                        entry["attempt_outcome"] = run_attempt_outcome(
+                            result, attempts[0]
+                        )
+                        unsuccessful.append(entry)
+                        continue
+                    if len(attempts) > 1:
+                        entry["reason"] = (
+                            "fits several unsuccessful manifest attempts: "
+                            + ", ".join(f"attempts/{a}" for a in attempts)
+                        )
+                    elif attempts:
+                        entry["reason"] = (
+                            f"attempts/{attempts[0]} (unsuccessful) fits several"
+                            " incident connections"
+                        )
+                    else:
+                        entry["reason"] = "no expected manifest connection fits it"
                 pkey = f"{key}/{connection_id}"
                 precision[pkey] = entry | {"verdict": MATCHED_NOT_IN_MANIFEST}
                 result["_precision_keys"].append(pkey)
                 extras.append(entry)
         result["matched_not_in_manifest"] = extras
         result["analyst_pins"] = pins
+        result["matched_unsuccessful_attempts"] = unsuccessful
 
     items = {"precision": precision}
     for result in results:
         result["figures"] = figures(
-            result["expected"], [precision[k] for k in result["_precision_keys"]]
+            result["expected"],
+            [precision[k] for k in result["_precision_keys"]],
+            len(result["matched_unsuccessful_attempts"]),
         )
     scenarios = {
         name: aggregate([r for r in results if r["scenario"] == name], items)
@@ -678,6 +761,7 @@ def table_row(label: str, data: dict[str, Any]) -> str:
         metric(data["coverage"]),
         metric(data["precision"]),
         str(extra),
+        str(data["matched_unsuccessful_attempts"]),
         metric(data["ambiguity_rate"]),
         *(str(outcomes[code]) for _, code in OUTCOME_COLUMNS),
         str(sum(data["not_established_attempts"].values())),
@@ -695,6 +779,7 @@ def table_header() -> list[str]:
         "Coverage",
         "Precision (agree/automatic matches)",
         "Matched not in manifest",
+        "Matched unsuccessful attempts",
         "Ambiguity rate (ambiguous+pinned)",
         *(name for name, _ in OUTCOME_COLUMNS),
         "Not-established attempts",
@@ -733,7 +818,8 @@ def render_correlation(report: dict[str, Any]) -> str:
         (
             "Coverage = matched / expected. Precision = automatic matches whose gateway "
             "record agrees with the manifest tuple and time / all automatic matches in the "
-            "associated incidents (including those not in the manifest). Ambiguity rate = "
+            "associated incidents (including those not in the manifest, excluding "
+            "matches of unsuccessful manifest attempts). Ambiguity rate = "
             "(ambiguous + analyst-pinned) / expected. N/A means a zero denominator."
         ),
         "",
@@ -868,6 +954,18 @@ def run_lines(run: dict[str, Any]) -> list[str]:
                 f"- `{inline(entry['incident_id'])}` {inline(entry['connection_id'])} "
                 f"-> {inline(entry.get('gateway_connection_id', ''))}; tied to "
                 f"{inline(', '.join(entry['tied_to']) or 'no expected connection')}"
+            )
+    if run["matched_unsuccessful_attempts"]:
+        lines += [
+            "",
+            "Automatic matches of unsuccessful manifest attempts (a real attempt; not counted in precision):",
+            "",
+        ]
+        for entry in run["matched_unsuccessful_attempts"]:
+            lines.append(
+                f"- `{inline(entry['incident_id'])}` {inline(entry['connection_id'])} "
+                f"{inline(tuple_text(entry.get('incident_tuple', {})))}: "
+                f"attempts/{entry['manifest_attempt']} ({entry['attempt_outcome']})"
             )
     attempts = run["not_established_attempts"]
     if attempts["attempts"]:

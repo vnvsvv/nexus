@@ -675,8 +675,10 @@ PYTHONPATH=endpoint-linux python3.11 -m nexus_eval compare \
 
 `correlation` scores saved server incident views against the same scenario
 manifests. It is offline: it reads files, adds no server route and changes no
-contract. `compare` is unchanged; `test_eval_correlation.py` checks its reports
-byte for byte against golden reports from `origin/main`.
+contract. `compare` is unchanged. `test_eval_correlation.py` checks the SHA-256
+of its reports for five fixture cases against `compare-golden.sha256.json`, which
+unmodified `origin/main` (`ada429f`) produced. `tests/compare_golden.py` explains
+how to reproduce those digests from a pristine export of that commit.
 
 ### Run
 
@@ -722,6 +724,11 @@ compared with the manifest, never with the incident.
   or with a missing tuple field, the step is `GROUND_TRUTH_INCOMPLETE`.
 - Refused, timed-out, error and unknown attempts are not expected. They are
   listed separately and never counted.
+- **Listeners.** L2 needs a listener on `192.168.20.10:9000`, and L3 needs
+  listeners on ports `9100`-`9129`. Without them every attempt is refused, no
+  connection is expected, and coverage, precision and ambiguity rate are N/A
+  ("not available"), not 0 %. Check the `not_established_attempts` counts before
+  you quote a figure.
 
 Each expected connection gets one outcome: `MATCHED`, `AMBIGUOUS`,
 `ANALYST_PINNED`, `PENDING`, `UNMATCHED`, `NO_CORRELATION_ROW`,
@@ -741,6 +748,13 @@ Each expected connection gets one outcome: `MATCHED`, `AMBIGUOUS`,
 - An automatic match that ties to no expected manifest connection is listed
   as `MATCHED_NOT_IN_MANIFEST`. It is counted in the precision denominator and
   never as correct.
+- An automatic match that ties to exactly one refused, timed-out, error or
+  unknown manifest attempt is `MATCHED_UNSUCCESSFUL_ATTEMPT`. The tie needs the
+  attempt's verified process, its destination IP and port, and a first-seen time
+  inside the attempt window, and that attempt must fit no other incident
+  connection. The attempt was real, so this is not a wrong match. It has its own
+  count (`matched_unsuccessful_attempts`) and is outside both sides of precision.
+  A tie that is not unique stays `MATCHED_NOT_IN_MANIFEST`.
 - Analyst pins (`matched` with `basis: inferred`) are listed separately. They are
   never automatic matches. For coverage and ambiguity they count as ambiguous,
   and they are kept out of precision.
@@ -775,8 +789,8 @@ is a synthetic demonstration of the harness, not a result.
 ### Run against mock server
 
 `python tools/mock_server.py --port 8000` serves fixture data. Save a view with
-`curl -s -H "Authorization: Bearer devtoken" http://127.0.0.1:8000/api/v1/incidents/<incident_id> > views/<name>.json`
-and use `--provenance synthetic`. A mock-server view is fixture data, not
+`curl -s -H "Authorization: Bearer $NEXUS_TOKEN" http://127.0.0.1:8000/api/v1/incidents/<incident_id> > views/<name>.json`
+(the mock token is in `tools/mock_server.py`) and use `--provenance synthetic`. A mock-server view is fixture data, not
 integration.
 
 ### Run in the lab

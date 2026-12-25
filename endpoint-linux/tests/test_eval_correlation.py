@@ -6,17 +6,19 @@ live, lab or integration result.
 """
 
 import json
+import re
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from compare_golden import CASES, DIGESTS, report_digests
 from nexus_endpoint_core import ProcessGraph, RuleEngine, load_rules
 from nexus_endpoint_core.incident import IncidentBuilder
 from nexus_eval.__main__ import main
 from nexus_eval.correlation import gateway_tuple
 from nexus_eval.inputs import utc
-from test_eval_m7 import I1, I2, l3_chain, l3_incident
+from test_eval_m7 import I1, I2, l3_chain, l3_incident, merged
 from test_eval_m8 import ENDPOINT, fixture, stamp
 
 from nexus_contracts import GatewayConnection, HostEvent
@@ -24,40 +26,22 @@ from nexus_contracts import GatewayConnection, HostEvent
 ROOT = Path(__file__).resolve().parents[2]
 VIEW = ROOT / "contracts/fixtures/server_incident_view_linux_l1.json"
 L1_MANIFEST = Path(__file__).parent / "data/eval/l1-synthetic-manifest.json"
-GOLDEN = Path(__file__).parent / "data/eval/compare-golden"
-GOLDEN_CASES = sorted(p.name for p in GOLDEN.iterdir() if p.is_dir())
+GOLDEN = json.loads(DIGESTS.read_text())
 
 
 # ------------------------------------------------------------ compare unchanged
 
 
-@pytest.mark.parametrize("name", GOLDEN_CASES)
-def test_compare_reports_stay_byte_identical(tmp_path, name):
-    case = GOLDEN / name
-    args = [
-        "compare",
-        "--incidents",
-        str(case / "incidents.json"),
-        "--manifests",
-        str(case / "manifests"),
-        "--out",
-        str(tmp_path / "report.md"),
-        "--json-out",
-        str(tmp_path / "report.json"),
-        "--provenance",
-        {"a4b-context-kept": "replayed", "missing": "unspecified"}.get(
-            name, "synthetic"
-        ),
-    ]
-    if (case / "records.jsonl").exists():
-        args[5:5] = ["--suppression-records", str(case / "records.jsonl")]
-    assert main(args) == 0
-    for report in ("report.md", "report.json"):
-        assert (tmp_path / report).read_bytes() == (case / report).read_bytes()
+@pytest.mark.parametrize("name", CASES)
+def test_compare_reports_match_ada429f_digests(tmp_path, name):
+    """compare output is byte-identical to unmodified origin/main (ada429f): the
+    stored SHA-256 digests were computed by that tree (see compare_golden.py)."""
+    assert report_digests(name, ROOT, tmp_path) == GOLDEN["cases"][name]
 
 
-def test_golden_cases_present():
-    assert GOLDEN_CASES == ["a4b-context-kept", "l1", "l2", "l3", "missing"]
+def test_golden_digests_cover_every_case():
+    assert GOLDEN["generated_from"] == "ada429f072453cb0c32aeb7427ccfd5e57d7a1af"
+    assert sorted(GOLDEN["cases"]) == sorted(CASES)
 
 
 # ------------------------------------------------------------ helpers
@@ -267,7 +251,7 @@ def test_l1_fixture_view_matches_and_agrees(tmp_path):
     assert (
         "End-to-end latency: not measured" in md and "Pending time: not measured" in md
     )
-    assert "| L1 | 1 | 1 | 1 | 1/1 (100.0%) | 1/1 (100.0%) | 0 | 0/1 (0.0%) |" in md
+    assert "| L1 | 1 | 1 | 1 | 1/1 (100.0%) | 1/1 (100.0%) | 0 | 0 | 0/1 (0.0%) |" in md
 
 
 def test_clock_offset_is_absent_when_the_view_has_none(tmp_path):
@@ -906,3 +890,204 @@ def test_untrusted_note_is_escaped(tmp_path):
     assert (
         report["runs"][0]["expected"][0]["correlation"]["note"] == "a\\nb|`x`\\x1b[31m"
     )
+
+
+# ------------------------------------------------------------ unsuccessful attempts
+
+
+def l3_with_extra_connects(extra):
+    (version,) = core_versions(
+        "/usr/bin/python3.11",
+        L3_CONNECTS + extra,
+        {30 + len(extra)},
+        f"{ENDPOINT}:INC-l3u",
+    )
+    return version
+
+
+def test_match_of_a_refused_attempt_is_outside_precision(tmp_path):
+    # The refused attempt to port 9200 runs 6.500-6.510 s; the connect is at 6.505 s.
+    version = l3_with_extra_connects([(6.505, 50031, 9200)])
+    report = corr(tmp_path, [matched_view(version)], l3_manifest_with_attempts())
+    run = report["runs"][0]
+    assert ratio(run["figures"]["precision"]) == (30, 30, 1.0)
+    assert run["figures"]["matched_unsuccessful_attempts"] == 1
+    assert run["matched_not_in_manifest"] == []
+    (entry,) = run["matched_unsuccessful_attempts"]
+    assert (entry["manifest_attempt"], entry["attempt_outcome"]) == (30, "refused")
+    assert entry["incident_tuple"]["dst_port"] == 9200
+    assert report["total"]["matched_unsuccessful_attempts"] == 1
+    assert ratio(report["total"]["precision"]) == (30, 30, 1.0)
+    assert "Automatic matches of unsuccessful manifest attempts" in report["_md"]
+
+
+def test_match_of_a_timed_out_attempt_is_outside_precision(tmp_path):
+    version = l3_with_extra_connects([(6.7, 50031, 9201)])
+    run = corr(tmp_path, [matched_view(version)], l3_manifest_with_attempts())["runs"][
+        0
+    ]
+    assert run["figures"]["matched_unsuccessful_attempts"] == 1
+    assert run["matched_unsuccessful_attempts"][0]["attempt_outcome"] == "timeout"
+    assert ratio(run["figures"]["precision"]) == (30, 30, 1.0)
+
+
+def test_match_fitting_two_unsuccessful_attempts_stays_not_in_manifest(tmp_path):
+    version = l3_with_extra_connects([(6.505, 50031, 9200)])
+    manifest = l3_manifest_with_attempts()
+    manifest["attempts"].append(
+        {
+            "pid": 900,
+            "start_utc": stamp(6.49),
+            "end_utc": stamp(6.52),
+            "target": {"dst_ip": "192.168.20.10", "dst_port": 9200},
+            "outcome": "refused",
+        }
+    )
+    run = corr(tmp_path, [matched_view(version)], manifest)["runs"][0]
+    assert run["figures"]["matched_unsuccessful_attempts"] == 0
+    (entry,) = run["matched_not_in_manifest"]
+    assert (
+        entry["reason"]
+        == "fits several unsuccessful manifest attempts: attempts/30, attempts/33"
+    )
+    assert ratio(run["figures"]["precision"]) == (30, 31, 30 / 31)
+
+
+def test_attempt_fitting_two_matches_stays_not_in_manifest(tmp_path):
+    version = l3_with_extra_connects([(6.503, 50031, 9200), (6.507, 50032, 9200)])
+    run = corr(tmp_path, [matched_view(version)], l3_manifest_with_attempts())["runs"][
+        0
+    ]
+    assert run["figures"]["matched_unsuccessful_attempts"] == 0
+    assert [e["reason"] for e in run["matched_not_in_manifest"]] == [
+        "attempts/30 (unsuccessful) fits several incident connections"
+    ] * 2
+    assert ratio(run["figures"]["precision"]) == (30, 32, 30 / 32)
+
+
+def test_match_outside_the_attempt_window_stays_not_in_manifest(tmp_path):
+    version = l3_with_extra_connects([(6.52, 50031, 9200)])
+    run = corr(tmp_path, [matched_view(version)], l3_manifest_with_attempts())["runs"][
+        0
+    ]
+    assert run["figures"]["matched_unsuccessful_attempts"] == 0
+    assert (
+        run["matched_not_in_manifest"][0]["reason"]
+        == "no expected manifest connection fits it"
+    )
+
+
+# ------------------------------------------------------------ remaining outcomes
+
+
+def test_connection_unverified_in_incident(tmp_path):
+    manifest = l1_manifest()
+    # Same tuple, but the incident's connect (06.000) is outside this window.
+    manifest["steps"][5] |= {"start_utc": "2026-11-15T10:30:07.000Z"}
+    report = corr(tmp_path, [l1_view()], manifest)
+    run = report["runs"][0]
+    assert outcomes(report) == {"CONNECTION_UNVERIFIED_IN_INCIDENT": 1}
+    assert run["expected"][0]["reason"].startswith(
+        "a connection with this tuple is in the incident"
+    )
+    assert verdicts(report) == {"MATCHED_NOT_IN_MANIFEST": 1}
+
+
+def test_two_incident_connections_for_one_step_are_join_ambiguous(tmp_path):
+    view = l1_view()
+    twin = deepcopy(view["incident"]["connections"][0]) | {"connection_id": "conn-twin"}
+    view["incident"]["connections"].append(twin)
+    report = corr(tmp_path, [view], l1_manifest())
+    run = report["runs"][0]
+    assert outcomes(report) == {"CONNECTION_JOIN_AMBIGUOUS": 1}
+    assert (
+        run["expected"][0]["reason"]
+        == "several incident connections fit this manifest connection"
+    )
+    assert ratio(run["figures"]["coverage"]) == (0, 1, 0.0)
+
+
+def test_one_incident_connection_for_two_steps_is_join_ambiguous(tmp_path):
+    manifest = l1_manifest()
+    manifest["steps"].append(
+        manifest["steps"][5] | {"end_utc": "2026-11-15T10:30:07.000Z"}
+    )
+    report = corr(tmp_path, [l1_view()], manifest)
+    run = report["runs"][0]
+    assert outcomes(report) == {"CONNECTION_JOIN_AMBIGUOUS": 2}
+    assert run["expected"][0]["also_fits"] == ["steps/6"]
+    assert verdicts(report) == {"MATCHED_NOT_IN_MANIFEST": 1}
+
+
+def test_duplicated_gateway_record_in_view(tmp_path):
+    view = l1_view()
+    view["server"]["network_evidence"].append(
+        deepcopy(view["server"]["network_evidence"][0])
+    )
+    run = corr(tmp_path, [view], l1_manifest())["runs"][0]
+    assert (
+        run["expected"][0]["precision"]["verdict"]
+        == "GATEWAY_RECORD_DUPLICATED_IN_VIEW"
+    )
+    assert ratio(run["figures"]["precision"]) == (0, 1, 0.0)
+
+
+def test_matched_without_gateway_id(tmp_path):
+    view = l1_view()
+    view["server"]["correlations"][0]["gateway_connection_id"] = None
+    run = corr(tmp_path, [view], l1_manifest())["runs"][0]
+    assert run["expected"][0]["outcome"] == "MATCHED"
+    assert run["expected"][0]["precision"]["verdict"] == "MATCHED_WITHOUT_GATEWAY_ID"
+    assert ratio(run["figures"]["precision"]) == (0, 1, 0.0)
+
+
+def shifted(document, seconds):
+    """SYNTHETIC: the L1 fixture's text with times moved, PIDs +100 and port 51642."""
+
+    def bump(match):
+        moment = utc(match.group(0)) + timedelta(seconds=seconds)
+        return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    text = re.sub(r"2026-11-15T\d\d:\d\d:\d\d\.\d{3}Z", bump, json.dumps(document))
+    for pid in ("4210", "4211", "4212", "4215"):
+        text = re.sub(
+            rf'("p?pid": ){pid}\b',
+            lambda m, p=pid: m.group(1) + str(int(p) + 100),
+            text,
+        )
+    return json.loads(text.replace("51542", "51642"))
+
+
+def test_connection_claimed_by_several_runs(tmp_path):
+    """Two L1 runs anchored by their own rule matches in one incident. Run B also
+    observed A's curl and its socket, so A's connection ties to a step of each run."""
+    incident = l1_view()["incident"]
+    second = shifted(incident, 10)
+    second = json.loads(
+        json.dumps(second)
+        .replace("exec-", "exec-b")
+        .replace("evt-0", "evt-1")
+        .replace("conn-000123", "conn-000223")
+    )
+    both = merged(incident, second)
+    manifest_a = l1_manifest()
+    manifest_b = shifted(manifest_a, 10)
+    manifest_b["start_utc"] = manifest_a["steps"][4]["start_utc"]
+    manifest_b["steps"] += [
+        deepcopy(manifest_a["steps"][4]),
+        deepcopy(manifest_a["steps"][5]),
+    ]
+    report = corr(tmp_path, [matched_view(both)], [manifest_a, manifest_b])
+    run_a, run_b = report["runs"]
+    assert run_a["status"] == run_b["status"] == "EVALUATED"
+    assert "SHARED_INCIDENT" in run_a["association"]["diagnostics"]
+    assert outcomes(report, 0) == {"CONNECTION_CLAIMED_BY_SEVERAL_RUNS": 1}
+    assert outcomes(report, 1) == {
+        "MATCHED": 1,
+        "CONNECTION_CLAIMED_BY_SEVERAL_RUNS": 1,
+    }
+    assert run_a["expected"][0]["connection_id"] == "conn-000123"
+    # A's automatic match earns no credit in either run and counts once in the total.
+    assert verdicts(report, 0) == {"MATCHED_NOT_IN_MANIFEST": 1}
+    assert verdicts(report, 1) == {"AGREES": 1, "MATCHED_NOT_IN_MANIFEST": 1}
+    assert ratio(report["total"]["precision"]) == (1, 2, 0.5)
