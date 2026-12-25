@@ -1,0 +1,32 @@
+{
+  "scenario": "L2",
+  "endpoint_id": "linux-vm-01",
+  "start_utc": "2026-11-15T00:00:00.000Z",
+  "end_utc": "2026-11-15T00:00:07.000Z",
+  "steps": [
+    {
+      "kind": "process",
+      "pid": 900,
+      "binary": "/lab/bin/beacon-sim",
+      "observed_at_utc": "2026-11-15T00:00:00.100Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50001,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9000,
+      "start_utc": "2026-11-15T00:00:00.199Z",
+      "end_utc": "2026-11-15T00:00:00.201Z"
+    }
+  ],
+  "planned_targets": [
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9000
+    }
+  ]
+}

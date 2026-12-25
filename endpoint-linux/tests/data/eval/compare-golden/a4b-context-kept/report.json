@@ -1,0 +1,961 @@
+{
+  "detection_rates": {
+    "per_scenario": {
+      "L2": {
+        "context_only_runs": 1,
+        "detected_runs": 1,
+        "detection_rate_context_only_counted_as_not_detected": {
+          "denominator": 2,
+          "label": "recommended official (pending team confirmation)",
+          "numerator": 1,
+          "value": 0.5
+        },
+        "detection_rate_context_only_excluded": {
+          "denominator": 1,
+          "label": "informational",
+          "numerator": 1,
+          "value": 1.0
+        },
+        "possible_context_repeat_runs": 0,
+        "status_counts": {
+          "CONTEXT_ONLY": 1,
+          "EVALUATED": 1
+        },
+        "supplied_runs": 2
+      }
+    },
+    "session": {
+      "context_only_runs": 1,
+      "detected_runs": 1,
+      "detection_rate_context_only_counted_as_not_detected": {
+        "denominator": 2,
+        "label": "recommended official (pending team confirmation)",
+        "numerator": 1,
+        "value": 0.5
+      },
+      "detection_rate_context_only_excluded": {
+        "denominator": 1,
+        "label": "informational",
+        "numerator": 1,
+        "value": 1.0
+      },
+      "possible_context_repeat_runs": 0,
+      "status_counts": {
+        "CONTEXT_ONLY": 1,
+        "EVALUATED": 1
+      },
+      "supplied_runs": 2
+    }
+  },
+  "incident_input": {
+    "name": "incidents.json",
+    "sha256": "9a7a98ceb2e5e35a646ce49deac2292e9adae2384d515b1677a6ac143332877f"
+  },
+  "limitations": [
+    "Manifest observations cover scenario activity. Unrecorded activity outside those observations remains unverifiable.",
+    "Connection fields must come from socket observations. The planned target and incident telemetry cannot fill gaps in ground truth.",
+    "A missing incident association leaves detection status unknown.",
+    "The report evaluates endpoint reconstruction and evidence integrity per run. Repeated lab measurements and summary statistics require genuine runs."
+  ],
+  "other_incident_audits": [
+    {
+      "evidence_integrity": {
+        "findings": [],
+        "full_rule_match_verification": "UNVERIFIED",
+        "passed_relationship_indices": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "published_rule_witnesses": [
+          {
+            "detail": "Published witnesses meet the declared rule conditions.",
+            "rule_id": "NX-LIN-003",
+            "rule_match_index": 0,
+            "rule_version": "1.0",
+            "status": "VERIFIED"
+          }
+        ],
+        "relationships_audited": 4,
+        "relationships_with_valid_references": 4,
+        "replayed_evidence_ids": [],
+        "status": "PASS"
+      },
+      "incident_id": "linux-vm-01:INC-20261115T100001-p001",
+      "input_indices": [
+        0
+      ],
+      "status": "SUPERSEDED",
+      "version": 1
+    }
+  ],
+  "provenance": {
+    "acquisition_verified": false,
+    "caller_declared": "replayed"
+  },
+  "provisional_rows": 0,
+  "report_format_version": "3.0",
+  "runs": [
+    {
+      "ambiguous_processes": [],
+      "association": "ASSOCIATED",
+      "diagnostics": [
+        "SUPERSEDED_INCIDENT_VERSIONS",
+        "SHARED_INCIDENT"
+      ],
+      "duplicate_relationship_indices": [],
+      "edge_precision": {
+        "denominator": 19,
+        "excluded_edges": 1,
+        "incorrect": 0,
+        "lower_bound": 0.05263157894736842,
+        "numerator": 1,
+        "reason": "Some edges lack sufficient independent comparison data.",
+        "unverifiable": 18,
+        "value": null
+      },
+      "edges_attributed_to_other_runs": [
+        {
+          "classification": "UNVERIFIABLE",
+          "from": "linux-vm-01:p2",
+          "justified_by": [
+            {
+              "classification": "VERIFIED_CORRECT",
+              "manifest": {
+                "name": "1.json",
+                "sha256": "d21de27d7797615e8960683f4c3b4f8bdf214104fc0193e1f4f6ee31af5e0e24"
+              },
+              "manifest_steps": [
+                1
+              ]
+            }
+          ],
+          "relationship_index": 4,
+          "to": "net:192.168.20.10:9002/TCP",
+          "type": "CONNECTED_TO"
+        }
+      ],
+      "end_utc": "2026-11-15T10:00:08.000Z",
+      "endpoint_id": "linux-vm-01",
+      "evidence_integrity": {
+        "findings": [],
+        "full_rule_match_verification": "UNVERIFIED",
+        "passed_relationship_indices": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19
+        ],
+        "published_rule_witnesses": [
+          {
+            "detail": "Published witnesses meet the declared rule conditions.",
+            "rule_id": "NX-LIN-003",
+            "rule_match_index": 0,
+            "rule_version": "1.0",
+            "status": "VERIFIED"
+          },
+          {
+            "detail": "Published witnesses meet the declared rule conditions.",
+            "rule_id": "NX-LIN-002",
+            "rule_match_index": 1,
+            "rule_version": "1.0",
+            "status": "VERIFIED"
+          }
+        ],
+        "relationships_audited": 20,
+        "relationships_with_valid_references": 20,
+        "replayed_evidence_ids": [],
+        "status": "PASS"
+      },
+      "expected_edge_coverage": {
+        "denominator": 1,
+        "numerator": 1,
+        "value": 1.0
+      },
+      "expected_process_steps": [
+        0
+      ],
+      "incident": {
+        "incident_id": "linux-vm-01:INC-20261115T100001-p001",
+        "input_indices": [
+          1
+        ],
+        "version": 2
+      },
+      "incident_candidates": [
+        {
+          "candidate_manifests": [
+            "0.json"
+          ],
+          "incident_id": "linux-vm-01:INC-20261115T100001-p001",
+          "input_indices": [
+            1
+          ],
+          "version": 2
+        }
+      ],
+      "manifest": {
+        "name": "0.json",
+        "sha256": "3ee82cbf67b6c16b3279ec9e750106350a44d8eb7f6650a0edd89d9507120cc5"
+      },
+      "manifest_network": {
+        "attempt_outcomes": {},
+        "planned_targets": 1,
+        "socket_observations": 1
+      },
+      "manifest_observation_gaps": [],
+      "missing_processes": [],
+      "process_recall": {
+        "denominator": 1,
+        "numerator": 1,
+        "value": 1.0
+      },
+      "processes": [
+        {
+          "binary": "/lab/bin/beacon-a",
+          "candidate_process_instance_ids": [
+            "linux-vm-01:p1"
+          ],
+          "classification": "VERIFIED",
+          "manifest_step": 0,
+          "pid": 901,
+          "process_instance_id": "linux-vm-01:p1",
+          "reason": "Unique PID and exact executable with compatible positive timing."
+        }
+      ],
+      "relationships": [
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000002"
+          ],
+          "from": "linux-vm-01:sh",
+          "manifest_steps": [
+            0
+          ],
+          "reason": "Manifest parent PID or reported parent process identity is unavailable.",
+          "relationship_index": 0,
+          "to": "linux-vm-01:p1",
+          "type": "PARENT_OF"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-00000000000c"
+          ],
+          "from": "linux-vm-01:sh",
+          "manifest_steps": [],
+          "reason": "Child process was not independently identified.",
+          "relationship_index": 1,
+          "to": "linux-vm-01:scan0",
+          "type": "PARENT_OF"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-00000000000a"
+          ],
+          "from": "linux-vm-01:sh",
+          "manifest_steps": [],
+          "reason": "Child process was not independently identified.",
+          "relationship_index": 2,
+          "to": "linux-vm-01:p2",
+          "type": "PARENT_OF"
+        },
+        {
+          "basis": "observed",
+          "classification": "VERIFIED_CORRECT",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000003"
+          ],
+          "from": "linux-vm-01:p1",
+          "manifest_steps": [
+            1
+          ],
+          "reason": "The independent process, socket window, full tuple and direction agree.",
+          "relationship_index": 3,
+          "to": "net:192.168.20.10:9001/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-00000000000d"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 5,
+          "to": "net:192.168.20.10:9100/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-00000000000e"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 6,
+          "to": "net:192.168.20.10:9101/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-00000000000f"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 7,
+          "to": "net:192.168.20.10:9102/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000010"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 8,
+          "to": "net:192.168.20.10:9103/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000011"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 9,
+          "to": "net:192.168.20.10:9104/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000012"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 10,
+          "to": "net:192.168.20.10:9105/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000013"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 11,
+          "to": "net:192.168.20.10:9106/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000014"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 12,
+          "to": "net:192.168.20.10:9107/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000015"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 13,
+          "to": "net:192.168.20.10:9108/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000016"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 14,
+          "to": "net:192.168.20.10:9109/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000017"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 15,
+          "to": "net:192.168.20.10:9110/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000018"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 16,
+          "to": "net:192.168.20.10:9111/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000019"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 17,
+          "to": "net:192.168.20.10:9112/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-00000000001a"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 18,
+          "to": "net:192.168.20.10:9113/TCP",
+          "type": "CONNECTED_TO"
+        },
+        {
+          "basis": "observed",
+          "classification": "UNVERIFIABLE",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-00000000001b"
+          ],
+          "from": "linux-vm-01:scan0",
+          "manifest_steps": [],
+          "reason": "Source process was not independently identified.",
+          "relationship_index": 19,
+          "to": "net:192.168.20.10:9114/TCP",
+          "type": "CONNECTED_TO"
+        }
+      ],
+      "root": {
+        "classification": "UNVERIFIABLE",
+        "reason": "The independent manifest does not establish an expected incident root.",
+        "reported_process_instance_id": "linux-vm-01:sh"
+      },
+      "scenario": "L2",
+      "shared_incident_precision": {
+        "denominator": 20,
+        "incorrect": 0,
+        "lower_bound": 0.1,
+        "numerator": 2,
+        "unverifiable": 18,
+        "value": null
+      },
+      "sharing_runs": [
+        "0.json",
+        "1.json"
+      ],
+      "start_utc": "2026-11-15T10:00:00.500Z",
+      "status": "EVALUATED",
+      "unverifiable_processes": [],
+      "unverified_expected_relationships": [],
+      "verified_correct_with_passing_edge_audit": 1
+    },
+    {
+      "ambiguous_processes": [],
+      "association": "CONTEXT_ONLY",
+      "context_incident": {
+        "incident_id": "linux-vm-01:INC-20261115T100001-p001",
+        "input_indices": [
+          1
+        ],
+        "version": 2
+      },
+      "context_reconstruction": {
+        "edge_precision": {
+          "denominator": 19,
+          "excluded_edges": 1,
+          "incorrect": 0,
+          "lower_bound": 0.05263157894736842,
+          "numerator": 1,
+          "reason": "Some edges lack sufficient independent comparison data.",
+          "unverifiable": 18,
+          "value": null
+        },
+        "edges_attributed_to_other_runs": [
+          {
+            "classification": "UNVERIFIABLE",
+            "from": "linux-vm-01:p1",
+            "justified_by": [
+              {
+                "classification": "VERIFIED_CORRECT",
+                "manifest": {
+                  "name": "0.json",
+                  "sha256": "3ee82cbf67b6c16b3279ec9e750106350a44d8eb7f6650a0edd89d9507120cc5"
+                },
+                "manifest_steps": [
+                  1
+                ]
+              }
+            ],
+            "relationship_index": 3,
+            "to": "net:192.168.20.10:9001/TCP",
+            "type": "CONNECTED_TO"
+          }
+        ],
+        "expected_edge_coverage": {
+          "denominator": 1,
+          "numerator": 1,
+          "value": 1.0
+        },
+        "incident": {
+          "incident_id": "linux-vm-01:INC-20261115T100001-p001",
+          "input_indices": [
+            1
+          ],
+          "version": 2
+        },
+        "process_recall": {
+          "denominator": 1,
+          "numerator": 1,
+          "value": 1.0
+        },
+        "processes": [
+          {
+            "binary": "/lab/bin/beacon-b",
+            "candidate_process_instance_ids": [
+              "linux-vm-01:p2"
+            ],
+            "classification": "VERIFIED",
+            "manifest_step": 0,
+            "pid": 902,
+            "process_instance_id": "linux-vm-01:p2",
+            "reason": "Unique PID and exact executable with compatible positive timing."
+          }
+        ],
+        "relationships": [
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-000000000002"
+            ],
+            "from": "linux-vm-01:sh",
+            "manifest_steps": [],
+            "reason": "Child process was not independently identified.",
+            "relationship_index": 0,
+            "to": "linux-vm-01:p1",
+            "type": "PARENT_OF"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-00000000000c"
+            ],
+            "from": "linux-vm-01:sh",
+            "manifest_steps": [],
+            "reason": "Child process was not independently identified.",
+            "relationship_index": 1,
+            "to": "linux-vm-01:scan0",
+            "type": "PARENT_OF"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-00000000000a"
+            ],
+            "from": "linux-vm-01:sh",
+            "manifest_steps": [
+              0
+            ],
+            "reason": "Manifest parent PID or reported parent process identity is unavailable.",
+            "relationship_index": 2,
+            "to": "linux-vm-01:p2",
+            "type": "PARENT_OF"
+          },
+          {
+            "basis": "observed",
+            "classification": "VERIFIED_CORRECT",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-00000000000b"
+            ],
+            "from": "linux-vm-01:p2",
+            "manifest_steps": [
+              1
+            ],
+            "reason": "The independent process, socket window, full tuple and direction agree.",
+            "relationship_index": 4,
+            "to": "net:192.168.20.10:9002/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-00000000000d"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 5,
+            "to": "net:192.168.20.10:9100/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-00000000000e"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 6,
+            "to": "net:192.168.20.10:9101/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-00000000000f"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 7,
+            "to": "net:192.168.20.10:9102/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-000000000010"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 8,
+            "to": "net:192.168.20.10:9103/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-000000000011"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 9,
+            "to": "net:192.168.20.10:9104/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-000000000012"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 10,
+            "to": "net:192.168.20.10:9105/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-000000000013"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 11,
+            "to": "net:192.168.20.10:9106/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-000000000014"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 12,
+            "to": "net:192.168.20.10:9107/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-000000000015"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 13,
+            "to": "net:192.168.20.10:9108/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-000000000016"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 14,
+            "to": "net:192.168.20.10:9109/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-000000000017"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 15,
+            "to": "net:192.168.20.10:9110/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-000000000018"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 16,
+            "to": "net:192.168.20.10:9111/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-000000000019"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 17,
+            "to": "net:192.168.20.10:9112/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-00000000001a"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 18,
+            "to": "net:192.168.20.10:9113/TCP",
+            "type": "CONNECTED_TO"
+          },
+          {
+            "basis": "observed",
+            "classification": "UNVERIFIABLE",
+            "evidence_event_ids": [
+              "linux-vm-01:evt-00000000001b"
+            ],
+            "from": "linux-vm-01:scan0",
+            "manifest_steps": [],
+            "reason": "Source process was not independently identified.",
+            "relationship_index": 19,
+            "to": "net:192.168.20.10:9114/TCP",
+            "type": "CONNECTED_TO"
+          }
+        ],
+        "sharing_runs": [
+          "0.json",
+          "1.json"
+        ],
+        "unverified_expected_relationships": []
+      },
+      "context_records": 1,
+      "context_tie": [
+        {
+          "checked_version": 1,
+          "context_steps": [
+            "bin",
+            "net"
+          ],
+          "occurrence_id": "8114d58958b7db414366ccb3cd190b7da4c9564a74057ca6671da1f1bbaeebef",
+          "reused_matched_steps": []
+        }
+      ],
+      "detection_credit": false,
+      "diagnostics": [
+        "RUN_REPRESENTED_AS_CONTEXT"
+      ],
+      "duplicate_relationship_indices": [],
+      "edge_precision": {
+        "denominator": 0,
+        "incorrect": 0,
+        "lower_bound": null,
+        "numerator": 0,
+        "reason": "No reported edges of the evaluated types.",
+        "unverifiable": 0,
+        "value": null
+      },
+      "end_utc": "2026-11-15T10:00:37.000Z",
+      "endpoint_id": "linux-vm-01",
+      "expected_edge_coverage": {
+        "denominator": 1,
+        "numerator": 0,
+        "value": null
+      },
+      "expected_process_steps": [
+        0
+      ],
+      "incident_candidates": [],
+      "manifest": {
+        "name": "1.json",
+        "sha256": "d21de27d7797615e8960683f4c3b4f8bdf214104fc0193e1f4f6ee31af5e0e24"
+      },
+      "manifest_network": {
+        "attempt_outcomes": {},
+        "planned_targets": 1,
+        "socket_observations": 1
+      },
+      "manifest_observation_gaps": [],
+      "missing_processes": [],
+      "process_recall": {
+        "denominator": 1,
+        "numerator": 0,
+        "value": null
+      },
+      "processes": [],
+      "relationships": [],
+      "root": {
+        "classification": "UNVERIFIABLE",
+        "reason": "The incident's root belongs to the detection that opened it.",
+        "reason_code": "CONTEXT_ONLY_RUN"
+      },
+      "scenario": "L2",
+      "start_utc": "2026-11-15T10:00:29.500Z",
+      "status": "CONTEXT_ONLY",
+      "suppression_records": [
+        {
+          "file": "records.jsonl",
+          "incident_version": 1,
+          "line": 1,
+          "matched_at_utc": "2026-11-15T10:00:30.200Z",
+          "occurrence_id": "8114d58958b7db414366ccb3cd190b7da4c9564a74057ca6671da1f1bbaeebef",
+          "rule_id": "NX-LIN-003",
+          "sha256": "3ff1b5e2745b67d6ce8e14bb74fb2ab194688b11b310f68e6b4514ba56997f49",
+          "trigger_event_id": "linux-vm-01:evt-00000000000b"
+        }
+      ],
+      "unverifiable_processes": [],
+      "unverified_expected_relationships": [],
+      "verified_correct_with_passing_edge_audit": null
+    }
+  ],
+  "status": "COMPLETED_WITH_CONTEXT_ONLY_RUNS",
+  "suppression_record_breakdown": [
+    {
+      "core_producer": {
+        "git_sha": "c24e435213bb6cf67d80d69eefbcb48a8061ee49",
+        "package": "nexus_endpoint_core"
+      },
+      "credit": true,
+      "disposition": "merged",
+      "evidence": "complete",
+      "line": 1,
+      "occurrence_id": "8114d58958b7db414366ccb3cd190b7da4c9564a74057ca6671da1f1bbaeebef",
+      "reason_code": "CONTEXT_ONLY_CREDIT",
+      "rule_id": "NX-LIN-003",
+      "rule_version": "1.0",
+      "run": "1.json",
+      "uniqueness_certified": true
+    }
+  ],
+  "suppression_record_input": {
+    "lost": 0,
+    "name": "records.jsonl",
+    "occurrences": 1,
+    "pending": 0,
+    "record_lines": 1,
+    "recording_failures": 0,
+    "records_file_complete": true,
+    "sha256": "3ff1b5e2745b67d6ce8e14bb74fb2ab194688b11b310f68e6b4514ba56997f49",
+    "write_failed": 0
+  }
+}

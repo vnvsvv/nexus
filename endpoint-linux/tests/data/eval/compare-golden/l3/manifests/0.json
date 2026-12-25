@@ -1,0 +1,496 @@
+{
+  "scenario": "L3",
+  "endpoint_id": "linux-vm-01",
+  "start_utc": "2026-11-15T00:00:00.000Z",
+  "end_utc": "2026-11-15T00:00:07.000Z",
+  "steps": [
+    {
+      "kind": "process",
+      "pid": 900,
+      "binary": "/usr/bin/python3.11",
+      "observed_at_utc": "2026-11-15T00:00:00.100Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50001,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9100,
+      "start_utc": "2026-11-15T00:00:00.199Z",
+      "end_utc": "2026-11-15T00:00:00.201Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50002,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9101,
+      "start_utc": "2026-11-15T00:00:00.399Z",
+      "end_utc": "2026-11-15T00:00:00.401Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50003,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9102,
+      "start_utc": "2026-11-15T00:00:00.599Z",
+      "end_utc": "2026-11-15T00:00:00.601Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50004,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9103,
+      "start_utc": "2026-11-15T00:00:00.799Z",
+      "end_utc": "2026-11-15T00:00:00.801Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50005,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9104,
+      "start_utc": "2026-11-15T00:00:00.999Z",
+      "end_utc": "2026-11-15T00:00:01.001Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50006,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9105,
+      "start_utc": "2026-11-15T00:00:01.199Z",
+      "end_utc": "2026-11-15T00:00:01.201Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50007,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9106,
+      "start_utc": "2026-11-15T00:00:01.399Z",
+      "end_utc": "2026-11-15T00:00:01.401Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50008,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9107,
+      "start_utc": "2026-11-15T00:00:01.599Z",
+      "end_utc": "2026-11-15T00:00:01.601Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50009,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9108,
+      "start_utc": "2026-11-15T00:00:01.799Z",
+      "end_utc": "2026-11-15T00:00:01.801Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50010,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9109,
+      "start_utc": "2026-11-15T00:00:01.999Z",
+      "end_utc": "2026-11-15T00:00:02.001Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50011,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9110,
+      "start_utc": "2026-11-15T00:00:02.199Z",
+      "end_utc": "2026-11-15T00:00:02.201Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50012,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9111,
+      "start_utc": "2026-11-15T00:00:02.399Z",
+      "end_utc": "2026-11-15T00:00:02.401Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50013,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9112,
+      "start_utc": "2026-11-15T00:00:02.599Z",
+      "end_utc": "2026-11-15T00:00:02.601Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50014,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9113,
+      "start_utc": "2026-11-15T00:00:02.799Z",
+      "end_utc": "2026-11-15T00:00:02.801Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50015,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9114,
+      "start_utc": "2026-11-15T00:00:02.999Z",
+      "end_utc": "2026-11-15T00:00:03.001Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50016,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9115,
+      "start_utc": "2026-11-15T00:00:03.199Z",
+      "end_utc": "2026-11-15T00:00:03.201Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50017,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9116,
+      "start_utc": "2026-11-15T00:00:03.399Z",
+      "end_utc": "2026-11-15T00:00:03.401Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50018,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9117,
+      "start_utc": "2026-11-15T00:00:03.599Z",
+      "end_utc": "2026-11-15T00:00:03.601Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50019,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9118,
+      "start_utc": "2026-11-15T00:00:03.799Z",
+      "end_utc": "2026-11-15T00:00:03.801Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50020,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9119,
+      "start_utc": "2026-11-15T00:00:03.999Z",
+      "end_utc": "2026-11-15T00:00:04.001Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50021,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9120,
+      "start_utc": "2026-11-15T00:00:04.199Z",
+      "end_utc": "2026-11-15T00:00:04.201Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50022,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9121,
+      "start_utc": "2026-11-15T00:00:04.399Z",
+      "end_utc": "2026-11-15T00:00:04.401Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50023,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9122,
+      "start_utc": "2026-11-15T00:00:04.599Z",
+      "end_utc": "2026-11-15T00:00:04.601Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50024,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9123,
+      "start_utc": "2026-11-15T00:00:04.799Z",
+      "end_utc": "2026-11-15T00:00:04.801Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50025,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9124,
+      "start_utc": "2026-11-15T00:00:04.999Z",
+      "end_utc": "2026-11-15T00:00:05.001Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50026,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9125,
+      "start_utc": "2026-11-15T00:00:05.199Z",
+      "end_utc": "2026-11-15T00:00:05.201Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50027,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9126,
+      "start_utc": "2026-11-15T00:00:05.399Z",
+      "end_utc": "2026-11-15T00:00:05.401Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50028,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9127,
+      "start_utc": "2026-11-15T00:00:05.599Z",
+      "end_utc": "2026-11-15T00:00:05.601Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50029,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9128,
+      "start_utc": "2026-11-15T00:00:05.799Z",
+      "end_utc": "2026-11-15T00:00:05.801Z"
+    },
+    {
+      "kind": "connection",
+      "pid": 900,
+      "protocol": "TCP",
+      "direction": "outbound",
+      "src_ip": "192.168.10.10",
+      "src_port": 50030,
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9129,
+      "start_utc": "2026-11-15T00:00:05.999Z",
+      "end_utc": "2026-11-15T00:00:06.001Z"
+    }
+  ],
+  "planned_targets": [
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9100
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9101
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9102
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9103
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9104
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9105
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9106
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9107
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9108
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9109
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9110
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9111
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9112
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9113
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9114
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9115
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9116
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9117
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9118
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9119
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9120
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9121
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9122
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9123
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9124
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9125
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9126
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9127
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9128
+    },
+    {
+      "dst_ip": "192.168.20.10",
+      "dst_port": 9129
+    }
+  ]
+}

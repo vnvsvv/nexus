@@ -1,0 +1,1316 @@
+[
+  {
+    "confidence": "high",
+    "connections": [
+      {
+        "connection_id": "conn-bdff726bf7ac8b07eb76",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9001,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000003"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:01.200Z",
+        "process_instance_id": "linux-vm-01:p1",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 50001
+      },
+      {
+        "connection_id": "conn-d8b6a6be228b48ccb916",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9002,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000b"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:30.200Z",
+        "process_instance_id": "linux-vm-01:p2",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 50002
+      }
+    ],
+    "detected_at_utc": "2026-11-15T10:00:01.200Z",
+    "endpoint_id": "linux-vm-01",
+    "evidence": [
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/bash",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000001",
+          "event_type": "process_start",
+          "os": "linux",
+          "pid": 500,
+          "process_instance_id": "linux-vm-01:sh",
+          "process_start_time_utc": "2026-11-15T10:00:00.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:00.000Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000001",
+        "role": "context"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/lab/bin/beacon-a",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000002",
+          "event_type": "process_start",
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 901,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:p1",
+          "process_start_time_utc": "2026-11-15T10:00:01.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:01.000Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000002",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/lab/bin/beacon-a",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000003",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9001,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 50001
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 901,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:p1",
+          "process_start_time_utc": "2026-11-15T10:00:01.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:01.200Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000003",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/lab/bin/beacon-b",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-00000000000a",
+          "event_type": "process_start",
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 902,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:p2",
+          "process_start_time_utc": "2026-11-15T10:00:30.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:30.000Z"
+        },
+        "event_id": "linux-vm-01:evt-00000000000a",
+        "role": "context"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/lab/bin/beacon-b",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-00000000000b",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9002,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 50002
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 902,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:p2",
+          "process_start_time_utc": "2026-11-15T10:00:30.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:30.200Z"
+        },
+        "event_id": "linux-vm-01:evt-00000000000b",
+        "role": "context"
+      }
+    ],
+    "gaps": [
+      {
+        "code": "PARENT_NOT_OBSERVED",
+        "message": "the ancestry of the root linux-vm-01:sh is unknown: the process graph links no parent identity to it (reported parent PID: none), which does not show whether it has a parent",
+        "related": [
+          "linux-vm-01:sh"
+        ]
+      }
+    ],
+    "incident_id": "linux-vm-01:INC-20261115T100001-p001",
+    "incident_version": 1,
+    "local_response": {
+      "action": "terminate_process",
+      "detail": "rule NX-LIN-003 requests terminate_process; not submitted: A4a has no response gate (A6), nothing was executed or evaluated",
+      "status": "not_requested",
+      "target_process_instance_id": "linux-vm-01:p1"
+    },
+    "os": "linux",
+    "process_nodes": [
+      {
+        "binary": "/usr/bin/bash",
+        "pid": 500,
+        "placeholder": false,
+        "process_instance_id": "linux-vm-01:sh",
+        "role": "root",
+        "start_time_utc": "2026-11-15T10:00:00.000Z"
+      },
+      {
+        "binary": "/lab/bin/beacon-a",
+        "parent_process_instance_id": "linux-vm-01:sh",
+        "pid": 901,
+        "placeholder": false,
+        "process_instance_id": "linux-vm-01:p1",
+        "role": "matched",
+        "start_time_utc": "2026-11-15T10:00:01.000Z"
+      },
+      {
+        "binary": "/lab/bin/beacon-b",
+        "parent_process_instance_id": "linux-vm-01:sh",
+        "pid": 902,
+        "placeholder": false,
+        "process_instance_id": "linux-vm-01:p2",
+        "role": "context",
+        "start_time_utc": "2026-11-15T10:00:30.000Z"
+      }
+    ],
+    "related_incident_ids": [],
+    "relationships": [
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000002"
+        ],
+        "from": "linux-vm-01:sh",
+        "to": "linux-vm-01:p1",
+        "type": "PARENT_OF"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000a"
+        ],
+        "from": "linux-vm-01:sh",
+        "to": "linux-vm-01:p2",
+        "type": "PARENT_OF"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000003"
+        ],
+        "from": "linux-vm-01:p1",
+        "to": "net:192.168.20.10:9001/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000b"
+        ],
+        "from": "linux-vm-01:p2",
+        "to": "net:192.168.20.10:9002/TCP",
+        "type": "CONNECTED_TO"
+      }
+    ],
+    "root_process_instance_id": "linux-vm-01:sh",
+    "rule_matches": [
+      {
+        "bindings": {
+          "bin": "linux-vm-01:evt-000000000002",
+          "net": "linux-vm-01:evt-000000000003"
+        },
+        "matched_at_utc": "2026-11-15T10:00:01.200Z",
+        "rule_id": "NX-LIN-003",
+        "rule_version": "1.0"
+      }
+    ],
+    "schema_version": "1.0",
+    "severity": "high",
+    "status": "open",
+    "technique_ids": [
+      "T1204.002",
+      "T1071"
+    ],
+    "title": "Lab test binary executes and connects outbound (automatic response demo)",
+    "updated_at_utc": "2026-11-15T10:00:30.200Z"
+  },
+  {
+    "confidence": "high",
+    "connections": [
+      {
+        "connection_id": "conn-bdff726bf7ac8b07eb76",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9001,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000003"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:01.200Z",
+        "process_instance_id": "linux-vm-01:p1",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 50001
+      },
+      {
+        "connection_id": "conn-d8b6a6be228b48ccb916",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9002,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000b"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:30.200Z",
+        "process_instance_id": "linux-vm-01:p2",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 50002
+      },
+      {
+        "connection_id": "conn-0425fde5ad1678614b9e",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9100,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000d"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:40.100Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52000
+      },
+      {
+        "connection_id": "conn-02939b1ee038294e303f",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9101,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000e"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:40.200Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52001
+      },
+      {
+        "connection_id": "conn-bd7e016d58796aa17735",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9102,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000f"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:40.300Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52002
+      },
+      {
+        "connection_id": "conn-2d7e814b738111338709",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9103,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000010"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:40.400Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52003
+      },
+      {
+        "connection_id": "conn-63825c7d393292b0255c",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9104,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000011"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:40.500Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52004
+      },
+      {
+        "connection_id": "conn-e40d6037f562374bc1a3",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9105,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000012"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:40.600Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52005
+      },
+      {
+        "connection_id": "conn-ce79bed32962d18b2e64",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9106,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000013"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:40.700Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52006
+      },
+      {
+        "connection_id": "conn-a6d9acc256e8d8482c1d",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9107,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000014"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:40.800Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52007
+      },
+      {
+        "connection_id": "conn-4915a8b354f9273fc206",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9108,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000015"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:40.900Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52008
+      },
+      {
+        "connection_id": "conn-1e3e7d9077c2973c09f9",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9109,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000016"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:41.000Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52009
+      },
+      {
+        "connection_id": "conn-40853b1a0a7e7bf3d130",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9110,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000017"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:41.100Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52010
+      },
+      {
+        "connection_id": "conn-e2c26a8a5ea71bad7734",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9111,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000018"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:41.200Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52011
+      },
+      {
+        "connection_id": "conn-d64a7e8dceabebe4e44a",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9112,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000019"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:41.300Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52012
+      },
+      {
+        "connection_id": "conn-609c039b390929a6b616",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9113,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000001a"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:41.400Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52013
+      },
+      {
+        "connection_id": "conn-fcf3b27434b271b539b7",
+        "direction": "outbound",
+        "dst_ip": "192.168.20.10",
+        "dst_port": 9114,
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000001b"
+        ],
+        "first_seen_utc": "2026-11-15T10:00:41.500Z",
+        "process_instance_id": "linux-vm-01:scan0",
+        "protocol": "TCP",
+        "src_ip": "192.168.10.10",
+        "src_port": 52014
+      }
+    ],
+    "detected_at_utc": "2026-11-15T10:00:01.200Z",
+    "endpoint_id": "linux-vm-01",
+    "evidence": [
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/bash",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000001",
+          "event_type": "process_start",
+          "os": "linux",
+          "pid": 500,
+          "process_instance_id": "linux-vm-01:sh",
+          "process_start_time_utc": "2026-11-15T10:00:00.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:00.000Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000001",
+        "role": "context"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/lab/bin/beacon-a",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000002",
+          "event_type": "process_start",
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 901,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:p1",
+          "process_start_time_utc": "2026-11-15T10:00:01.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:01.000Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000002",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/lab/bin/beacon-a",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000003",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9001,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 50001
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 901,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:p1",
+          "process_start_time_utc": "2026-11-15T10:00:01.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:01.200Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000003",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/lab/bin/beacon-b",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-00000000000a",
+          "event_type": "process_start",
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 902,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:p2",
+          "process_start_time_utc": "2026-11-15T10:00:30.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:30.000Z"
+        },
+        "event_id": "linux-vm-01:evt-00000000000a",
+        "role": "context"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/lab/bin/beacon-b",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-00000000000b",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9002,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 50002
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 902,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:p2",
+          "process_start_time_utc": "2026-11-15T10:00:30.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:30.200Z"
+        },
+        "event_id": "linux-vm-01:evt-00000000000b",
+        "role": "context"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-00000000000c",
+          "event_type": "process_start",
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:40.000Z"
+        },
+        "event_id": "linux-vm-01:evt-00000000000c",
+        "role": "context"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-00000000000d",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9100,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52000
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:40.100Z"
+        },
+        "event_id": "linux-vm-01:evt-00000000000d",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-00000000000e",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9101,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52001
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:40.200Z"
+        },
+        "event_id": "linux-vm-01:evt-00000000000e",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-00000000000f",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9102,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52002
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:40.300Z"
+        },
+        "event_id": "linux-vm-01:evt-00000000000f",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000010",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9103,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52003
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:40.400Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000010",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000011",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9104,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52004
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:40.500Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000011",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000012",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9105,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52005
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:40.600Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000012",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000013",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9106,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52006
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:40.700Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000013",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000014",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9107,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52007
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:40.800Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000014",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000015",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9108,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52008
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:40.900Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000015",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000016",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9109,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52009
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:41.000Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000016",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000017",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9110,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52010
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:41.100Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000017",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000018",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9111,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52011
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:41.200Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000018",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-000000000019",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9112,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52012
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:41.300Z"
+        },
+        "event_id": "linux-vm-01:evt-000000000019",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-00000000001a",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9113,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52013
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:41.400Z"
+        },
+        "event_id": "linux-vm-01:evt-00000000001a",
+        "role": "matched"
+      },
+      {
+        "event": {
+          "attributes": {},
+          "binary": "/usr/bin/python3.11",
+          "endpoint_id": "linux-vm-01",
+          "event_id": "linux-vm-01:evt-00000000001b",
+          "event_type": "network_connect",
+          "network": {
+            "direction": "outbound",
+            "dst_ip": "192.168.20.10",
+            "dst_port": 9114,
+            "protocol": "TCP",
+            "src_ip": "192.168.10.10",
+            "src_port": 52014
+          },
+          "os": "linux",
+          "parent_process_instance_id": "linux-vm-01:sh",
+          "pid": 950,
+          "ppid": 500,
+          "process_instance_id": "linux-vm-01:scan0",
+          "process_start_time_utc": "2026-11-15T10:00:40.000Z",
+          "schema_version": "1.0",
+          "timestamp_utc": "2026-11-15T10:00:41.500Z"
+        },
+        "event_id": "linux-vm-01:evt-00000000001b",
+        "role": "matched"
+      }
+    ],
+    "gaps": [
+      {
+        "code": "PARENT_NOT_OBSERVED",
+        "message": "the ancestry of the root linux-vm-01:sh is unknown: the process graph links no parent identity to it (reported parent PID: none), which does not show whether it has a parent",
+        "related": [
+          "linux-vm-01:sh"
+        ]
+      }
+    ],
+    "incident_id": "linux-vm-01:INC-20261115T100001-p001",
+    "incident_version": 2,
+    "local_response": {
+      "action": "terminate_process",
+      "detail": "rule NX-LIN-003 requests terminate_process; not submitted: A4a has no response gate (A6), nothing was executed or evaluated",
+      "status": "not_requested",
+      "target_process_instance_id": "linux-vm-01:p1"
+    },
+    "os": "linux",
+    "process_nodes": [
+      {
+        "binary": "/usr/bin/bash",
+        "pid": 500,
+        "placeholder": false,
+        "process_instance_id": "linux-vm-01:sh",
+        "role": "root",
+        "start_time_utc": "2026-11-15T10:00:00.000Z"
+      },
+      {
+        "binary": "/lab/bin/beacon-a",
+        "parent_process_instance_id": "linux-vm-01:sh",
+        "pid": 901,
+        "placeholder": false,
+        "process_instance_id": "linux-vm-01:p1",
+        "role": "matched",
+        "start_time_utc": "2026-11-15T10:00:01.000Z"
+      },
+      {
+        "binary": "/usr/bin/python3.11",
+        "parent_process_instance_id": "linux-vm-01:sh",
+        "pid": 950,
+        "placeholder": false,
+        "process_instance_id": "linux-vm-01:scan0",
+        "role": "matched",
+        "start_time_utc": "2026-11-15T10:00:40.000Z"
+      },
+      {
+        "binary": "/lab/bin/beacon-b",
+        "parent_process_instance_id": "linux-vm-01:sh",
+        "pid": 902,
+        "placeholder": false,
+        "process_instance_id": "linux-vm-01:p2",
+        "role": "context",
+        "start_time_utc": "2026-11-15T10:00:30.000Z"
+      }
+    ],
+    "related_incident_ids": [],
+    "relationships": [
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000002"
+        ],
+        "from": "linux-vm-01:sh",
+        "to": "linux-vm-01:p1",
+        "type": "PARENT_OF"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000c"
+        ],
+        "from": "linux-vm-01:sh",
+        "to": "linux-vm-01:scan0",
+        "type": "PARENT_OF"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000a"
+        ],
+        "from": "linux-vm-01:sh",
+        "to": "linux-vm-01:p2",
+        "type": "PARENT_OF"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000003"
+        ],
+        "from": "linux-vm-01:p1",
+        "to": "net:192.168.20.10:9001/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000b"
+        ],
+        "from": "linux-vm-01:p2",
+        "to": "net:192.168.20.10:9002/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000d"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9100/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000e"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9101/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000000f"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9102/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000010"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9103/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000011"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9104/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000012"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9105/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000013"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9106/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000014"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9107/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000015"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9108/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000016"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9109/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000017"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9110/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000018"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9111/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-000000000019"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9112/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000001a"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9113/TCP",
+        "type": "CONNECTED_TO"
+      },
+      {
+        "basis": "observed",
+        "evidence_event_ids": [
+          "linux-vm-01:evt-00000000001b"
+        ],
+        "from": "linux-vm-01:scan0",
+        "to": "net:192.168.20.10:9114/TCP",
+        "type": "CONNECTED_TO"
+      }
+    ],
+    "root_process_instance_id": "linux-vm-01:sh",
+    "rule_matches": [
+      {
+        "bindings": {
+          "bin": "linux-vm-01:evt-000000000002",
+          "net": "linux-vm-01:evt-000000000003"
+        },
+        "matched_at_utc": "2026-11-15T10:00:01.200Z",
+        "rule_id": "NX-LIN-003",
+        "rule_version": "1.0"
+      },
+      {
+        "bindings": {
+          "hit_001": "linux-vm-01:evt-00000000000d",
+          "hit_002": "linux-vm-01:evt-00000000000e",
+          "hit_003": "linux-vm-01:evt-00000000000f",
+          "hit_004": "linux-vm-01:evt-000000000010",
+          "hit_005": "linux-vm-01:evt-000000000011",
+          "hit_006": "linux-vm-01:evt-000000000012",
+          "hit_007": "linux-vm-01:evt-000000000013",
+          "hit_008": "linux-vm-01:evt-000000000014",
+          "hit_009": "linux-vm-01:evt-000000000015",
+          "hit_010": "linux-vm-01:evt-000000000016",
+          "hit_011": "linux-vm-01:evt-000000000017",
+          "hit_012": "linux-vm-01:evt-000000000018",
+          "hit_013": "linux-vm-01:evt-000000000019",
+          "hit_014": "linux-vm-01:evt-00000000001a",
+          "hit_015": "linux-vm-01:evt-00000000001b"
+        },
+        "matched_at_utc": "2026-11-15T10:00:41.500Z",
+        "rule_id": "NX-LIN-002",
+        "rule_version": "1.0"
+      }
+    ],
+    "schema_version": "1.0",
+    "severity": "high",
+    "status": "closed",
+    "technique_ids": [
+      "T1204.002",
+      "T1071",
+      "T1046"
+    ],
+    "title": "Lab test binary executes and connects outbound (automatic response demo)",
+    "updated_at_utc": "2026-11-15T10:10:00.000Z"
+  }
+]

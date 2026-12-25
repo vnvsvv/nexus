@@ -1,0 +1,188 @@
+{
+  "detection_rates": {
+    "per_scenario": {
+      "L2": {
+        "context_only_runs": 0,
+        "detected_runs": 1,
+        "detection_rate_context_only_counted_as_not_detected": {
+          "denominator": 1,
+          "label": "recommended official (pending team confirmation)",
+          "numerator": 1,
+          "value": 1.0
+        },
+        "detection_rate_context_only_excluded": {
+          "denominator": 1,
+          "label": "informational",
+          "numerator": 1,
+          "value": 1.0
+        },
+        "possible_context_repeat_runs": 0,
+        "status_counts": {
+          "EVALUATED": 1
+        },
+        "supplied_runs": 1
+      }
+    },
+    "session": {
+      "context_only_runs": 0,
+      "detected_runs": 1,
+      "detection_rate_context_only_counted_as_not_detected": {
+        "denominator": 1,
+        "label": "recommended official (pending team confirmation)",
+        "numerator": 1,
+        "value": 1.0
+      },
+      "detection_rate_context_only_excluded": {
+        "denominator": 1,
+        "label": "informational",
+        "numerator": 1,
+        "value": 1.0
+      },
+      "possible_context_repeat_runs": 0,
+      "status_counts": {
+        "EVALUATED": 1
+      },
+      "supplied_runs": 1
+    }
+  },
+  "incident_input": {
+    "name": "incidents.json",
+    "sha256": "11e54d238014e57ca8f9dcb5cd54a86bdd4845fc26d02f518fec26e07a018b65"
+  },
+  "limitations": [
+    "Manifest observations cover scenario activity. Unrecorded activity outside those observations remains unverifiable.",
+    "Connection fields must come from socket observations. The planned target and incident telemetry cannot fill gaps in ground truth.",
+    "A missing incident association leaves detection status unknown.",
+    "The report evaluates endpoint reconstruction and evidence integrity per run. Repeated lab measurements and summary statistics require genuine runs."
+  ],
+  "other_incident_audits": [],
+  "provenance": {
+    "acquisition_verified": false,
+    "caller_declared": "synthetic"
+  },
+  "report_format_version": "3.0",
+  "runs": [
+    {
+      "ambiguous_processes": [],
+      "association": "ASSOCIATED",
+      "diagnostics": [],
+      "duplicate_relationship_indices": [],
+      "edge_precision": {
+        "denominator": 1,
+        "incorrect": 0,
+        "lower_bound": null,
+        "numerator": 1,
+        "reason": "All reported edges of the evaluated types were independently classified.",
+        "unverifiable": 0,
+        "value": 1.0
+      },
+      "end_utc": "2026-11-15T00:00:07.000Z",
+      "endpoint_id": "linux-vm-01",
+      "evidence_integrity": {
+        "findings": [],
+        "full_rule_match_verification": "UNVERIFIED",
+        "passed_relationship_indices": [
+          0
+        ],
+        "published_rule_witnesses": [
+          {
+            "detail": "Published witnesses meet the declared rule conditions.",
+            "rule_id": "NX-LIN-003",
+            "rule_match_index": 0,
+            "rule_version": "1.0",
+            "status": "VERIFIED"
+          }
+        ],
+        "relationships_audited": 1,
+        "relationships_with_valid_references": 1,
+        "replayed_evidence_ids": [],
+        "status": "PASS"
+      },
+      "expected_edge_coverage": {
+        "denominator": 1,
+        "numerator": 1,
+        "value": 1.0
+      },
+      "expected_process_steps": [
+        0
+      ],
+      "incident": {
+        "incident_id": "linux-vm-01:INC-m8",
+        "input_indices": [
+          0
+        ],
+        "version": 1
+      },
+      "incident_candidates": [
+        {
+          "candidate_manifests": [
+            "0.json"
+          ],
+          "incident_id": "linux-vm-01:INC-m8",
+          "input_indices": [
+            0
+          ],
+          "version": 1
+        }
+      ],
+      "manifest": {
+        "name": "0.json",
+        "sha256": "2525a19fbd96eeb947f18d5786bc740e34faabb2bb02c46cc7f645ee5cef13a1"
+      },
+      "manifest_network": {
+        "attempt_outcomes": {},
+        "planned_targets": 1,
+        "socket_observations": 1
+      },
+      "manifest_observation_gaps": [],
+      "missing_processes": [],
+      "process_recall": {
+        "denominator": 1,
+        "numerator": 1,
+        "value": 1.0
+      },
+      "processes": [
+        {
+          "binary": "/lab/bin/beacon-sim",
+          "candidate_process_instance_ids": [
+            "linux-vm-01:m8"
+          ],
+          "classification": "VERIFIED",
+          "manifest_step": 0,
+          "pid": 900,
+          "process_instance_id": "linux-vm-01:m8",
+          "reason": "Unique PID and exact executable with compatible positive timing."
+        }
+      ],
+      "relationships": [
+        {
+          "basis": "observed",
+          "classification": "VERIFIED_CORRECT",
+          "evidence_event_ids": [
+            "linux-vm-01:evt-000000000001"
+          ],
+          "from": "linux-vm-01:m8",
+          "manifest_steps": [
+            1
+          ],
+          "reason": "The independent process, socket window, full tuple and direction agree.",
+          "relationship_index": 0,
+          "to": "net:192.168.20.10:9000/TCP",
+          "type": "CONNECTED_TO"
+        }
+      ],
+      "root": {
+        "classification": "UNVERIFIABLE",
+        "reason": "The independent manifest does not establish an expected incident root.",
+        "reported_process_instance_id": "linux-vm-01:m8"
+      },
+      "scenario": "L2",
+      "start_utc": "2026-11-15T00:00:00.000Z",
+      "status": "EVALUATED",
+      "unverifiable_processes": [],
+      "unverified_expected_relationships": [],
+      "verified_correct_with_passing_edge_audit": 1
+    }
+  ],
+  "status": "COMPLETED"
+}
