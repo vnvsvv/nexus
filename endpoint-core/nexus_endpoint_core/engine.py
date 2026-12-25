@@ -1250,7 +1250,8 @@ class RuleEngine:
                 return self._skip("future", "events_ignored_future",
                                   f"{event.event_id} is stamped {event.timestamp_utc}, beyond the allowed clock skew")
         # No rule for this (os, event type) is checked first: such an event can never cost a detection, so it is
-        # activity, even when its process was never seen (the exit of a process started before the capture).
+        # activity, even when its process was never seen: the exit of a process whose start the sensor did not report
+        # (started before the capture, or a child forked without exec, for which Tetragon reports an exit but no start).
         if not self.index_for(event.os, event.event_type):
             return self._skip("no_rules", "events_ignored_no_rules", "", warn=False)
         if graph.get(event.process_instance_id) is None:

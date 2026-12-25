@@ -390,8 +390,8 @@ def test_an_event_that_was_not_applied_to_the_graph_is_reported(shipped, caplog)
 
 
 def test_an_unseen_process_event_that_no_rule_listens_to_is_activity_not_loss(shipped, caplog):
-    # The exit of a process started before the capture: A1 ignores it, and no shipped rule uses process_exit, so it
-    # can never cost a detection. It counts as no_rules (activity), not not_in_graph (loss); the same for dns_query.
+    # The exit of a process whose start was never reported (started before the capture, or forked without exec):
+    # A1 ignores it, and no shipped rule uses process_exit, so it can never cost a detection. It counts as no_rules (activity), not not_in_graph (loss); the same for dns_query.
     listened = {step.event_type for rule in shipped.rules for step in rule.steps}
     listened |= {rule.threshold.event_type for rule in shipped.rules if rule.threshold is not None}
     assert "process_exit" not in listened and "dns_query" not in listened
