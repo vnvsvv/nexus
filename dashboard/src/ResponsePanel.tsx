@@ -4,6 +4,8 @@ import {sendDryRun} from "./api";
 import type {components} from "./schema";
 import type {Session} from "./session";
 import "./response.css";
+import {historyStatus} from "./operations";
+export {historyStatus} from "./operations";
 
 type Command = components["schemas"]["response_command.schema"];
 type View = components["schemas"]["server_incident_view.schema"];
@@ -61,12 +63,9 @@ export function Actions({view, session, choose}: Props & {choose: (cmd: Command)
   </>;
 }
 
-export function historyStatus({command, result}: View["server"]["response_history"][number]) {
-  if (result) return result.status;
-  return command.status === "delivered" ? "delivered, no result" : command.status;
-}
-
-export function ResponsePanel({view, session}: Props) {
+export function DryRunReview({session, children}: {
+  session: Session | null; children: (choose: (cmd: Command) => void) => React.ReactNode;
+}) {
   const {revalidate} = useRevalidator();
   const dialog = useRef<HTMLDialogElement>(null);
   const [preview, setPreview] = useState<Command>();
@@ -93,22 +92,31 @@ export function ResponsePanel({view, session}: Props) {
     }
   }
 
-  return <section className="responses">
-    <h2>Response</h2>
-    <Actions view={view} session={session} choose={setPreview}/>
+  return <>
+    {children(setPreview)}
     {session?.role === "responder" && <dialog ref={dialog} aria-labelledby="preview-title"
       onClose={() => setPreview(undefined)} onCancel={e => {if (busy) e.preventDefault();}}>
       <h2 id="preview-title">Review dry run</h2>
       {preview?.action.startsWith("block_") &&
-        <p>Both block actions target the destination for every source. This is a simulation.</p>}
+        <p>The gateway targets this destination for all sources. This dry run will not change traffic.</p>}
       <pre>{JSON.stringify(preview, null, 2)}</pre>
       <button autoFocus disabled={busy} onClick={() => dialog.current?.close()}>Cancel</button>
       <button disabled={busy} onClick={confirm}>{busy ? "Sending…" : "Confirm dry run"}</button>
     </dialog>}
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert">{error} <button onClick={()=>setError("")}>Dismiss</button></p>}
     {receipt && <p role={receipt.dry_run ? "status" : "alert"}>
-      Gateway receipt · {receipt.command_id} · {receipt.dry_run ? "Dry run" : "Warning: live command"} · {receipt.status}
+      {import.meta.env.MODE === "demo" ? "Simulated receipt" : "Gateway receipt"} · {receipt.command_id} · {receipt.dry_run ? "Dry run" : "Warning: live command"} · {receipt.status}
+      {" "}<button onClick={()=>setReceipt(undefined)}>Dismiss</button>
     </p>}
+  </>;
+}
+
+export function ResponsePanel({view, session}: Props) {
+  return <section className="responses">
+    <h2>Response</h2>
+    <DryRunReview session={session}>{choose =>
+      <Actions view={view} session={session} choose={choose}/>
+    }</DryRunReview>
     <h3>History</h3>
     {!view.server.response_history.length && <p>No commands recorded.</p>}
     {view.server.response_history.map(({command, result}) => <details key={command.command_id}>

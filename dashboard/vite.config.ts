@@ -10,7 +10,7 @@ export default defineConfig(({command, isPreview}) => {
   }
 
   const mockProxy = fixture ? {
-    "^/api/v1/incidents(?:/[^/?]+(?:/correlations/[^/?]+/pin)?)?(?:[?].*)?$": {
+    "^/api/v1/(?:incidents(?:/[^/?]+(?:/correlations/[^/?]+/pin)?)?|network/alerts|response/commands)(?:[?].*)?$": {
       target: "http://127.0.0.1:8000",
       configure(proxy: import("vite").ProxyServer) {
         proxy.on("proxyReq", (request, incoming) => {
