@@ -380,8 +380,8 @@ one that applies decides the disposition. Each has its own `EngineStats` counter
 | `bad_identity` | `process_instance_id` is not prefixed with the event's `endpoint_id` | `events_rejected_bad_identity` |
 | `foreign` | another endpoint or OS | `events_rejected_foreign` |
 | `future` | live mode only: too far ahead of the clock | `events_ignored_future` |
-| `not_in_graph` | its process is not in the graph (`apply` skipped, node removed, or the exit of a process never seen) | `events_ignored_not_in_graph` |
-| `no_rules` | no enabled rule listens to this OS and event type | `events_ignored_no_rules` |
+| `no_rules` | no enabled rule listens to this OS and event type, whether or not its process is in the graph | `events_ignored_no_rules` |
+| `not_in_graph` | a rule listens to this event type, but its process is not in the graph (`apply` skipped, node removed, or a process never seen) | `events_ignored_not_in_graph` |
 | `duplicate` | the event id is already remembered | `events_ignored_duplicate` |
 | `evaluated` | passed every check ("accepted"), with or without a match | `events_evaluated` |
 

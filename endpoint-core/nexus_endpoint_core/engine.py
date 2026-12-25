@@ -1212,7 +1212,7 @@ class RuleEngine:
         """Run one event, already applied to ``graph``, through the safeguards and then the single and sequence rules.
 
         ``disposition`` reports what happened to the event. Checks, in order: identity and endpoint isolation, future
-        timestamp (live mode), presence of its process in the graph, whether any enabled rule listens to it,
+        timestamp (live mode), whether any enabled rule listens to it, presence of its process in the graph,
         duplicate id (best effort, see the module docstring). An accepted event is evaluated against every enabled
         ``single``, ``sequence`` and ``threshold`` rule of its OS and event type; results are in rule-id order. Each
         qualifying detection is either a new ``EngineMatch`` or, while its suppression entry has not expired at the
@@ -1249,12 +1249,15 @@ class RuleEngine:
             if _to_ms(parse_utc(event.timestamp_utc)) > now_ms + self.limits.max_future_skew_seconds * 1000:
                 return self._skip("future", "events_ignored_future",
                                   f"{event.event_id} is stamped {event.timestamp_utc}, beyond the allowed clock skew")
+        # No rule for this (os, event type) is checked first: such an event can never cost a detection, so it is
+        # activity, even when its process was never seen: the exit of a process whose start the sensor did not report
+        # (started before the capture, or a child forked without exec, for which Tetragon reports an exit but no start).
+        if not self.index_for(event.os, event.event_type):
+            return self._skip("no_rules", "events_ignored_no_rules", "", warn=False)
         if graph.get(event.process_instance_id) is None:
             return self._skip("not_in_graph", "events_ignored_not_in_graph",
                               f"{event.event_id}: its process is not in the graph (was graph.apply called first?)",
                               warn=event.event_type != "process_exit")
-        if not self.index_for(event.os, event.event_type):
-            return self._skip("no_rules", "events_ignored_no_rules", "", warn=False)
         if event.event_id in self._seen:
             return self._skip("duplicate", "events_ignored_duplicate", "", warn=False)
 
