@@ -20,7 +20,7 @@ from pydantic import (
     model_validator,
 )
 
-from nexus_contracts import Incident, validate_against_schema
+from nexus_contracts import Incident, ServerIncidentView, validate_against_schema
 from nexus_contracts.models import Direction, Proto
 
 Pid = Annotated[int, Field(gt=0)]
@@ -287,25 +287,31 @@ def validate_incident_times(incident: Incident, label: str) -> None:
                 ) from None
 
 
+def check_incident(row: object, invalid: str) -> Incident:
+    """One canonical Incident: shared schema, strict model and date-times."""
+    if not isinstance(row, dict):
+        raise InputError(f"{invalid}, expected a canonical Incident object")
+    errors = validate_against_schema("incident", row)
+    if errors:
+        location = errors[0].split(": ", 1)[0]
+        raise InputError(f"{invalid}, canonical schema check failed at {location}")
+    try:
+        incident = Incident.model_validate(row, strict=True)
+    except ValidationError as exc:
+        raise InputError(
+            f"{invalid}, canonical model check failed at {first_error_location(exc)}"
+        ) from None
+    validate_incident_times(incident, invalid)
+    return incident
+
+
 def load_incidents(path: Path) -> tuple[dict[str, str], dict[str, list[Version]]]:
     raw, source = read_json(path)
     rows = raw if isinstance(raw, list) else [raw]
     groups: dict[str, dict[int, Version]] = defaultdict(dict)
     for index, row in enumerate(rows):
         invalid = f"INVALID_INCIDENT: input index {index}"
-        if not isinstance(row, dict):
-            raise InputError(f"{invalid}, expected a canonical Incident object")
-        errors = validate_against_schema("incident", row)
-        if errors:
-            location = errors[0].split(": ", 1)[0]
-            raise InputError(f"{invalid}, canonical schema check failed at {location}")
-        try:
-            incident = Incident.model_validate(row, strict=True)
-        except ValidationError as exc:
-            raise InputError(
-                f"{invalid}, canonical model check failed at {first_error_location(exc)}"
-            ) from None
-        validate_incident_times(incident, invalid)
+        incident = check_incident(row, invalid)
         versions = groups[incident.incident_id]
         prior = versions.get(incident.incident_version)
         if prior is None:
@@ -322,18 +328,103 @@ def load_incidents(path: Path) -> tuple[dict[str, str], dict[str, list[Version]]
     }
 
 
-def manifest_paths(path: Path) -> list[Path]:
+def json_paths(path: Path, code: str, noun: str) -> list[Path]:
+    """One file, or the immediate *.json files of a directory sorted by name."""
     try:
         if path.is_dir():
             paths = sorted(
                 p for p in path.iterdir() if p.suffix == ".json" and p.is_file()
             )
             if not paths:
-                raise InputError("INVALID_MANIFEST: directory contains no JSON files")
+                raise InputError(f"{code}: directory contains no JSON files")
             return paths
     except OSError as exc:
-        raise InputIO(f"INPUT_IO: cannot list manifests ({exc.strerror})") from None
+        raise InputIO(f"INPUT_IO: cannot list {noun} ({exc.strerror})") from None
     return [path]
+
+
+def manifest_paths(path: Path) -> list[Path]:
+    return json_paths(path, "INVALID_MANIFEST", "manifests")
+
+
+@dataclass
+class View:
+    """One saved ServerIncidentView (GET /incidents/{id}) and where it came from."""
+
+    view: ServerIncidentView
+    file: str
+    index: int  # position in its file (0 for a file holding one object)
+    input_index: int  # position across all view files, in file order
+
+
+def load_views(paths: list[Path]) -> tuple[list[dict[str, object]], list[View]]:
+    """Validate saved views with the shared schema and model. One view per incident."""
+    sources: list[dict[str, object]] = []
+    views: list[View] = []
+    seen: dict[str, str] = {}
+    for path in paths:
+        raw, source = read_json(path)
+        rows = raw if isinstance(raw, list) else [raw]
+        sources.append({**source, "views": len(rows)})
+        for index, row in enumerate(rows):
+            where = f"{source['name']} index {index}"
+            invalid = f"INVALID_VIEW: {where}"
+            if not isinstance(row, dict):
+                raise InputError(f"{invalid}, expected a ServerIncidentView object")
+            check_incident(row.get("incident"), f"{invalid}, incident")
+            errors = validate_against_schema("server_incident_view", row)
+            if errors:
+                location = errors[0].split(": ", 1)[0]
+                raise InputError(f"{invalid}, view schema check failed at {location}")
+            try:
+                view = ServerIncidentView.model_validate(row, strict=True)
+            except ValidationError as exc:
+                raise InputError(
+                    f"{invalid}, view model check failed at {first_error_location(exc)}"
+                ) from None
+            validate_server_times(view, invalid)
+            ids = [c.connection_id for c in view.server.correlations]
+            if len(ids) != len(set(ids)):
+                raise InputError(f"{invalid}, two correlations for one connection_id")
+            key = view.incident.incident_id
+            if key in seen:
+                raise InputError(
+                    f"DUPLICATE_INCIDENT_VIEW: {seen[key]} and {where} hold the same"
+                    " incident; supply one view per incident"
+                )
+            seen[key] = where
+            views.append(View(view, source["name"], index, len(views)))
+    return sources, views
+
+
+def validate_server_times(view: ServerIncidentView, invalid: str) -> None:
+    server = view.server
+    values = [("server/received_at_utc", server.received_at_utc)]
+    values += [
+        (f"server/correlations/{i}/updated_utc", c.updated_utc)
+        for i, c in enumerate(server.correlations)
+    ]
+    for i, item in enumerate(server.network_evidence):
+        gateway = item.gateway_connection
+        values += [
+            (
+                f"server/network_evidence/{i}/gateway_connection/first_seen_utc",
+                gateway.first_seen_utc,
+            ),
+            (
+                f"server/network_evidence/{i}/gateway_connection/last_seen_utc",
+                gateway.last_seen_utc,
+            ),
+        ]
+    for location, value in values:
+        if value is None:
+            continue
+        try:
+            if not DATE_TIME.fullmatch(value):
+                raise ValueError
+            utc(value)
+        except ValueError:
+            raise InputError(f"{invalid}, invalid date-time at {location}") from None
 
 
 def validate_run(manifest: Manifest, source: dict[str, str]) -> Run:
