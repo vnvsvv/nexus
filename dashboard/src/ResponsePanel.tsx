@@ -112,7 +112,7 @@ export function DryRunReview({session, children}: {
 }
 
 export function ResponsePanel({view, session}: Props) {
-  return <section className="responses">
+  return <section className="responses" data-step="response">
     <h2>Response</h2>
     <DryRunReview session={session}>{choose =>
       <Actions view={view} session={session} choose={choose}/>
@@ -120,7 +120,7 @@ export function ResponsePanel({view, session}: Props) {
     <h3>History</h3>
     {!view.server.response_history.length && <p>No commands recorded.</p>}
     {view.server.response_history.map(({command, result}) => <details key={command.command_id}>
-      <summary>{command.action.replaceAll("_", " ")} · {command.dry_run ? "Dry run" : "Live"} · {historyStatus({command, result})} · {command.created_utc}</summary>
+      <summary>{command.action.replaceAll("_", " ")} · {command.dry_run ? "Dry run" : import.meta.env.MODE==="demo" ? "Live example" : "Live"} · {historyStatus({command, result})} · {command.created_utc}</summary>
       <p>{command.command_id} · {command.requested_by}</p>
       <pre>{JSON.stringify({params: command.params, result}, null, 2)}</pre>
     </details>)}
