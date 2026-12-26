@@ -1,5 +1,19 @@
 # NEXUS incident dashboard
 
+## Interactive dashboard demo
+
+After installing dependencies with `npm ci` in `dashboard/`, run `npm run demo` and open [Network alerts](http://127.0.0.1:5178/network). The loopback server uses the Linux L1 example with synthetic alerts, model outputs, incidents and command outcomes. It runs without the gateway proxy or credentials. All examples, including rows labelled Live, are simulations. Commands stay in memory until restart. Never use this data as lab evidence.
+
+1. Expand the first alert, inspect the raw score and threshold, and preview a destination block. Confirm a dry run and compare its ID with the newest entry under Response history. No traffic changes.
+2. Follow the linked incident. Inspect the graph and timeline, then export the full incident view as JSON. Keep real exports private because they contain endpoint evidence.
+3. Filter incidents by endpoint, severity, status and technique. Search for an absent value and clear the filters.
+
+## Data shown in the workspace
+
+Incident search covers up to five pages of 500 records. Network alerts and response history each show up to 500 recent records, the maximum available from those gateway routes. The page flags these limits. Filters act on loaded rows. Summary counts cover the loaded sample, and alert volume covers the 24 hourly UTC buckets ending with the newest timed alert. The ML score is a raw model output, not a calibrated probability.
+
+Only responders can request a dry run from a TCP or UDP IPv4 alert with a valid destination port. A destination block applies across all sources. The preview shows the exact request and the receipt shows the server's command ID and mode. History distinguishes delivery from execution and displays the result and timestamp when reported.
+
 ## Threat intelligence
 
 Open the Linux L1 incident in fixture mode. Check that the IP and port carry a synthetic lab label and that the hash verdict is unknown. Sources sharing an indicator stay separate under its value. Empty enrichment means no results were reported.
@@ -16,7 +30,7 @@ In a second PowerShell terminal, from dashboard/, run:
     npm ci
     npm run dev
 
-Open the printed loopback address and select the fixture incident. The browser requests the incident list and detail from the same origin. The Vite development proxy attaches the explicitly configured mock token to incident GET requests and pin POST requests to the local fixture API. Without the mock token the dashboard uses browser sessions. Use only the disposable mock credential here.
+Open the printed loopback address and select the fixture incident. The browser requests the incident list and detail from the same origin. The Vite development proxy attaches the explicitly configured mock token to incident, alert and response history GET requests and pin POST requests to the local fixture API. Without the mock token the dashboard uses browser sessions. Use only the disposable mock credential here.
 
 ## Live updates
 
@@ -41,4 +55,4 @@ Viewers and the fixture UI see history only. With a test responder, open a proce
 
 ## Checks
 
-Run `npm run gen:types` after contract changes. `npm run typecheck` runs strict TypeScript checks, `npm test` checks session request behavior, and `npm run build` builds the production assets.
+Run `npm run gen:types` after contract changes. `npm run typecheck` runs strict TypeScript checks, `npm test` checks sessions, events, responses, enrichment, navigation data, filters and exports, and `npm run build` builds the production assets.
