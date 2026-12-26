@@ -8,6 +8,14 @@ After installing dependencies with `npm ci` in `dashboard/`, run `npm run demo` 
 2. Follow the linked incident. Inspect the graph and timeline, then export the full incident view as JSON. Keep real exports private because they contain endpoint evidence.
 3. Filter incidents by endpoint, severity, status and technique. Search for an absent value and clear the filters.
 
+## Endpoint monitoring and guided review
+
+Open `/endpoints` (production `/ui/endpoints`). Gateway totals use the mock server's numeric keys from `GET /stats`. Model version and server time come from `GET /health`. The inventory reads `GET /endpoints`. Refresh requests a new snapshot. A missing route affects its own panel only. Missing counters stay unknown and a last reported sensor state does not establish continuous detection. See [field request](CONTRACT-CHANGE-REQUEST.md) for events per minute.
+
+The interactive demo supplies synthetic monitoring data. In fixture mode, use the shared mock server and an example heartbeat. For gateway verification, compare each read with its authenticated API response, including a zero offset, a missing mode and an unavailable route. The server on main at be7d791 still lacks the three monitoring routes.
+
+Open the Linux L1 incident and choose Start walkthrough, or append `?walkthrough=1` to its detail URL. Step through graph, correlation, model verdict, intelligence and response. The tour changes no evidence and submits no commands. Technique labels are loaded at build time from the shared ATT&CK mapping. Screenshots with demo or fixture data are UI illustrations only.
+
 ## Data shown in the workspace
 
 Incident search covers up to five pages of 500 records. Network alerts and response history each show up to 500 recent records, the maximum available from those gateway routes. The page flags these limits. Filters act on loaded rows. Summary counts cover the loaded sample, and alert volume covers the 24 hourly UTC buckets ending with the newest timed alert. The ML score is a raw model output, not a calibrated probability.

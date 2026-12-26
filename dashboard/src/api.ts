@@ -23,6 +23,27 @@ function checkSession(response: Response, session: Session | null) {
   }
 }
 
+// A gateway may roll out these routes independently. Preserve successful panels.
+export async function loadMonitoring(signal: AbortSignal, session: Session | null) {
+  async function read<T>(request: Promise<{response: Response; data?: T}>) {
+    try {
+      const {response,data}=await request;
+      checkSession(response,session);
+      return {status:response.status,data};
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return {status:0,data:undefined};
+    }
+  }
+
+  const [endpoints,stats,health]=await Promise.all([
+    read(client.GET("/endpoints",{signal})),
+    read(client.GET("/stats",{signal})),
+    read(client.GET("/health",{signal})),
+  ]);
+  return {endpoints,stats,health};
+}
+
 export async function listIncidents(signal: AbortSignal, session: Session | null) {
   const items: components["schemas"]["IncidentSummary"][] = [];
   const seen = new Set<string>();
