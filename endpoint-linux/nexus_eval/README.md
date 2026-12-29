@@ -742,12 +742,14 @@ Each expected connection gets one outcome: `MATCHED`, `AMBIGUOUS`,
 | Metric | Calculation |
 |---|---|
 | Coverage | `MATCHED` / expected |
-| Precision | automatic matches whose gateway record (found in `network_evidence` by `gateway_connection_id`) agrees with the manifest's full tuple and whose `first_seen_utc` is within the manifest window ± tolerance / **all** automatic matches in the associated incidents |
+| Precision | automatic matches whose gateway record (found in `network_evidence` by `gateway_connection_id`) agrees with the manifest's full tuple and whose `first_seen_utc` is within the manifest window ± tolerance / judged automatic matches in the associated incidents: every credited match, plus every uncredited match that took a manifest connection's gateway record (`MATCHED_NOT_IN_MANIFEST`) |
 | Ambiguity rate | (`AMBIGUOUS` + `ANALYST_PINNED`) / expected |
 
-- An automatic match that ties to no expected manifest connection is listed
-  as `MATCHED_NOT_IN_MANIFEST`. It is counted in the precision denominator and
-  never as correct.
+- Precision counts an uncredited automatic match as an error only when the
+  server took a manifest connection's gateway record for another host
+  connection. When the evaluator, not the server, failed to join a match to the
+  manifest, the match is left out of both sides of precision. The cases are
+  below.
 - An automatic match that ties to exactly one refused, timed-out, error or
   unknown manifest attempt is `MATCHED_UNSUCCESSFUL_ATTEMPT`. The tie needs the
   attempt's verified process, its destination IP and port, and a first-seen time
@@ -755,17 +757,44 @@ Each expected connection gets one outcome: `MATCHED`, `AMBIGUOUS`,
   connection. The attempt was real, so this is not a wrong match. It has its own
   count (`matched_unsuccessful_attempts`) and is outside both sides of precision.
 - Any other automatic match that ties to no manifest connection (including a
-  non-unique attempt tie) counts against precision only if its gateway record
-  belongs to a manifest connection of that run: it has the same
-  `gateway_connection_id` as a credited match, or its tuple equals an expected
-  tuple with a first-seen time inside that window ± tolerance. Then it is
-  `MATCHED_NOT_IN_MANIFEST`. Otherwise it is `MATCHED_NOT_JUDGED`, for example an
-  unrelated DNS lookup. That is outside both sides of precision, with its own
-  count (`matched_not_judged`) and the gateway tuple listed. A match that ties to
-  an expected connection but is not credited always stays in the denominator.
+  non-unique attempt tie) is `MATCHED_NOT_IN_MANIFEST`, counted in the precision
+  denominator and never as correct, only if it took a manifest connection's
+  gateway record in that run. That is the case in either of these situations:
+  - Its `gateway_connection_id` is the one credited to a `MATCHED` connection.
+  - Its gateway record has an expected connection's full tuple, with a
+    first-seen time inside that window ± tolerance, and that expected
+    connection has its own tied incident connection (one, or several when the
+    join is ambiguous).
+
+  Otherwise it is `MATCHED_NOT_JUDGED`, outside both sides of precision, with
+  its own count (`matched_not_judged`), the gateway tuple and a reason listed.
+  There are two cases:
+  - The gateway record belongs to no manifest connection of the run, for
+    example an unrelated DNS lookup.
+  - The gateway record fits an expected connection (`fits_expected`) that has no
+    tied incident connection (`CONNECTION_NOT_IN_INCIDENT`,
+    `CONNECTION_UNVERIFIED_IN_INCIDENT` or `GROUND_TRUTH_INCOMPLETE`). The match
+    is then probably that very connection, which the evaluator could not tie,
+    for example when the Tetragon time falls 1 ms outside the exact `connect()`
+    window.
+- An automatic match that ties to an expected connection but is not credited is
+  `MATCHED_JOIN_UNRESOLVED`. That happens when the expected connection's
+  outcome is `CONNECTION_JOIN_AMBIGUOUS`, `CONNECTION_CLAIMED_BY_SEVERAL_RUNS`
+  or `MEMBER_VIEWS_DISAGREE`. The match is in the manifest, so it is not an
+  error. The evaluator can't say which step it is, so it is outside both sides
+  of precision.
+  - It has its own count, `matched_join_unresolved`, shown next to precision.
+  - `join_outcomes` and the reason name the outcomes, and `tied_to` names the
+    steps.
+  - If its gateway record is also credited to a different `MATCHED`
+    connection, the entry has a `gateway_note` saying so.
+    `matched_join_unresolved_gateway_credited` counts those entries. This is
+    information only and doesn't change precision.
+- In pooled figures (per scenario and total) each connection counts once. A
+  connection judged in one run and left out in another counts as judged only.
 - **Left out of the metrics.** Every connection and attempt that no metric counts
   is listed under `outside_metrics`, with its count and state per category:
-  `MATCHED_NOT_JUDGED`, `MATCHED_UNSUCCESSFUL_ATTEMPT`,
+  `MATCHED_NOT_JUDGED`, `MATCHED_JOIN_UNRESOLVED`, `MATCHED_UNSUCCESSFUL_ATTEMPT`,
   `ANALYST_PIN_NOT_IN_MANIFEST`, `NOT_MATCHED_NOT_IN_MANIFEST` (ambiguous,
   pending, unmatched or no correlation row) and `NOT_ESTABLISHED_ATTEMPT`
   (refused, timeout, error or unknown). The Markdown shows them as a table.

@@ -252,7 +252,7 @@ def test_l1_fixture_view_matches_and_agrees(tmp_path):
         "End-to-end latency: not measured" in md and "Pending time: not measured" in md
     )
     assert (
-        "| L1 | 1 | 1 | 1 | 1/1 (100.0%) | 1/1 (100.0%) | 0 | 0 | 0 | 0/1 (0.0%) |"
+        "| L1 | 1 | 1 | 1 | 1/1 (100.0%) | 1/1 (100.0%) | 0 | 0 | 0 | 0 | 0/1 (0.0%) |"
         in md
     )
 
@@ -398,6 +398,11 @@ def with_extra(view, conn_fields, correlation, gateway=None):
 
 
 MATCH = {"state": "matched", "gateway_connection_id": "gw:conn-extra", "score": 2.5}
+UNTIED_NOT_JUDGED = (
+    "its gateway record has the tuple of steps/5 within the tolerance, but no "
+    "incident connection is tied to steps/5: probably that connection itself, "
+    "which the evaluator could not tie"
+)
 
 
 def test_unrelated_match_is_not_judged(tmp_path):
@@ -506,6 +511,7 @@ def test_every_connection_left_out_of_the_metrics_is_counted_with_its_state(tmp_
     counts = report["runs"][0]["outside_metrics"]["counts"]
     assert counts == {
         "MATCHED_NOT_JUDGED": {},
+        "MATCHED_JOIN_UNRESOLVED": {},
         "MATCHED_UNSUCCESSFUL_ATTEMPT": {},
         "ANALYST_PIN_NOT_IN_MANIFEST": {"matched": 1},
         "NOT_MATCHED_NOT_IN_MANIFEST": {"no correlation row": 1, "pending": 1},
@@ -571,8 +577,12 @@ def test_l1_without_http_200_is_incomplete_ground_truth(tmp_path):
         "ESTABLISHMENT_NOT_CONFIRMED"
     )
     assert ratio(run["figures"]["coverage"]) == (0, 1, 0.0)
-    # The incident's match ties to no credited manifest connection.
-    assert verdicts(report) == {"MATCHED_NOT_IN_MANIFEST": 1}
+    # The incident's match has the step's tuple, but the step (incomplete ground
+    # truth) has no tied incident connection: probably that connection, not judged.
+    assert verdicts(report) == {}
+    (entry,) = run["matched_not_judged"]
+    assert entry["fits_expected"] == ["steps/5"]
+    assert "incomplete ground truth" in entry["reason"]
 
 
 def test_missing_socket_field_is_incomplete_ground_truth(tmp_path):
@@ -825,9 +835,14 @@ def test_linked_members_that_disagree_get_no_credit(tmp_path):
     run = report["runs"][0]
     assert run["status"] == "EVALUATED"
     assert outcomes(report) == {"MATCHED": 29, "MEMBER_VIEWS_DISAGREE": 1}
-    # The member's automatic match of the disputed connection still counts in precision.
-    assert ratio(run["figures"]["precision"]) == (29, 30, 29 / 30)
-    assert run["matched_not_in_manifest"][0]["incident_id"] == I1
+    # The member's automatic match of the disputed connection is tied but not
+    # credited: outside precision as MATCHED_JOIN_UNRESOLVED.
+    assert ratio(run["figures"]["precision"]) == (29, 29, 1.0)
+    assert run["matched_not_in_manifest"] == []
+    (entry,) = run["matched_join_unresolved"]
+    assert entry["incident_id"] == I1
+    assert entry["join_outcomes"] == ["MEMBER_VIEWS_DISAGREE"]
+    assert run["figures"]["matched_join_unresolved"] == 1
 
 
 def test_linked_members_that_agree_count_once(tmp_path):
@@ -1105,7 +1120,17 @@ def test_connection_unverified_in_incident(tmp_path):
     assert run["expected"][0]["reason"].startswith(
         "a connection with this tuple is in the incident"
     )
-    assert verdicts(report) == {"MATCHED_NOT_IN_MANIFEST": 1}
+    # The server's match has the step's tuple and time, and the step has no tied
+    # incident connection: probably that very connection, so it is not judged.
+    assert verdicts(report) == {}
+    assert ratio(run["figures"]["precision"]) == (0, 0, None)
+    assert ratio(run["figures"]["coverage"]) == (0, 1, 0.0)
+    assert run["matched_not_in_manifest"] == []
+    (entry,) = run["matched_not_judged"]
+    assert entry["connection_id"] == "conn-000123"
+    assert entry["fits_expected"] == ["steps/5"]
+    assert entry["reason"] == UNTIED_NOT_JUDGED
+    assert run["outside_metrics"]["counts"]["MATCHED_NOT_JUDGED"] == {"matched": 1}
 
 
 def test_two_incident_connections_for_one_step_are_join_ambiguous(tmp_path):
@@ -1131,7 +1156,16 @@ def test_one_incident_connection_for_two_steps_is_join_ambiguous(tmp_path):
     run = report["runs"][0]
     assert outcomes(report) == {"CONNECTION_JOIN_AMBIGUOUS": 2}
     assert run["expected"][0]["also_fits"] == ["steps/6"]
-    assert verdicts(report) == {"MATCHED_NOT_IN_MANIFEST": 1}
+    assert verdicts(report) == {}
+    assert ratio(run["figures"]["precision"]) == (0, 0, None)
+    assert ratio(run["figures"]["coverage"]) == (0, 2, 0.0)
+    (entry,) = run["matched_join_unresolved"]
+    assert entry["connection_id"] == "conn-000123"
+    assert entry["join_outcomes"] == ["CONNECTION_JOIN_AMBIGUOUS"]
+    assert entry["tied_to"] == ["0.json steps/5", "0.json steps/6"]
+    assert "gateway_note" not in entry
+    assert run["figures"]["matched_join_unresolved"] == 1
+    assert run["outside_metrics"]["counts"]["MATCHED_JOIN_UNRESOLVED"] == {"matched": 1}
 
 
 def test_duplicated_gateway_record_in_view(tmp_path):
@@ -1173,9 +1207,10 @@ def shifted(document, seconds):
     return json.loads(text.replace("51542", "51642"))
 
 
-def test_connection_claimed_by_several_runs(tmp_path):
-    """Two L1 runs anchored by their own rule matches in one incident. Run B also
-    observed A's curl and its socket, so A's connection ties to a step of each run."""
+def two_runs_one_incident():
+    """SYNTHETIC: two L1 runs anchored by their own rule matches in one incident. Run
+    B also observed A's curl and its socket, so A's connection ties to a step of each
+    run."""
     incident = l1_view()["incident"]
     second = shifted(incident, 10)
     second = json.loads(
@@ -1192,6 +1227,11 @@ def test_connection_claimed_by_several_runs(tmp_path):
         deepcopy(manifest_a["steps"][4]),
         deepcopy(manifest_a["steps"][5]),
     ]
+    return both, manifest_a, manifest_b
+
+
+def test_connection_claimed_by_several_runs(tmp_path):
+    both, manifest_a, manifest_b = two_runs_one_incident()
     report = corr(tmp_path, [matched_view(both)], [manifest_a, manifest_b])
     run_a, run_b = report["runs"]
     assert run_a["status"] == run_b["status"] == "EVALUATED"
@@ -1202,10 +1242,19 @@ def test_connection_claimed_by_several_runs(tmp_path):
         "CONNECTION_CLAIMED_BY_SEVERAL_RUNS": 1,
     }
     assert run_a["expected"][0]["connection_id"] == "conn-000123"
-    # A's automatic match earns no credit in either run and counts once in the total.
-    assert verdicts(report, 0) == {"MATCHED_NOT_IN_MANIFEST": 1}
-    assert verdicts(report, 1) == {"AGREES": 1, "MATCHED_NOT_IN_MANIFEST": 1}
-    assert ratio(report["total"]["precision"]) == (1, 2, 0.5)
+    # A's automatic match earns no credit in either run; it is outside precision as
+    # MATCHED_JOIN_UNRESOLVED in both runs and counts once in the total.
+    assert verdicts(report, 0) == {}
+    assert verdicts(report, 1) == {"AGREES": 1}
+    assert ratio(report["total"]["precision"]) == (1, 1, 1.0)
+    for run in (run_a, run_b):
+        (entry,) = run["matched_join_unresolved"]
+        assert entry["connection_id"] == "conn-000123"
+        assert entry["join_outcomes"] == ["CONNECTION_CLAIMED_BY_SEVERAL_RUNS"]
+    assert report["total"]["matched_join_unresolved"] == 1
+    assert report["total"]["outside_metrics"]["MATCHED_JOIN_UNRESOLVED"] == {
+        "matched": 1
+    }
 
 
 def test_limitations_say_port_reuse_is_synthetic_only(tmp_path):
@@ -1213,3 +1262,144 @@ def test_limitations_say_port_reuse_is_synthetic_only(tmp_path):
     text = "Port reuse was tested with synthetic data only, not in the lab."
     assert text in report["limitations"]
     assert f"- {text}" in report["_md"]
+
+
+# ------------------------------------------------ evaluator join failures (PR #71)
+
+
+def test_untied_match_of_a_step_not_in_the_incident_is_not_judged(tmp_path):
+    # The incident reports another source port, so step 5 ties to nothing; the
+    # server's gateway record has the manifest tuple and time.
+    view = l1_view()
+    view["incident"]["connections"][0]["src_port"] = 40000
+    report = corr(tmp_path, [view], l1_manifest())
+    run = report["runs"][0]
+    assert outcomes(report) == {"CONNECTION_NOT_IN_INCIDENT": 1}
+    assert ratio(run["figures"]["coverage"]) == (0, 1, 0.0)
+    assert verdicts(report) == {}
+    (entry,) = run["matched_not_judged"]
+    assert entry["fits_expected"] == ["steps/5"]
+    assert entry["reason"] == UNTIED_NOT_JUDGED
+    assert report["total"]["matched_not_judged"] == 1
+
+
+def twin_view():
+    """SYNTHETIC: a second incident connection, without a correlation row, that ties
+    to step 5 as well (CONNECTION_JOIN_AMBIGUOUS)."""
+    view = l1_view()
+    twin = deepcopy(view["incident"]["connections"][0]) | {"connection_id": "conn-twin"}
+    view["incident"]["connections"].append(twin)
+    return view
+
+
+def test_join_ambiguous_step_match_is_join_unresolved(tmp_path):
+    report = corr(tmp_path, [twin_view()], l1_manifest())
+    run = report["runs"][0]
+    assert outcomes(report) == {"CONNECTION_JOIN_AMBIGUOUS": 1}
+    assert ratio(run["figures"]["coverage"]) == (0, 1, 0.0)
+    assert ratio(run["figures"]["ambiguity_rate"]) == (0, 1, 0.0)
+    assert verdicts(report) == {}
+    assert ratio(run["figures"]["precision"]) == (0, 0, None)
+    assert run["matched_not_in_manifest"] == run["matched_not_judged"] == []
+    (entry,) = run["matched_join_unresolved"]
+    assert entry["connection_id"] == "conn-000123"
+    assert entry["join_outcomes"] == ["CONNECTION_JOIN_AMBIGUOUS"]
+    assert entry["reason"] == (
+        "tied to an expected connection whose join the evaluator could not "
+        "resolve: 0.json steps/5 (CONNECTION_JOIN_AMBIGUOUS)"
+    )
+    figures = run["figures"]
+    assert figures["matched_join_unresolved"] == 1
+    assert figures["matched_join_unresolved_gateway_credited"] == 0
+    counts = run["outside_metrics"]["counts"]
+    assert counts["MATCHED_JOIN_UNRESOLVED"] == {"matched": 1}
+    assert counts["MATCHED_NOT_JUDGED"] == {}
+    md = report["_md"]
+    assert "Matched join unresolved" in md
+    assert "| MATCHED_JOIN_UNRESOLVED | matched | 1 |" in md
+    assert (
+        "| L1 | 1 | 1 | 0 | 0/1 (0.0%) | N/A (0/0) | 0 | 0 | 0 | 1 | 0/1 (0.0%) |" in md
+    )
+
+
+def test_untied_takeover_of_a_join_ambiguous_step_counts_against_precision(tmp_path):
+    # Step 5 has two tied incident connections of its own. Another host connection's
+    # match took a gateway record with step 5's tuple and time: a real error.
+    view = with_extra(twin_view(), {"src_port": 51600}, MATCH, {"orig_src_port": 51542})
+    report = corr(tmp_path, [view], l1_manifest())
+    run = report["runs"][0]
+    assert outcomes(report) == {"CONNECTION_JOIN_AMBIGUOUS": 1}
+    assert verdicts(report) == {"MATCHED_NOT_IN_MANIFEST": 1}
+    assert ratio(run["figures"]["precision"]) == (0, 1, 0.0)
+    (extra,) = run["matched_not_in_manifest"]
+    assert extra["connection_id"] == "conn-extra"
+    assert extra["reason"] == (
+        "its gateway record has the tuple of steps/5 within the tolerance"
+    )
+    assert [e["connection_id"] for e in run["matched_join_unresolved"]] == [
+        "conn-000123"
+    ]
+    assert run["matched_not_judged"] == []
+
+
+def test_takeover_inside_a_join_ambiguous_case_is_join_unresolved_with_a_note(
+    tmp_path,
+):
+    # conn-000123 ties to steps 5 and 6 (join ambiguous). conn-extra is uniquely
+    # tied to step 7 and credited, with the gateway record of conn-000123's match.
+    manifest = l1_manifest()
+    manifest["steps"].append(
+        manifest["steps"][5] | {"end_utc": "2026-11-15T10:30:07.000Z"}
+    )
+    manifest["steps"].append(manifest["steps"][5] | {"src_port": 51600})
+    view = with_extra(
+        l1_view(),
+        {"src_port": 51600},
+        MATCH | {"gateway_connection_id": "gw:conn-00500"},
+    )
+    report = corr(tmp_path, [view], manifest)
+    run = report["runs"][0]
+    assert outcomes(report) == {"MATCHED": 1, "CONNECTION_JOIN_AMBIGUOUS": 2}
+    # Only the credited match of step 7 is judged (its gateway tuple disagrees).
+    assert verdicts(report) == {"TUPLE_DISAGREES": 1}
+    assert ratio(run["figures"]["precision"]) == (0, 1, 0.0)
+    assert run["matched_not_in_manifest"] == []
+    (entry,) = run["matched_join_unresolved"]
+    assert entry["connection_id"] == "conn-000123"
+    assert entry["join_outcomes"] == ["CONNECTION_JOIN_AMBIGUOUS"]
+    assert entry["gateway_note"] == (
+        "its gateway record gw:conn-00500 is also the one credited to 0.json "
+        "steps/7 (linux-vm-01:INC-20261115T103007-0001 conn-extra)"
+    )
+    figures = run["figures"]
+    assert figures["matched_join_unresolved"] == 1
+    assert figures["matched_join_unresolved_gateway_credited"] == 1
+    assert report["total"]["matched_join_unresolved_gateway_credited"] == 1
+    assert "1 with a gateway record credited to another connection" in report["_md"]
+
+
+def test_pooled_totals_never_count_a_connection_as_judged_and_not_judged(tmp_path):
+    # conn-extra is untied in both runs and uses run B's credited gateway record:
+    # an error in run B, not judged in run A (no credited match, no fitting step).
+    both, manifest_a, manifest_b = two_runs_one_incident()
+    view = with_extra(
+        matched_view(both),
+        {"src_port": 51700},
+        MATCH | {"gateway_connection_id": "gw:conn-000223"},
+    )
+    report = corr(tmp_path, [view], [manifest_a, manifest_b])
+    run_a, run_b = report["runs"]
+    assert [e["connection_id"] for e in run_a["matched_not_judged"]] == ["conn-extra"]
+    assert [e["connection_id"] for e in run_b["matched_not_in_manifest"]] == [
+        "conn-extra"
+    ]
+    total = report["total"]
+    # Judged once (run B's error), never also counted as not judged.
+    assert ratio(total["precision"]) == (1, 2, 0.5)
+    assert total["precision_verdicts"]["MATCHED_NOT_IN_MANIFEST"] == 1
+    assert total["matched_not_judged"] == 0
+    assert total["outside_metrics"]["MATCHED_NOT_JUDGED"] == {}
+    # conn-000123 is outside precision once, as MATCHED_JOIN_UNRESOLVED.
+    assert total["matched_join_unresolved"] == 1
+    assert total["outside_metrics"]["MATCHED_JOIN_UNRESOLVED"] == {"matched": 1}
+    assert report["scenarios"]["L1"]["outside_metrics"]["MATCHED_NOT_JUDGED"] == {}

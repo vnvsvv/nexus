@@ -76,16 +76,24 @@ MATCHED_NOT_IN_MANIFEST = "MATCHED_NOT_IN_MANIFEST"
 # An automatic match uniquely tied to a refused, timed-out, error or unknown manifest
 # attempt: a real attempt, not a wrong match. Counted on its own, outside precision.
 MATCHED_UNSUCCESSFUL_ATTEMPT = "MATCHED_UNSUCCESSFUL_ATTEMPT"
-# An automatic match that ties to no manifest connection and whose gateway record
-# belongs to none of the run's manifest connections (for example the run's DNS
-# lookup): nothing can judge it, so it is outside both sides of precision.
+# An automatic match that ties to no manifest connection and that did not take a
+# manifest connection's gateway record: its gateway record belongs to none of the
+# run's manifest connections (for example the run's DNS lookup), or it fits an
+# expected connection that has no tied incident connection (probably that connection
+# itself). Nothing can judge it, so it is outside both sides of precision.
 MATCHED_NOT_JUDGED = "MATCHED_NOT_JUDGED"
+# An automatic match tied to an expected connection whose join the evaluator could
+# not resolve (CONNECTION_JOIN_AMBIGUOUS, CONNECTION_CLAIMED_BY_SEVERAL_RUNS,
+# MEMBER_VIEWS_DISAGREE). It is in the manifest, so it is not an error; the
+# evaluator cannot say which step it is, so it is outside both sides of precision.
+MATCHED_JOIN_UNRESOLVED = "MATCHED_JOIN_UNRESOLVED"
 # Other categories of connections left out of the metrics (listed with their state).
 ANALYST_PIN_NOT_IN_MANIFEST = "ANALYST_PIN_NOT_IN_MANIFEST"
 NOT_MATCHED_NOT_IN_MANIFEST = "NOT_MATCHED_NOT_IN_MANIFEST"
 NOT_ESTABLISHED_ATTEMPT = "NOT_ESTABLISHED_ATTEMPT"
 OUTSIDE_CATEGORIES = (
     MATCHED_NOT_JUDGED,
+    MATCHED_JOIN_UNRESOLVED,
     MATCHED_UNSUCCESSFUL_ATTEMPT,
     ANALYST_PIN_NOT_IN_MANIFEST,
     NOT_MATCHED_NOT_IN_MANIFEST,
@@ -342,6 +350,8 @@ def figures(
     precision_rows: list[dict[str, Any]],
     unsuccessful: int,
     not_judged: int,
+    join_unresolved: int,
+    join_credited: int,
 ) -> dict[str, Any]:
     outcomes = Counter(row["outcome"] for row in expected)
     verdicts = Counter(row["verdict"] for row in precision_rows)
@@ -352,6 +362,8 @@ def figures(
         "precision_verdicts": {code: verdicts[code] for code in VERDICTS},
         "matched_unsuccessful_attempts": unsuccessful,
         "matched_not_judged": not_judged,
+        "matched_join_unresolved": join_unresolved,
+        "matched_join_unresolved_gateway_credited": join_credited,
         "coverage": fraction(outcomes[MATCHED], total),
         "precision": fraction(verdicts[AGREES], len(precision_rows)),
         "ambiguity_rate": fraction(
@@ -386,16 +398,33 @@ def aggregate(runs: list[dict[str, Any]], items: dict[str, Any]) -> dict[str, An
         for run in runs
         for entry in run["matched_unsuccessful_attempts"]
     }
-    not_judged = {
-        (entry["incident_id"], entry["connection_id"])
+    # A connection judged in one run and left out in another counts once, as judged.
+    judged = {tuple(key.rsplit("/", 1)) for key in precision}
+    join_entries = {
+        (entry["incident_id"], entry["connection_id"]): entry
         for run in runs
-        for entry in run["matched_not_judged"]
-    } - {tuple(key.rsplit("/", 1)) for key in precision}
+        for entry in run["matched_join_unresolved"]
+    }
+    join_unresolved = set(join_entries) - judged
+    join_credited = {
+        pair for pair in join_unresolved if "gateway_note" in join_entries[pair]
+    }
+    not_judged = (
+        {
+            (entry["incident_id"], entry["connection_id"])
+            for run in runs
+            for entry in run["matched_not_judged"]
+        }
+        - judged
+        - join_unresolved
+    )
     out = {"runs": len(runs)} | figures(
         list(expected.values()),
         list(precision.values()),
         len(unsuccessful),
         len(not_judged),
+        len(join_unresolved),
+        len(join_credited),
     )
     out["per_run"] = {
         name: spread([run["figures"][name]["value"] for run in runs])
@@ -410,7 +439,10 @@ def aggregate(runs: list[dict[str, Any]], items: dict[str, Any]) -> dict[str, An
                 if "connection_id" in entry
                 else (run["manifest"]["name"], entry["manifest_attempt"])
             )
-            if identity in seen_outside:
+            if identity in seen_outside or (
+                entry["category"] in (MATCHED_NOT_JUDGED, MATCHED_JOIN_UNRESOLVED)
+                and identity in judged
+            ):
                 continue
             seen_outside.add(identity)
             outside[entry["category"]][entry["state"]] += 1
@@ -481,10 +513,15 @@ def gateway_belongs(
     index: "IncidentIndex",
     correlation: Correlation,
     tolerance: timedelta,
-) -> str | None:
-    """Why an untied match's gateway record belongs to a manifest connection of this
-    run, or None: the gateway id of a credited match, or the full tuple of an
-    expected connection with a first-seen time inside its window +- tolerance."""
+) -> tuple[bool, str, list[str]]:
+    """Whether an untied match took a manifest connection's gateway record of this
+    run: (judged, reason, expected keys its gateway record fits). It did if its
+    gateway id is the one credited to a MATCHED row, or if its gateway record has the
+    full tuple of an expected connection, with a first-seen time inside that window
+    +- tolerance, and that connection has its own tied incident connection (one or
+    several). If the fitting connections have no tied incident connection, the match
+    is probably that connection itself, which the evaluator could not tie: not
+    judged."""
     gateway_id = correlation.gateway_connection_id
     for item in result["expected"]:
         if (
@@ -493,12 +530,15 @@ def gateway_belongs(
             and item["correlation"].get("gateway_connection_id") == gateway_id
         ):
             return (
-                f"its gateway record {gateway_id} is the one credited to {item['key']}"
+                True,
+                f"its gateway record {gateway_id} is the one credited to {item['key']}",
+                [],
             )
     gateway = unique_gateway(index, correlation)
     if gateway is None:
-        return None
+        return False, "", []
     seen = utc(gateway.first_seen_utc)
+    fits: list[dict[str, Any]] = []
     for item in result["expected"]:
         if "manifest_step" not in item:
             continue
@@ -510,8 +550,27 @@ def gateway_belongs(
             gateway_tuple(gateway, step.direction) == manifest_tuple(step)
             and lo - tolerance <= seen <= hi + tolerance
         ):
-            return f"its gateway record has the tuple of {item['key']} within the tolerance"
-    return None
+            fits.append(item)
+    keys = [item["key"] for item in fits]
+    for item in fits:
+        if any(item["_ties"].values()):
+            return (
+                True,
+                f"its gateway record has the tuple of {item['key']} within the tolerance",
+                keys,
+            )
+    if not fits:
+        return False, "", []
+    names = ", ".join(keys)
+    reason = (
+        f"its gateway record has the tuple of {names} within the tolerance, but no "
+        f"incident connection is tied to {names}: probably that connection itself, "
+        "which the evaluator could not tie"
+    )
+    gaps = [item["key"] for item in fits if "ground_truth_gap" in item]
+    if gaps:
+        reason += f" (incomplete ground truth: {', '.join(gaps)})"
+    return False, reason, keys
 
 
 def outside_counts(outside: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
@@ -641,10 +700,22 @@ def evaluate_correlation(
             consumed.update((k, c) for k, c in item.get("_member_matches", []))
             consumed.add((key, connection_id))
 
+    # Gateway records credited to MATCHED rows, for the note on unresolved joins.
+    credited: dict[str, list[str]] = {}
+    for result in results:
+        for item in result["expected"]:
+            gateway_id = item.get("correlation", {}).get("gateway_connection_id")
+            if item["outcome"] == MATCHED and gateway_id:
+                credited.setdefault(gateway_id, []).append(
+                    f"{result['manifest']['name']} {item['key']} "
+                    f"({item['incident_id']} {item['connection_id']})"
+                )
+
     # Pass 3: every connection of the associated incidents that no expected row
     # credited: judged against precision, or listed outside the metrics with its state.
     for run, result in zip(runs, results, strict=True):
         extras, pins, unsuccessful, not_judged, outside = [], [], [], [], []
+        join_unresolved: list[dict[str, Any]] = []
         by_connection, by_attempt = result.pop("_attempt_ties")
         tied_here = {
             (key, connection_id)
@@ -690,53 +761,72 @@ def evaluate_correlation(
                     continue
                 tied = ties.get(pair, [])
                 if tied:
-                    # Tied to an expected connection but not credited: stays judged.
-                    entry["reason"] = (
-                        "tied to an expected connection that is not credited: "
-                        + ", ".join(
-                            sorted(
-                                {
-                                    f"{results[p]['manifest']['name']} {s}"
-                                    for p, s in tied
-                                }
+                    # Tied to an expected connection but not credited: the evaluator
+                    # could not resolve the join, so it is outside precision.
+                    rows = sorted(
+                        {
+                            (
+                                f"{results[p]['manifest']['name']} {s}",
+                                next(
+                                    r["outcome"]
+                                    for r in results[p]["expected"]
+                                    if r["key"] == s
+                                ),
                             )
-                        )
+                            for p, s in tied
+                        }
                     )
-                else:
-                    attempts = by_connection.get(pair, [])
-                    if len(attempts) == 1 and len(by_attempt[attempts[0]]) == 1:
-                        entry["manifest_attempt"] = attempts[0]
-                        entry["attempt_outcome"] = run_attempt_outcome(
-                            result, attempts[0]
+                    entry["tied_to"] = [name for name, _ in rows]
+                    entry["join_outcomes"] = sorted({code for _, code in rows})
+                    entry["reason"] = (
+                        "tied to an expected connection whose join the evaluator "
+                        "could not resolve: "
+                        + ", ".join(f"{name} ({code})" for name, code in rows)
+                    )
+                    others = credited.get(correlation.gateway_connection_id or "")
+                    if others:
+                        entry["gateway_note"] = (
+                            f"its gateway record {correlation.gateway_connection_id} "
+                            f"is also the one credited to {'; '.join(others)}"
                         )
-                        unsuccessful.append(entry)
-                        outside.append(
-                            entry | {"category": MATCHED_UNSUCCESSFUL_ATTEMPT}
-                        )
-                        continue
-                    if len(attempts) > 1:
-                        entry["attempt_note"] = (
-                            "fits several unsuccessful manifest attempts: "
-                            + ", ".join(f"attempts/{a}" for a in attempts)
-                        )
-                    elif attempts:
-                        entry["attempt_note"] = (
-                            f"attempts/{attempts[0]} (unsuccessful) fits several"
-                            " incident connections"
-                        )
-                    judged = gateway_belongs(run, result, index, correlation, tolerance)
-                    if judged is None:
-                        entry.setdefault(
-                            "reason",
-                            "its gateway record belongs to no manifest connection of this run",
-                        )
-                        gateway = unique_gateway(index, correlation)
-                        if gateway is not None:
-                            entry["gateway_tuple"] = gateway_tuple(gateway, "outbound")
-                        not_judged.append(entry)
-                        outside.append(entry | {"category": MATCHED_NOT_JUDGED})
-                        continue
-                    entry["reason"] = judged
+                    join_unresolved.append(entry)
+                    outside.append(entry | {"category": MATCHED_JOIN_UNRESOLVED})
+                    continue
+                attempts = by_connection.get(pair, [])
+                if len(attempts) == 1 and len(by_attempt[attempts[0]]) == 1:
+                    entry["manifest_attempt"] = attempts[0]
+                    entry["attempt_outcome"] = run_attempt_outcome(result, attempts[0])
+                    unsuccessful.append(entry)
+                    outside.append(entry | {"category": MATCHED_UNSUCCESSFUL_ATTEMPT})
+                    continue
+                if len(attempts) > 1:
+                    entry["attempt_note"] = (
+                        "fits several unsuccessful manifest attempts: "
+                        + ", ".join(f"attempts/{a}" for a in attempts)
+                    )
+                elif attempts:
+                    entry["attempt_note"] = (
+                        f"attempts/{attempts[0]} (unsuccessful) fits several"
+                        " incident connections"
+                    )
+                judged, reason, fits = gateway_belongs(
+                    run, result, index, correlation, tolerance
+                )
+                if not judged:
+                    entry.setdefault(
+                        "reason",
+                        reason
+                        or "its gateway record belongs to no manifest connection of this run",
+                    )
+                    if fits:
+                        entry["fits_expected"] = fits
+                    gateway = unique_gateway(index, correlation)
+                    if gateway is not None:
+                        entry["gateway_tuple"] = gateway_tuple(gateway, "outbound")
+                    not_judged.append(entry)
+                    outside.append(entry | {"category": MATCHED_NOT_JUDGED})
+                    continue
+                entry["reason"] = reason
                 pkey = f"{key}/{connection_id}"
                 precision[pkey] = entry | {"verdict": MATCHED_NOT_IN_MANIFEST}
                 result["_precision_keys"].append(pkey)
@@ -745,6 +835,7 @@ def evaluate_correlation(
         result["analyst_pins"] = pins
         result["matched_unsuccessful_attempts"] = unsuccessful
         result["matched_not_judged"] = not_judged
+        result["matched_join_unresolved"] = join_unresolved
         outside += [
             {
                 "category": NOT_ESTABLISHED_ATTEMPT,
@@ -766,6 +857,8 @@ def evaluate_correlation(
             [precision[k] for k in result["_precision_keys"]],
             len(result["matched_unsuccessful_attempts"]),
             len(result["matched_not_judged"]),
+            len(result["matched_join_unresolved"]),
+            sum("gateway_note" in e for e in result["matched_join_unresolved"]),
         )
     scenarios = {
         name: aggregate([r for r in results if r["scenario"] == name], items)
@@ -911,6 +1004,7 @@ def table_row(label: str, data: dict[str, Any]) -> str:
         str(extra),
         str(data["matched_unsuccessful_attempts"]),
         str(data["matched_not_judged"]),
+        str(data["matched_join_unresolved"]),
         metric(data["ambiguity_rate"]),
         *(str(outcomes[code]) for _, code in OUTCOME_COLUMNS),
         str(sum(data["not_established_attempts"].values())),
@@ -926,10 +1020,11 @@ def table_header() -> list[str]:
         "Expected",
         "Matched",
         "Coverage",
-        "Precision (agree/automatic matches)",
+        "Precision (agree/judged automatic matches)",
         "Matched not in manifest",
         "Matched unsuccessful attempts",
         "Matched not judged",
+        "Matched join unresolved",
         "Ambiguity rate (ambiguous+pinned)",
         *(name for name, _ in OUTCOME_COLUMNS),
         "Not-established attempts",
@@ -967,10 +1062,16 @@ def render_correlation(report: dict[str, Any]) -> str:
         "",
         (
             "Coverage = matched / expected. Precision = automatic matches whose gateway "
-            "record agrees with the manifest tuple and time / all automatic matches in the "
-            "associated incidents (including those not in the manifest, excluding "
-            "matches of unsuccessful manifest attempts and matches whose gateway record "
-            "belongs to no manifest connection of the run). Ambiguity rate = "
+            "record agrees with the manifest tuple and time / judged automatic matches in the "
+            "associated incidents. An automatic match not credited to an expected "
+            "connection counts against precision only if it took a manifest "
+            "connection's gateway record: its gateway id is credited to a matched "
+            "connection, or its gateway record fits an expected connection that has its "
+            "own tied incident connection. Left out of precision: matches of "
+            "unsuccessful manifest attempts, matches not judged (the gateway record "
+            "belongs to no manifest connection of the run, or fits one with no tied "
+            "incident connection) and matches tied to an expected connection whose join "
+            "the evaluator could not resolve (join unresolved). Ambiguity rate = "
             "(ambiguous + analyst-pinned) / expected. N/A means a zero denominator."
         ),
         "",
@@ -981,6 +1082,19 @@ def render_correlation(report: dict[str, Any]) -> str:
     for name, data in report["scenarios"].items():
         lines.append(table_row(name, data))
     lines.append(table_row("Total", report["total"]))
+    noted = [
+        (name, data)
+        for name, data in [*report["scenarios"].items(), ("Total", report["total"])]
+        if data["matched_join_unresolved"]
+    ]
+    if noted:
+        lines += ["", "Matched join unresolved (outside precision):", ""]
+        lines += [
+            f"- {inline(name)}: {data['matched_join_unresolved']}, "
+            f"{data['matched_join_unresolved_gateway_credited']} with a gateway record "
+            "credited to another connection"
+            for name, data in noted
+        ]
     lines += ["", "Per-run spread (runs with a value only):", ""]
     for name, data in [*report["scenarios"].items(), ("Total", report["total"])]:
         lines.append(f"- {inline(name)}:")
@@ -1118,10 +1232,33 @@ def run_lines(run: dict[str, Any]) -> list[str]:
                 f"{inline(tuple_text(entry.get('incident_tuple', {})))}: "
                 f"attempts/{entry['manifest_attempt']} ({entry['attempt_outcome']})"
             )
+    if run["matched_join_unresolved"]:
+        unresolved = run["matched_join_unresolved"]
+        credited = sum("gateway_note" in entry for entry in unresolved)
+        lines += [
+            "",
+            (
+                "Automatic matches tied to an expected connection whose join the "
+                "evaluator could not resolve (MATCHED_JOIN_UNRESOLVED; not counted in "
+                f"precision): {len(unresolved)}, {credited} with a gateway record "
+                "credited to another connection."
+            ),
+            "",
+        ]
+        for entry in unresolved:
+            lines.append(
+                f"- `{inline(entry['incident_id'])}` {inline(entry['connection_id'])} "
+                f"{inline(tuple_text(entry.get('incident_tuple', {})))}: {inline(entry['reason'])}"
+                + (
+                    f". Note: {inline(entry['gateway_note'])}"
+                    if "gateway_note" in entry
+                    else ""
+                )
+            )
     if run["matched_not_judged"]:
         lines += [
             "",
-            "Automatic matches not judged (gateway record belongs to no manifest connection of this run; not counted in precision):",
+            "Automatic matches not judged (not counted in precision):",
             "",
         ]
         for entry in run["matched_not_judged"]:
