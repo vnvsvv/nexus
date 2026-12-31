@@ -1,0 +1,27 @@
+{
+  "cases": {
+    "a4b-context-kept": {
+      "report.json": "5e74f677b83f5c81be32e17b94e3ea8d99166a9975607f0d6ed1b3b85febf0e5",
+      "report.md": "eada407de573a10011ec03f2e505686b339826d7f91d2b990afd640426ccbeac"
+    },
+    "l1": {
+      "report.json": "5d5089eff2b725399dd9605db3ae7b22963a8e926b5632ac8691b3420c2134b6",
+      "report.md": "7b20b8ae3e56b31fd9c4fdfd85e1945df1fdb0acc4b80e2a903da37c24cbe53e"
+    },
+    "l2": {
+      "report.json": "133505f07d52347e3550d22e7a6dc43e098906a311763c366474ecbb85f60183",
+      "report.md": "d509b32fbeaf65f11528382e51425ab0bccae0cc84cfccbd7a67baf521ecbde5"
+    },
+    "l3": {
+      "report.json": "2e56c9e8eb76883927ffb182f2f11db1afdd69e86b48e0d070faba4c83e931cd",
+      "report.md": "91caee1dc7cba6f8a02d2389a2ac03df43fb153b59c8b9d75f73d89b09acc12d"
+    },
+    "missing": {
+      "report.json": "08003d8801bbaca42e2e261ddfe38ea63d886de8d4649cb8e22bf4f2a3abab88",
+      "report.md": "c3b2f9608a062b1b79979f1c1d9dbe1c02e396c3dae0ac1736a5b95830f0d75f"
+    }
+  },
+  "generated_from": "ada429f072453cb0c32aeb7427ccfd5e57d7a1af",
+  "generated_with": "Python 3.11.18, endpoint-linux/tests/compare_golden.py run against a pristine 'git archive ada429f' tree (see its docstring)",
+  "inputs": "synthetic or replayed repository fixtures only"
+}

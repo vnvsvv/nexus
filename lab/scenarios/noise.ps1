@@ -7,7 +7,7 @@
   directory listings, text search, child processes (cmd, python, curl.exe), small file copies and
   deletes inside -WorkDir, HTTP GETs to the other VM's web server, and an occasional DNS lookup of
   a reserved test name. Every incident NEXUS raises between start_utc and end_utc of the manifest
-  is a false positive (use: nexus-eval noise --window START END).
+  is a false positive (use: python -m ml.lab noise-run).
 
   It deliberately does NOT: use -ExecutionPolicy Bypass, -enc or -EncodedCommand, write under
   C:\Lab\staging or C:\Lab\bin, or contact many ports (NX-WIN-001, -002 and -003 stay quiet).
