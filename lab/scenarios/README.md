@@ -94,16 +94,20 @@ workload.
 ### L2 build and install
 
 Build on a machine with `gcc` and network access for `pip`, from a clean
-checkout of the repository at `$REPO`. Nuitka needs `patchelf` on `PATH`; the
-pip package installs it into the venv, so put `venv/bin` on `PATH`. The
-rehearsal build used Nuitka 4.4.4, patchelf 0.19.3.0 and these versions:
+checkout of the repository. Set `REPO` to its absolute path and `VENV` once to
+an absolute path outside the repository; every command below uses them. Nuitka
+needs `patchelf` on `PATH`; the pip package installs it into the venv, so put
+`$VENV/bin` on `PATH`. The rehearsal build used Nuitka 4.4.4, patchelf
+0.19.3.0 and these versions:
 
 ```bash
-python3.11 -m venv venv
-./venv/bin/pip install nuitka==4.4.4 patchelf==0.19.3.0 pydantic==2.14.4 \
+REPO=/absolute/path/to/nexus
+VENV=$HOME/nexus-l2-build/venv
+python3.11 -m venv "$VENV"
+"$VENV/bin/pip" install nuitka==4.4.4 patchelf==0.19.3.0 pydantic==2.14.4 \
   jsonschema==4.26.0 referencing==0.37.0 PyYAML==6.0.5
-PATH=$PWD/venv/bin:$PATH PYTHONPATH=$REPO:$REPO/endpoint-linux \
-  ./venv/bin/python -m nuitka --standalone --output-filename=beacon-sim \
+PATH=$VENV/bin:$PATH PYTHONPATH=$REPO:$REPO/endpoint-linux \
+  "$VENV/bin/python" -m nuitka --standalone --output-filename=beacon-sim \
   --output-dir=$PWD/build --assume-yes-for-downloads \
   $REPO/lab/scenarios/beacon_sim.py
 build/beacon_sim.dist/beacon-sim --help   # exit 0; without --isolated-lab: exit 2
@@ -114,10 +118,15 @@ sha256sum beacon-sim-nuitka.tar.gz build/beacon_sim.dist/beacon-sim
 The build took about 6 minutes. Install the **contents** of the `.dist`
 folder into `/lab/bin` on linux-vm-01 (as root), so that `beacon-sim` sits
 next to its `libpython3.11.so.1.0` and library folders, and record the
-SHA-256 of the archive and of `/lab/bin/beacon-sim` with the run:
+SHA-256 of the archive and of `/lab/bin/beacon-sim` with the run. First remove
+any older beacon-sim build from `/lab/bin`, including a PyInstaller
+`_internal` folder (check with `ls -la /lab/bin`). Without the two options
+below, `tar` run as root gives `/lab/bin` and its files to the build user;
+`/lab/bin` is the allowlisted path for the automatic response, so it must
+stay owned by root.
 
 ```bash
-tar -C /lab/bin -xzf beacon-sim-nuitka.tar.gz
+tar --no-same-owner --no-overwrite-dir -C /lab/bin -xzf beacon-sim-nuitka.tar.gz
 sha256sum /lab/bin/beacon-sim
 ```
 
@@ -139,11 +148,13 @@ Start L3 with the venv's **real** Python file (`readlink -f`), with the
 venv's `site-packages` on `PYTHONPATH`. Tetragon logs the path that was
 executed, so a venv symlink would appear as the symlink, while the manifest
 records the real file from `/proc/self/exe`; `compare` needs an exact match.
+L3 needs this venv, with the same packages, on linux-vm-01; `REPO` and `VENV`
+are absolute paths as in the build steps.
 
 ```bash
-cd $REPO
-PY=$(readlink -f venv/bin/python)
-SITE=$(venv/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+cd "$REPO"
+PY=$(readlink -f "$VENV/bin/python")
+SITE=$("$VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$REPO:$REPO/endpoint-linux:$SITE \
   "$PY" lab/scenarios/l3_many_ports.py --isolated-lab
 ```
