@@ -12,7 +12,7 @@ function unavailable(code:number) {
   return code ? "Unexpected gateway response (HTTP "+code+")." : "Could not read the gateway response.";
 }
 
-function Inventory({rows}:{rows:Endpoint[]}) {
+export function Inventory({rows}:{rows:Endpoint[]}) {
   const [q,setQ]=useState(""), [sensor,setSensor]=useState(""), [runMode,setMode]=useState("");
   const clear=()=>{setQ("");setSensor("");setMode("");};
   const filtered=rows.filter(row=>matchesEndpoint(row,q,sensor,runMode));
@@ -29,12 +29,13 @@ function Inventory({rows}:{rows:Endpoint[]}) {
     </div>
     <Page key={JSON.stringify([q,sensor,runMode])} items={filtered} empty="No endpoints reported"
       clear={q||sensor||runMode?clear:undefined}
-      columns={["Endpoint","IP address","Last heartbeat","Clock offset","Sensor","Mode","Agent"]}
+      columns={["Endpoint","IP address","Last heartbeat","Clock offset","Events per minute","Sensor","Mode","Agent"]}
       render={(e,index)=><tr key={e.endpoint_id??index}>
         <td data-label="Endpoint"><b>{e.endpoint_id||"Unknown"}</b><small>{e.os || "Unknown OS"}</small></td>
         <td data-label="IP address" className="ip">{e.ip_addresses?.length ? e.ip_addresses.map(ip=><div key={ip}>{ip}</div>) : "—"}</td>
         <td data-label="Last heartbeat"><time>{utcLabel(e.last_heartbeat_utc)}</time></td>
         <td data-label="Clock offset">{Number.isFinite(e.clock_offset_ms)?e.clock_offset_ms+" ms":"—"}</td>
+        <td data-label="Events per minute">Not reported</td>
         <td data-label="Sensor"><Badge value={e.sensor_status||"Unknown"}/></td>
         <td data-label="Mode"><Badge value={e.dry_run===true?"simulation":e.dry_run===false?"live":"unknown"} label={mode(e.dry_run)}/></td>
         <td data-label="Agent">{e.agent_version||"—"}</td>

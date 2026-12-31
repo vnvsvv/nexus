@@ -10,7 +10,7 @@ After installing dependencies with `npm ci` in `dashboard/`, run `npm run demo` 
 
 ## Endpoint monitoring and guided review
 
-Open `/endpoints` (production `/ui/endpoints`). Gateway totals use the mock server's numeric keys from `GET /stats`. Model version and server time come from `GET /health`. The inventory reads `GET /endpoints`. Refresh requests a new snapshot. A missing route affects its own panel only. Missing counters stay unknown and a last reported sensor state does not establish continuous detection. See [field request](CONTRACT-CHANGE-REQUEST.md) for events per minute.
+Open `/endpoints` (production `/ui/endpoints`). Gateway totals use the mock server's numeric keys from `GET /stats`. Model version and server time come from `GET /health`. The inventory reads `GET /endpoints`. Refresh requests a new snapshot. A missing route affects its own panel only. Missing counters stay unknown and a last reported sensor state does not establish continuous detection. Events per minute shows **Not reported** for every endpoint. The agents and gateway do not currently supply this reading through the inventory API.
 
 The interactive demo supplies synthetic monitoring data. In fixture mode, use the shared mock server and an example heartbeat. For gateway verification, compare each read with its authenticated API response, including a zero offset, a missing mode and an unavailable route. The server on main at be7d791 still lacks the three monitoring routes.
 

@@ -2,6 +2,8 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {createServer} from "vite";
+import {createElement} from "react";
+import {renderToStaticMarkup} from "react-dom/server";
 
 const heartbeat=JSON.parse(await readFile(new URL("../../contracts/fixtures/heartbeat_example.json",import.meta.url)));
 
@@ -23,6 +25,14 @@ test("endpoint monitoring", async t=>{
     for(const invalid of [null, undefined, "0", NaN, -1, 0.2]) {
       assert.equal(counter({endpoints:invalid},"endpoints"),"—");
     }
+  });
+  await t.test("inventory never infers an event rate from heartbeat data",async()=>{
+    const {Inventory}=await vite.ssrLoadModule("/src/Endpoints.tsx");
+    const rows=[row,{endpoint_id:"no-rate",clock_offset_ms:0}];
+    const html=renderToStaticMarkup(createElement(Inventory,{rows}));
+    assert.match(html,/<th scope="col">Events per minute<\/th>/);
+    assert.equal(html.split('<td data-label="Events per minute">Not reported</td>').length-1,rows.length);
+    assert.match(html,/0 ms/);
   });
   await t.test("search intersects sensor state and mode",()=>{
     for(const q of ["VM-01",row.ip_addresses[0],row.agent_version]) {
