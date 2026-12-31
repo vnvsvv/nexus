@@ -3,7 +3,7 @@
 # Expected NEXUS outcome: zero incidents. Every incident raised during a noise-only run is a false positive.
 #
 # When it ends (time up, Ctrl+C or SIGTERM) it writes a NOISE manifest with the same fields as noise.ps1 to
-# $NEXUS_MANIFEST_DIR (default /lab/manifests), so `nexus-eval noise --window START END` can use it.
+# $NEXUS_MANIFEST_DIR (default /lab/manifests), so `python -m ml.lab noise-run` can use it.
 # No sleep goes past the end time. Options (environment variables; the defaults are the lab values):
 #   NEXUS_TARGET        web server of the other VM          (default 192.168.20.10)
 #   NEXUS_PORT          its port                            (default 8443)

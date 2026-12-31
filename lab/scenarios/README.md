@@ -15,7 +15,7 @@ Run order for the final demo: L1 (story), W1 (cross-OS parity + gaps), L2 (autom
 
 Benign noise generator (`noise.sh` / `noise.ps1`): loops of `ls`/`dir`, `grep`/`Select-String`, file copies and deletes in a work folder (`noise.ps1`: `C:\Lab\noise`, or `-WorkDir $env:TEMP\nexus-noise` for extra lab realism), HTTP GETs to the other VM's web server, an occasional DNS lookup of `noise.nexus.test`, every 2–10 s, for the duration of an evaluation run. Expected: zero incidents.
 
-`noise.ps1` (Windows PowerShell 5.1, unelevated, **not yet run on a real Windows machine**) writes `C:\Lab\manifests\NOISE-<start>.json` with `start_utc`, `end_utc`, `expected_incidents: 0` and counters, so `nexus-eval noise --window START END` can use it. It avoids `-ExecutionPolicy Bypass`, `-enc`, `C:\Lab\staging`, `C:\Lab\bin` and many-port connections so NX-WIN-001/002/003 stay quiet. Run: `Unblock-File C:\Lab\scenarios\noise.ps1; powershell -NoProfile -ExecutionPolicy RemoteSigned -File C:\Lab\scenarios\noise.ps1 -Minutes 60`.
+`noise.ps1` (Windows PowerShell 5.1, unelevated, **not yet run on a real Windows machine**) writes `C:\Lab\manifests\NOISE-<start>.json` with `start_utc`, `end_utc`, `expected_incidents: 0` and counters, so `python -m ml.lab noise-run` can use it (inputs: see `ml/README.md`). It avoids `-ExecutionPolicy Bypass`, `-enc`, `C:\Lab\staging`, `C:\Lab\bin` and many-port connections so NX-WIN-001/002/003 stay quiet. Run: `Unblock-File C:\Lab\scenarios\noise.ps1; powershell -NoProfile -ExecutionPolicy RemoteSigned -File C:\Lab\scenarios\noise.ps1 -Minutes 60`.
 
 `noise.sh` (Linux, bash 5 and GNU `date`, **not yet run in the lab**) writes the same NOISE manifest (same fields, names, order and UTC time format as `noise.ps1`) when it ends, also on Ctrl+C or SIGTERM (exit code 130 or 143). Like the Linux scenarios it writes a new private file (mode 0600) `NOISE-<start>-<random>.json` in `/lab/manifests` (created with mode 0700 if missing) and never overwrites an existing one. `root_binary` is the bash that runs the script; `work_dir` is `/tmp`; `counts` has the same keys as `noise.ps1`, with `dns` always 0 because the Linux script does no lookups. The counts are actions attempted; `http_ok` and `http_fail` come from curl's exit status. Run: `NEXUS_ENDPOINT_ID=linux-vm-01 ./noise.sh 60`. Options, all environment variables with the lab values as defaults:
 
@@ -28,7 +28,7 @@ Benign noise generator (`noise.sh` / `noise.ps1`): loops of `ls`/`dir`, `grep`/`
 | `NEXUS_WORK_DIR` | `/tmp` | folder for the small file copy and delete |
 | `NEXUS_NOISE_SECONDS` | (minutes x 60) | run for this many seconds; for tests and development only |
 
-Both scripts now stop at the requested time: a sleep is cut short at the end time, and `start_utc` and the end time come from the same instant. `end_utc - start_utc` is therefore the requested minutes plus at most the action in progress (a `curl` waits up to 3 s) and a few tens of milliseconds of shell overhead. A run of exactly 60 minutes can still be a few milliseconds over 3600 s; `ml.lab noise-run` accepts 1800 to 3600 s, so use 59 minutes or less when the window must pass that check. Offline test of `noise.sh` (a closed localhost port, no lab target): `PYTHONPATH=.:endpoint-linux python -m pytest -q endpoint-linux/tests/test_noise_scenario.py`. `noise.ps1` has not been run after this change.
+Both scripts now stop at the requested time: a sleep is cut short at the end time, and `start_utc` and the end time come from the same instant. `end_utc - start_utc` is therefore the requested minutes plus at most the action in progress (a `curl` waits up to 3 s) and a few tens of milliseconds of shell overhead. A run of exactly 60 minutes can still be a few milliseconds over 3600 s; `ml.lab noise-run` accepts 1800 to 3615 s, so a 60-minute run is fine. `noise-run` counts every incident of that endpoint in the window, so use it only for noise-only runs, and detection must be running for the whole window or 0 incidents proves nothing. Offline test of `noise.sh` (a closed localhost port, no lab target): `PYTHONPATH=.:endpoint-linux python -m pytest -q endpoint-linux/tests/test_noise_scenario.py`. `noise.ps1` has not been run after this change.
 
 ## L1 on the isolated lab
 
@@ -89,6 +89,70 @@ identity. The executable build and sensor observation still need lab
 verification. The writers leave expected incident root unknown because
 Core can choose an ancestor of the workload.
 
+### Receiver for L2 and L3 (`tcp_receiver.py`)
+
+Start this on windows-vm-01 (Python 3.11, standard library only) **before**
+running L2 or L3. It binds only to `192.168.20.10`, ports `9000` and
+`9100-9129`, and closes any connection that does not come from
+`192.168.10.10`. Accepted connections are read up to 1024 bytes for at most
+2 s and discarded. It sends nothing and writes no files. At most 16
+connections are open at once and 500 are accepted per run. No option changes
+an address or a port. If any of the 31 ports cannot be bound it closes the
+others, names the port on stderr and exits 1. The `ready:` line is printed
+only when all 31 ports are listening. It uses `SO_EXCLUSIVEADDRUSE` on
+Windows. The summary at the end, also after Ctrl+C, lists per port the
+connections accepted, rejected by source and dropped by a cap.
+
+```powershell
+python C:\Lab\scenarios\tcp_receiver.py --seconds 600
+```
+
+`--seconds` is required (1 to 3600). Choose a time that covers the whole run,
+then run L2 and L3 on the Linux VM after the `ready:` line appears.
+
+Windows Firewall needs a temporary inbound rule. Run in an elevated
+PowerShell on windows-vm-01, before starting the receiver:
+
+```powershell
+New-NetFirewallRule -DisplayName "NEXUS L2-L3 receiver (temporary)" `
+  -Direction Inbound -Action Allow -Protocol TCP `
+  -LocalAddress 192.168.20.10 -RemoteAddress 192.168.10.10 `
+  -LocalPort 9000,9100-9129 -Profile Any
+```
+
+Create this allow rule **before** the first start of the receiver. If
+Windows still shows a prompt about Python, do not click Allow (that opens
+Python to every source) and do not click Cancel (that creates block rules,
+which override our allow rule). Stop the receiver and check the rules first.
+
+Before each run, check that there is no inbound block rule for Python:
+
+```powershell
+Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True | Get-NetFirewallApplicationFilter | Where-Object Program -like '*python*'
+```
+
+It should print nothing. If it prints a rule, check that it is the one
+Windows created for Python, then remove only that rule.
+
+After the `ready:` line and before L2 or L3, check one port from linux-vm-01.
+This adds one accepted connection to port 9000's count:
+
+```bash
+timeout 3 bash -c '</dev/tcp/192.168.20.10/9000' && echo open
+```
+
+These commands have not been tested on Windows.
+
+Remove it as soon as the run is over, and check that it is gone:
+
+```powershell
+Remove-NetFirewallRule -DisplayName "NEXUS L2-L3 receiver (temporary)"
+Get-NetFirewallRule -DisplayName "NEXUS L2-L3 receiver (temporary)" -ErrorAction SilentlyContinue
+```
+
+The receiver has been tested only on loopback (see below). It has not been
+run on Windows.
+
 ### Offline verification
 
 Run the offline tests from the repository root after installing the shared
@@ -97,6 +161,7 @@ contracts, Core and test dependencies.
 ```sh
 export PYTHONPATH=.:endpoint-linux:endpoint-core
 python -m pytest -q endpoint-linux/tests/test_m8_scenarios.py endpoint-linux/tests/test_eval_m8.py
+python -m pytest -q endpoint-linux/tests/test_tcp_receiver.py   # receiver, loopback only
 ```
 
 The scenario tests replace the sockets and pacing with test doubles.
