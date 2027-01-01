@@ -16,7 +16,15 @@ python -m pip install -e ".[tools]"
 python -m pip install -e ./endpoint-core
 ```
 
-Follow the live Tetragon export from the repository root.
+`main.py` has two modes:
+
+- Without `--jsonl-out`, it runs the **live agent**: Tetragon log, then
+  Endpoint Core's shared agent (process graph, rules, incidents, durable
+  store), then the gateway. See [Live agent](#live-agent).
+- With `--jsonl-out`, it writes HostEvents to a file, with no detection and
+  no server. This mode is unchanged.
+
+Follow the live Tetragon export into a file from the repository root.
 
 ```bash
 capture_dir=$(mktemp -d)
@@ -24,7 +32,7 @@ python endpoint-linux/main.py --jsonl-out "$capture_dir/events.jsonl"
 ```
 
 Use `--tetragon-log PATH` and `--endpoint-id ID` to override
-`NEXUS_TETRAGON_LOG` and `NEXUS_ENDPOINT_ID`. The runner starts at byte zero
+`NEXUS_TETRAGON_LOG` and `NEXUS_ENDPOINT_ID`. With `--jsonl-out`, the runner starts at byte zero
 and follows the log until interrupted. Add `--replay` to stop at EOF.
 The output file must be new. The runner creates it with mode `0600` and
 omits command lines by default. Diagnostics log reasons without raw event
@@ -76,13 +84,76 @@ archives.
 
 ### Restart replay
 
-A restart reads the current export from byte zero and generates fresh event
-IDs. A stable ID would need to distinguish individual raw records as well as
+With `--jsonl-out` (and the adapter's default), a restart reads the current
+export from byte zero and generates fresh event IDs. The live agent starts at
+the end instead (see below). A stable ID would need to distinguish individual raw records as well as
 multiple events from one record, such as a combined read/write check. A raw
 content hash can merge identical observations, and `raw_ref` includes file
 coordinates and a generation counter that starts over on restart. A durable
 checkpoint would need a way to validate the file and offset after rotation
 and advance only after the consumer has durably accepted the events.
+
+### Live agent
+
+```bash
+python endpoint-linux/main.py --env-file /etc/nexus/agent.env
+```
+
+The settings are Endpoint Core's `NEXUS_*` variables, listed in
+[endpoint-core/.env.example](../endpoint-core/.env.example). Start from this
+package's [.env.example](.env.example), with placeholders only. The live
+agent reads `NEXUS_ENDPOINT_TOKEN_FILE` (preferred) or `NEXUS_ENDPOINT_TOKEN`,
+and `NEXUS_CA_BUNDLE`. It does not read the manual sender's `NEXUS_TOKEN` or
+`NEXUS_CA_FILE`.
+
+`--env-file` follows the same rules as the Windows agent: only `NEXUS_NAME=value`
+lines and comments are accepted, values are taken literally, and a variable
+that is already set in the environment wins. `NEXUS_TETRAGON_LOG` can also be
+set there. `--endpoint-id` must match `NEXUS_ENDPOINT_ID` if given. `--replay`
+is refused without `--jsonl-out`.
+
+What the agent does:
+
+- **Where it starts reading.** It reads the Tetragon log from its **end**.
+  Lines already in the log are never read. If the last line is incomplete, its
+  rest is skipped and counted as `partial_line_at_start`. If the log does not
+  exist yet, the agent logs `waiting_for_log` and reads the log from its start
+  once it appears. After a rotation, the new file is read from its start. A
+  truncated (copytruncate) file is also read again from its start.
+- **The `ready` line.** It logs
+  `{"status": "ready", "mode": "live", "endpoint_id": ...}` once the start
+  position is set. **Start a scenario only after this line.**
+- **Stopping.** SIGINT (Ctrl+C) and SIGTERM stop it cleanly. It logs a
+  `stopped` line with its counters and the adapter's losses: the records that
+  did not become an event, by fixed reason code.
+- **What it doesn't do.** It runs no response action and polls no command.
+  `NEXUS_DRY_RUN` stays `true` by default.
+- **Logs.** They are JSON lines on stderr. An exception is named by its type
+  only. The adapter's diagnostics keep only the sensor and the reason: never
+  the raw record, command lines or the token. Core's own lines can contain
+  folder paths and process instance IDs.
+- **Exit codes:**
+  - `0`: stopped by a signal.
+  - `2`: a configuration error. The message names the setting, never its value.
+  - `1`: the Tetragon log exists but cannot be read (for example without
+    root), or the store cannot be used (for example another agent holds it).
+
+Limits:
+
+- **Activity while the agent is stopped is not seen**, and neither is anything
+  written before it started. A restart does not send the earlier incidents
+  again: the store keeps what was delivered, and the old log lines are not
+  read again.
+- A process that started before the agent has no start event. If it is part
+  of a detection, Core shows it as a placeholder with its gaps, for example
+  `PARENT_NOT_OBSERVED`; no parent or start event is made up. NX-LIN-001 and
+  NX-LIN-003 need the start event, so they cannot fire for such a process;
+  NX-LIN-002 can.
+- The rotation limits above apply unchanged.
+- This mode is tested with synthetic Tetragon records and the repository's mock
+  server, plus **one live L1 smoke test** in the lab. See
+  [Live agent in the lab](#live-agent-in-the-lab) for the result and for what
+  is still not tested live.
 
 ## Test with fixtures
 
@@ -285,6 +356,34 @@ python endpoint-linux/tools/post_manual_incident.py \
 unset NEXUS_TOKEN
 ```
 
+To point the live agent at the mock, start the mock as above. The Tetragon
+log is readable by root only, so the agent runs as root, and its token file
+must be owned by root with mode 600. Keep the settings, the token file and the
+store in a folder that only root can access, outside `/lab`:
+
+```bash
+sudo install -d -m 700 /root/nexus-mock
+printf 'devtoken\n' | sudo tee /root/nexus-mock/endpoint.token >/dev/null
+sudo chmod 600 /root/nexus-mock/endpoint.token
+sudo tee /root/nexus-mock/agent.env >/dev/null <<EOF
+NEXUS_ENDPOINT_ID=linux-vm-01
+NEXUS_TETRAGON_LOG=/var/log/tetragon/tetragon.log
+NEXUS_SERVER_URL=http://127.0.0.1:8000/api/v1
+NEXUS_ALLOW_INSECURE_HTTP=1
+NEXUS_ENDPOINT_TOKEN_FILE=/root/nexus-mock/endpoint.token
+NEXUS_STORE_PATH=/root/nexus-mock/agent.db
+NEXUS_RULES_DIR=$PWD/contracts/rules
+NEXUS_HOST_IPS=192.168.10.10
+NEXUS_DRY_RUN=true
+EOF
+sudo env PYTHONPATH="$PWD:$PWD/endpoint-linux" "$(command -v python)" \
+  endpoint-linux/main.py --env-file /root/nexus-mock/agent.env
+```
+
+`devtoken` is the mock's public test token: never use it for the real gateway.
+The mock keeps incidents in memory only. `curl -s -H 'Authorization: Bearer
+devtoken' http://127.0.0.1:8000/api/v1/incidents` lists what it received.
+
 ## Run in the lab
 
 Use an account that can read Tetragon's file export. Enable the repository TCP
@@ -295,6 +394,32 @@ observations agreed with independent curl and server measurements. Routed
 Linux-to-Windows and IPv6 traffic, fallback identity with genuine sensor
 data, and live log rotation remain unverified.
 [Tetragon policies](../lab/tetragon-policies/README.md)
+
+### Live agent in the lab
+
+The Tetragon log is readable by root only, so the lab run needs root:
+
+1. Start the agent as root on linux-vm-01, with the gateway's settings in its
+   env file (HTTPS, `NEXUS_CA_BUNDLE`, a root-owned token file with mode 600).
+2. Wait for the `ready` line.
+3. Open a **new terminal** and run the scenario there. The agent sees only
+   what happens after `ready`: a process that started earlier, including the
+   shell the scenario is started from, appears at most as a placeholder.
+4. Stop the agent with Ctrl+C or SIGTERM after the incident has been
+   delivered. Activity while the agent is stopped is not seen.
+
+**Live test, 2027-01-01.** One L1 run at 12:37:20Z with a live Tetragon, the
+agent at commit `3a2be73` and the server at `cd6e185`. linux-vm-01, nexus-gw
+and windows-vm-01 all ran on one laptop, and the receiver was
+`l1_receiver.py` on 192.168.20.10:8443.
+
+- NX-LIN-001 fired, and the agent sent one incident automatically over TLS with
+  the endpoint token: 1 delivery attempt, 1 delivered, no transient failures.
+- The agent's telemetry line showed no losses.
+- The server showed high confidence and 1 matched connection.
+
+This is a lab smoke test, not evaluation evidence. Still not tested live: L2,
+L3, log rotation, a restart during activity, long runs and the noise run.
 
 ### Gate G1
 
