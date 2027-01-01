@@ -23,6 +23,8 @@ jobs:
       - run: pytest -q endpoint-core
       - name: Linux endpoint regression tests
         run: PYTHONPATH=.:endpoint-linux pytest -q endpoint-linux/tests
+      - name: Windows endpoint tests (saved XML; the live event log reader needs Windows)
+        run: pytest -q endpoint-windows/tests
       - name: ML tests
         if: hashFiles('ml/**') != ''
         run: pytest -q ml

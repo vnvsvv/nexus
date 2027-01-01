@@ -7,7 +7,7 @@
   directory listings, text search, child processes (cmd, python, curl.exe), small file copies and
   deletes inside -WorkDir, HTTP GETs to the other VM's web server, and an occasional DNS lookup of
   a reserved test name. Every incident NEXUS raises between start_utc and end_utc of the manifest
-  is a false positive (use: nexus-eval noise --window START END).
+  is a false positive (use: python -m ml.lab noise-run).
 
   It deliberately does NOT: use -ExecutionPolicy Bypass, -enc or -EncodedCommand, write under
   C:\Lab\staging or C:\Lab\bin, or contact many ports (NX-WIN-001, -002 and -003 stay quiet).
@@ -35,8 +35,9 @@ param(
 $ErrorActionPreference = "SilentlyContinue"
 New-Item -ItemType Directory -Force -Path $WorkDir, "C:\Lab\manifests" | Out-Null
 $now = { (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ") }
-$startUtc = & $now
-$end = (Get-Date).AddMinutes($Minutes)
+$startTime = Get-Date
+$startUtc = $startTime.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+$end = $startTime.AddMinutes($Minutes)   # same instant as start_utc: the run never lasts longer than -Minutes by design
 $url = "http://${Target}:${Port}/"
 $python = Get-Command python -ErrorAction SilentlyContinue
 $counts = [ordered]@{ iterations = 0; cmd = 0; python = 0; curl = 0; file_copy = 0; file_delete = 0; dns = 0; http_ok = 0; http_fail = 0 }
@@ -77,7 +78,11 @@ try {
             $counts.dns++
         }
 
-        Start-Sleep -Seconds (Get-Random -Minimum $MinDelay -Maximum ($MaxDelay + 1))
+        # sleep MinDelay..MaxDelay seconds, but never past the end time
+        $remainingMs = [Math]::Floor(($end - (Get-Date)).TotalMilliseconds)
+        if ($remainingMs -le 0) { break }
+        $delayMs = (Get-Random -Minimum $MinDelay -Maximum ($MaxDelay + 1)) * 1000
+        Start-Sleep -Milliseconds ([int][Math]::Min($delayMs, $remainingMs))
     }
 }
 finally {

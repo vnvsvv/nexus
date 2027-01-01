@@ -1,0 +1,12 @@
+{
+  "source": "https://www.kaggle.com/datasets/bhuvanshbehal/nf-cse-cic-ids2018-v2",
+  "archive_sha256": "09398d66ac13d40916ebcf1e3bb46ebc39bed8b81594758c08ac0b4f80c50fe7",
+  "population": {
+    "0": 16635567,
+    "1": 2258141
+  },
+  "size": 100000,
+  "attacks": 11952,
+  "seed": 42,
+  "scheme": "uniform priority sample stratified by binary Label; proportional allocation"
+}

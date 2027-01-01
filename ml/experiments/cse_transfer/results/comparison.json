@@ -1,0 +1,126 @@
+{
+  "validation": {
+    "rf": {
+      "precision": 0.8999558164489049,
+      "recall": 1.0,
+      "f1": 0.9473439420617256,
+      "test_fpr": 0.004603770735121978,
+      "accuracy": 0.995579306132353,
+      "confusion_matrix": [
+        [
+          342698,
+          1585
+        ],
+        [
+          0,
+          14258
+        ]
+      ],
+      "roc_auc": 0.9997583203352242,
+      "average_precision": 0.9927520522335899,
+      "attack_family_recall": {
+        "Analysis": 1.0,
+        "Backdoor": 1.0,
+        "DoS": 1.0,
+        "Exploits": 1.0,
+        "Fuzzers": 1.0,
+        "Generic": 1.0,
+        "Reconnaissance": 1.0,
+        "Shellcode": 1.0,
+        "Worms": 1.0
+      }
+    },
+    "xgb": {
+      "precision": 0.9005053695514845,
+      "recall": 0.9997895918081078,
+      "f1": 0.9475538420632811,
+      "test_fpr": 0.004574724862976098,
+      "accuracy": 0.9955988297014846,
+      "confusion_matrix": [
+        [
+          342708,
+          1575
+        ],
+        [
+          3,
+          14255
+        ]
+      ],
+      "roc_auc": 0.9997366302517683,
+      "average_precision": 0.992828918137589,
+      "attack_family_recall": {
+        "Analysis": 1.0,
+        "Backdoor": 1.0,
+        "DoS": 1.0,
+        "Exploits": 0.9993689524610854,
+        "Fuzzers": 1.0,
+        "Generic": 1.0,
+        "Reconnaissance": 1.0,
+        "Shellcode": 1.0,
+        "Worms": 1.0
+      }
+    }
+  },
+  "test": {
+    "rf": {
+      "precision": 0.8976263929988038,
+      "recall": 0.9999298639360359,
+      "f1": 0.946020370923327,
+      "test_fpr": 0.0047228450930046125,
+      "accuracy": 0.99546217737392,
+      "confusion_matrix": [
+        [
+          342658,
+          1626
+        ],
+        [
+          1,
+          14257
+        ]
+      ],
+      "roc_auc": 0.999768196360588,
+      "average_precision": 0.9933330122472168,
+      "attack_family_recall": {
+        "Analysis": 1.0,
+        "Backdoor": 1.0,
+        "DoS": 1.0,
+        "Exploits": 1.0,
+        "Fuzzers": 0.9997007779772591,
+        "Generic": 1.0,
+        "Reconnaissance": 1.0,
+        "Shellcode": 1.0,
+        "Worms": 1.0
+      }
+    },
+    "xgb": {
+      "precision": 0.8980530527376976,
+      "recall": 0.9996493196801796,
+      "f1": 0.9461316339739122,
+      "test_fpr": 0.004699608462780728,
+      "accuracy": 0.9954733336680222,
+      "confusion_matrix": [
+        [
+          342666,
+          1618
+        ],
+        [
+          5,
+          14253
+        ]
+      ],
+      "roc_auc": 0.9997211591131612,
+      "average_precision": 0.9923067078954987,
+      "attack_family_recall": {
+        "Analysis": 1.0,
+        "Backdoor": 1.0,
+        "DoS": 1.0,
+        "Exploits": 0.9989464812473662,
+        "Fuzzers": 1.0,
+        "Generic": 1.0,
+        "Reconnaissance": 1.0,
+        "Shellcode": 1.0,
+        "Worms": 1.0
+      }
+    }
+  }
+}

@@ -2,6 +2,7 @@
 httpx.MockTransport for the server. Nothing here is Gate G1 evidence: no sensor, lab or live server is involved."""
 from __future__ import annotations
 
+import json
 import logging
 import socket
 import threading
@@ -355,3 +356,17 @@ def test_route_addresses(monkeypatch, resolved, local, expected):
                         lambda *a, **k: [(family, socket.SOCK_DGRAM, 17, "", (ip, 8443)) for family, ip in resolved])
     monkeypatch.setattr(agent_module.socket, "socket", Probe)
     assert route_addresses("https://server.invalid:8443/api/v1") == expected
+
+
+def test_refused_events_and_the_adapters_losses_are_logged_as_data_loss(tmp_path, caplog):
+    bad = l1_events()[0].model_copy(update={"timestamp_utc": "SECRET-not-a-time"})
+    adapter = Adapter()
+    adapter.losses = lambda: {"records_rejected": 3, "records_missed": 0}
+    agent = build(tmp_path, adapter)
+    with caplog.at_level(logging.INFO, logger="nexus_endpoint_core.telemetry"):
+        agent.on_events([bad])
+        agent._io_step()
+    agent.close()
+    record = [json.loads(r.getMessage()) for r in caplog.records if "endpoint_telemetry" in r.getMessage()][-1]
+    assert record["data_loss"]["runtime"] == {"records_rejected": 3, "events_rejected": 1}
+    assert record["sensor_status"] == "ok" and "SECRET" not in caplog.text

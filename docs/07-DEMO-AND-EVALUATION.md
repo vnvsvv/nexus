@@ -28,7 +28,9 @@ Principle: every number comes from a script and a manifest, never from eyeballin
 
 ### 2.3 Network-to-host correlation
 - Ground truth: manifest connections (dst ip/port + source-port range + time) joined to the server's `gateway_connections`.
-- Metrics: **match coverage** (expected connections with state `matched` / expected), **match precision** (matched pairs whose gateway record agrees with the manifest / matched), ambiguity rate, pending-time distribution, and **end-to-end latency** (connection start → `matched` visible; connection end → ML verdict attached).
+- Metrics: **match coverage** (expected connections with state `matched` / expected), **match precision** (automatic matches whose gateway record agrees with the manifest's full tuple, first seen within the manifest window ± the run's time tolerance / judged automatic matches), **ambiguity rate** ((`ambiguous` + analyst-pinned) / expected), pending-time distribution, and **end-to-end latency** (connection start → `matched` visible; connection end → ML verdict attached).
+- A judged automatic match is one credited to an expected connection, or one that took an expected connection's gateway record for another host connection (counted as wrong). Left out of both sides of precision, and listed with counts: analyst pins (`basis: inferred`), matches of refused or timed-out attempts, matches the evaluator cannot judge (gateway record of no manifest connection, or of one with no tied incident connection) and matches whose join to the manifest is unresolved. Full rules: `endpoint-linux/nexus_eval/README.md`, `nexus-eval correlation`.
+- Pending-time distribution and end-to-end latency are reported as "not measured": a saved incident view keeps only the last update time of each correlation.
 - Stress: L3 (30 connections in 6 s) ×3; deliberate port-reuse test (same source port twice within `T`) to show `ambiguous`.
 
 ### 2.4 ML IDS

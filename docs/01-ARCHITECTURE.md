@@ -107,7 +107,7 @@ React 18 + Vite + TypeScript. Pages: Incidents list (live via SSE) → Incident 
 | Hypervisor | VirtualBox 7.x (free, scripted via `VBoxManage`, "Internal Network" = fully isolated). VMware Workstation Pro (free for personal use) is acceptable if a member prefers it; keep the same addressing. |
 | Lab host | Omar's and Rakan's laptops (16 GB). Three VMs: gateway (2 vCPU, 3 GB), Linux endpoint (2 vCPU, 2 GB, Ubuntu 24.04 LTS), Windows endpoint (2 vCPU, 4 GB, Windows 11 Enterprise Evaluation). Export OVAs after Week 1 so both laptops hold identical labs. |
 | Gateway NICs | `ens-lin` internal net `nexus-lin` 192.168.10.1/24; `ens-win` internal net `nexus-win` 192.168.20.1/24; `ens-ext` NAT (internet for apt/pip/TI only); `ens-mgmt` host-only 192.168.56.10/24 (SSH, dashboard from the laptop). |
-| Endpoints | Static IPs `.10`, default gateway `.1`, DNS = gateway (dnsmasq, forwards to upstream via NAT; can be disabled for fully isolated runs). Hosts entry `nexus-server` → the gateway IP on their own subnet. |
+| Endpoints | Static IPs `.10`, default gateway `.1`, DNS = gateway (dnsmasq, forwards to upstream via NAT; can be disabled for fully isolated runs). Hosts entry `nexus-server` → 192.168.10.1 on both endpoints (the only address the API listens on). |
 | Routing | `net.ipv4.ip_forward=1`; nftables: forward between internal nets allowed and logged by conntrack; masquerade **only** on `ens-ext`; management interface never forwarded. |
 | Time | chrony on gateway as server; endpoints sync to it (`makestep` enabled). Windows: `w32tm /config /manualpeerlist:192.168.20.1 /syncfromflags:manual`. |
 | Capture | NFStream on `ens-lin` and `ens-win` only. conntrack covers everything routed. |

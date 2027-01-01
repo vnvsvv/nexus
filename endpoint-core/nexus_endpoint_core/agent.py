@@ -63,7 +63,10 @@ _LOG_EVERY = 1000
 
 class Adapter(Protocol):
     def events(self) -> Iterator[HostEvent]:
-        """A blocking stream of normalized events for this endpoint. It should not end while the sensor is alive."""
+        """A blocking stream of normalized events for this endpoint. It should not end while the sensor is alive.
+
+        An adapter may also have ``losses() -> Mapping[str, int]``: counts of sensor records that did not become an event.
+        They are logged under ``data_loss`` and must hold fixed names only."""
 
 
 def route_addresses(server_url: str) -> tuple[str, ...]:
@@ -129,7 +132,7 @@ class Agent:
             self._offset = ClockOffset()
             self._telemetry = Telemetry(self.store, delivery_totals=lambda: self._deliverer.totals,
                                         paused_until_ms=lambda: self._deliverer.paused_until_ms,
-                                        builder_stats=self.builder.stats)
+                                        builder_stats=self.builder.stats, runtime_losses=self._losses)
             if ip_addresses is None:
                 ip_addresses = ((lambda: config.host_ips) if config.host_ips
                                 else (lambda: route_addresses(config.server_url)))
@@ -208,6 +211,12 @@ class Agent:
     def counters(self) -> Mapping[str, int]:
         """The runtime's own counts: events_processed, events_rejected, event_errors, reader_stalls, *_errors."""
         return MappingProxyType(dict(self._counters))
+
+    def _losses(self) -> dict[str, int]:
+        """For the telemetry line (I/O thread): events refused or failed here, and the adapter's own counts."""
+        own = {name: self._counters[name] for name in ("events_rejected", "event_errors")}
+        adapter_losses = getattr(self.adapter, "losses", None)
+        return {**(adapter_losses() if adapter_losses is not None else {}), **own}
 
     def close(self) -> None:
         """Stop and join the I/O thread, process what was already read, publish, close the store. Idempotent. Open

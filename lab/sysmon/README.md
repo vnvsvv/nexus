@@ -152,12 +152,13 @@ New-Item -ItemType Directory -Force C:\ProgramData\nexus | Out-Null
 Copy-Item <path to repo>\lab\sysmon\nexus-sysmon.xml C:\ProgramData\nexus\
 .\Sysmon64.exe -accepteula -i C:\ProgramData\nexus\nexus-sysmon.xml
 Add-MpPreference -ExclusionPath C:\Lab                   # lab VM only; never on the laptop
-Add-Content C:\Windows\System32\drivers\etc\hosts "192.168.20.1 nexus-server"
+Add-Content C:\Windows\System32\drivers\etc\hosts "192.168.10.1 nexus-server"   # not .20.1: the API listens on 192.168.10.1 only
+Set-Service w32time -StartupType Automatic ; Start-Service w32time
 w32tm /config /manualpeerlist:192.168.20.1 /syncfromflags:manual /update ; w32tm /resync
 ```
 Verify with the same `Get-WinEvent` commands, then run the lab checks in `docs/08-LAB-SETUP.md` §5:
 EID 3 with `Initiated`, 5-tuple and `ProcessGuid`; EID 11 for `C:\Lab\staging\*`; EID 26 for a deleted lab file;
-**no** EID 3 to 192.168.20.1 while the agent is posting; no EID 22 for `nexus-server`; no EID 11 for
+**no** EID 3 to 192.168.10.1 or 192.168.20.1 while the agent is posting; no EID 22 for `nexus-server`; no EID 11 for
 `C:\Lab\manifests\*`. Then snapshot the VM.
 
 ## 5. What the adapter reads (EID to HostEvent)
@@ -197,30 +198,16 @@ Rules the adapter must follow with these profiles (no contract change is needed 
 | O5 | Does EID 22 show up for names answered from the hosts file (`nexus-server`)? | Lab profile check in §4 |
 | O6 | Exact `UtcTime` and `Hashes` formats | Any EID 1 sample |
 
-## 6. Consuming the channel from Python (push subscription)
-Unverified sketch; confirm against pywin32 on the laptop. The callback runs on a pywin32 thread, so it only
-renders and queues; parsing happens in the adapter's generator.
-```python
-import queue
-import win32evtlog  # pywin32
-
-q: "queue.Queue[str]" = queue.Queue()
-
-def cb(action, ctx, event):
-    if action == win32evtlog.EvtSubscribeActionDeliver:
-        ctx.put(win32evtlog.EvtRender(event, win32evtlog.EvtRenderEventXml))
-    return 0
-
-sub = win32evtlog.EvtSubscribe(
-    "Microsoft-Windows-Sysmon/Operational", win32evtlog.EvtSubscribeToFutureEvents,
-    None, cb, q, None, None)
-```
-Run the agent in an elevated PowerShell for the MVP; a service wrapper (NSSM) is a stretch. Offline testing:
-`main.py --replay-xml DIR` reads XML files exported as in `SAMPLE-COLLECTION.md`.
+## 6. Consuming the channel from Python
+`endpoint-windows/windows_event_log.py` subscribes to the channel through `wevtapi.dll` (`EvtSubscribe` with a signal
+event, then `EvtNext`), without a third-party package. It pulls, so the event log is the buffer while the agent is busy,
+and it starts at new events only. Run the agent in an elevated PowerShell for the MVP; a service wrapper is a stretch.
+Offline: `main.py --replay-xml DIR` reads XML files exported as in `SAMPLE-COLLECTION.md`.
 
 ## 7. Known limitations (write these in the report)
 - Sysmon does not log file reads; the `FILE_READ_NOT_OBSERVABLE_ON_WINDOWS` gap stays.
-- Sysmon has no dropped-event counter; event loss under load cannot be measured from Sysmon itself.
+- Sysmon has no dropped-event counter; event loss inside Sysmon cannot be measured. The adapter counts what it can see:
+  records missing from the log's own numbering and Sysmon's error events (EID 255).
 - The dev profile cannot show what normal activity looks like; false-positive numbers come only from the
   lab VM with `lab/scenarios/noise.ps1`.
 - Samples committed to the public repository must follow `SAMPLE-COLLECTION.md`.

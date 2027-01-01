@@ -1,6 +1,6 @@
 import createClient from "openapi-fetch";
-import type { paths } from "./schema";
-import { fixtureMode, SessionError, type Session } from "./session";
+import type { components, paths } from "./schema";
+import { checkAfterForbidden, fixtureMode, SessionError, type Session } from "./session";
 
 const client = createClient<paths>({
   baseUrl: "/api/v1",
@@ -24,11 +24,44 @@ function checkSession(response: Response, session: Session | null) {
 }
 
 export async function listIncidents(signal: AbortSignal, session: Session | null) {
-  const { data, response } = await client.GET("/incidents", { signal });
+  const items: components["schemas"]["IncidentSummary"][] = [];
+  const seen = new Set<string>();
+  // Keep the search index bounded even during rapid SSE revalidation.
+  let total = 0, offset = 0;
+  do {
+    const {data, response} = await client.GET("/incidents", {
+      signal, params: {query: {limit: 500, offset}},
+    });
+    checkSession(response, session);
+    if (!data) throw new Response(null, {status: response.status});
+    total = data.total;
+    const before = items.length;
+    for (const item of data.items) {
+      if (seen.has(item.incident_id)) continue;
+      seen.add(item.incident_id);
+      items.push(item);
+    }
+    if (before === items.length) break;
+    offset += data.items.length;
+  } while (offset < total && offset < 2500);
+  return {items, total};
+}
+
+export async function listAlerts(signal: AbortSignal, session: Session | null) {
+  const {data, response} = await client.GET("/network/alerts", {signal, params:{query:{limit:500}}});
   checkSession(response, session);
-  if (!data) throw new Response(null, { status: response.status, statusText: response.statusText });
+  if (!data) throw new Response(null, {status: response.status});
   return data;
 }
+
+export async function listResponses(signal: AbortSignal, session: Session | null) {
+  const {data, response} = await client.GET("/response/commands", {signal, params:{query:{limit:500}}});
+  checkSession(response, session);
+  if (!data) throw new Response(null, {status: response.status});
+  return data.flatMap(({command,result}) => command ? [{command, result}] : [])
+    .sort((a,b) => Date.parse(b.command.created_utc) - Date.parse(a.command.created_utc));
+}
+
 
 export async function getIncident(id: string, signal: AbortSignal, session: Session | null) {
   const { data, response } = await client.GET("/incidents/{incident_id}", {
@@ -48,5 +81,25 @@ export async function pinCandidate(incident: string, connection: string, gateway
     headers: session ? {"X-CSRF-Token": session.csrf_token} : undefined,
   });
   checkSession(response, session);
+  if (response.status === 403 && session) await checkAfterForbidden(session);
   if (!response.ok) throw new SessionError(response.status);
+}
+
+export async function sendDryRun(body: components["schemas"]["response_command.schema"], session: Session) {
+  if (session.role !== "responder" || body.dry_run !== true) throw new SessionError(403);
+  const {response, data, error} = await client.POST("/response/commands", {
+    body, headers: {"X-CSRF-Token": session.csrf_token},
+  });
+  checkSession(response, session);
+  if (response.status === 403 && !fixtureMode) await checkAfterForbidden(session);
+  if (response.status === 503) throw new Error("Response commands are disabled on this server.");
+  if (!response.ok) {
+    const problem = error as components["schemas"]["Error"] | undefined;
+    const details = Array.isArray(problem?.details) ? problem.details.filter(d => typeof d === "string") : [];
+    throw new Error(["HTTP " + response.status, problem?.error, ...details].filter(Boolean).join(" · "));
+  }
+  if (response.status !== 201 || !data?.command_id || typeof data.dry_run !== "boolean") {
+    throw new Error("Unexpected receipt. Check response history before trying again.");
+  }
+  return data;
 }

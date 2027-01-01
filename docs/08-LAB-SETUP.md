@@ -29,7 +29,7 @@ Host-only network `vboxnet0` = 192.168.56.0/24 (VirtualBox default).
 | linux-vm-01 | ens | 192.168.10.10/24 | 192.168.10.1 | 192.168.10.1 |
 | windows-vm-01 | Ethernet | 192.168.20.10/24 | 192.168.20.1 | 192.168.20.1 |
 
-`/etc/hosts` and `C:\Windows\System32\drivers\etc\hosts`: `nexus-server` → the gateway address on that host's subnet.
+`/etc/hosts` and `C:\Windows\System32\drivers\etc\hosts`: `nexus-server` → **192.168.10.1 on both endpoints**. The API listens on that address only and the certificate names it (`server/gen_cert.sh`). `windows-vm-01` reaches it through its default gateway 192.168.20.1.
 
 Interface naming on the gateway: either accept the predictable names (`enp0s3`, `enp0s8`, `enp0s9`, `enp0s10`) and pass them to `gateway-setup.sh` via `IF_EXT=enp0s3 IF_LIN=enp0s8 IF_WIN=enp0s9 IF_MGMT=enp0s10`, or create `/etc/systemd/network/10-*.link` files to rename by MAC. The docs use the logical names.
 
@@ -53,7 +53,7 @@ On the gateway, record `conntrack -E -e NEW -o timestamp` to a file. On the Linu
 | Sysmon EID 3 includes `Initiated`, 5-tuple, ProcessGuid | | | |
 | Sysmon EID 11 for `C:\Lab\staging\*` | | | |
 | Sysmon EID 26 for a deleted `C:\Lab\` file; EID 23 absent | | | |
-| No Sysmon EID 3 to 192.168.20.1 while the agent posts; no EID 22 for `nexus-server`; no EID 11 for `C:\Lab\manifests\*` | | | |
+| No Sysmon EID 3 to 192.168.10.1 or 192.168.20.1 while the agent posts; no EID 22 for `nexus-server`; no EID 11 for `C:\Lab\manifests\*` | | | |
 | Sysmon EID 3 with `Initiated=false`: which address is local (open question O1) | Not determinable on the dev laptop (both ends were the same host); needs a cross-host run on the lab VMs | | |
 | Dev Sysmon config loaded by a real Sysmon; header says `VALIDATED YYYY-MM-DD` | Loaded; matrix passed with limits (N1 partial, no reboot test): `lab/sysmon/README.md` §3.3 | 2026-11-18 | Anas |
 | Lab Sysmon config (`nexus-sysmon.xml`) loaded on `windows-vm-01`; `UNVALIDATED` replaced by `VALIDATED YYYY-MM-DD` | | | |

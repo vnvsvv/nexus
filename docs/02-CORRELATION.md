@@ -26,7 +26,7 @@ Rules:
 - Unknown parent → create a **placeholder node** (`binary: "<unknown>"`, `placeholder: true`) and record a `gap` ("parent process not observed; agent started after it").
 - Windows, sensor-filtered starts: on the laptop dev profile Sysmon logs EID 1 only for lab-related processes, so EID 3/11/22/26 can name a ProcessGuid that has no node. The adapter creates a placeholder node for it (`binary` from `Image`, `identity_resolution="placeholder"`); the incident gets `PARENT_NOT_OBSERVED`/`IDENTITY_INFERRED` and confidence at most `medium`. A `process_exit` for an unknown `process_instance_id` is ignored.
 - A parent PID of 0 (or any non-positive `ppid`) means **unknown**: it is neither proof that a process has no parent nor a contradictory observation. A root with no parent identity always gets `PARENT_NOT_OBSERVED`.
-- Agent start: Tetragon reports pre-existing processes with `flags: procFS`; Sysmon does not. The Windows adapter seeds the graph from `psutil.process_iter()` with `placeholder: true` so parents of later events resolve (basis `inferred`).
+- Agent start: Tetragon reports pre-existing processes with `flags: procFS`; Sysmon does not. The Windows adapter does not seed the graph from a process list: a listed process has no `ProcessGuid`, so the seed could never be the parent that a later EID 1 names. Such a parent becomes a placeholder node through its `ParentProcessGuid`, with the gap `PARENT_NOT_OBSERVED`.
 
 ## 2. Endpoint graph
 
@@ -161,7 +161,7 @@ On `Matched`:
 - Add server-side relationship `NETWORK_FLOW` with `basis: observed`, `evidence: [gateway_connection_id] + flow_ids`.
 - Attach every `gateway_flows` row linked to that connection, including `ml` verdicts — **normal flows are attached too**. Flows that arrive later (expiry) trigger `incident.updated`.
 
-On `Ambiguous`: store all candidates; dashboard shows them; an analyst may pin one manually (recorded as `basis: inferred`, `note: "analyst pinned"`).
+On `Ambiguous`: store all candidates; dashboard shows them; an analyst may pin one manually (recorded as `basis: inferred`, `note: "analyst pinned"`). When a newer incident version is again `Ambiguous` for the same connection and the pinned gateway connection is still a candidate, the pin is carried to that version (`basis: inferred`, the analyst's note plus the originally pinned version); any other result for the new version stands as computed, and a wrong pin follows later versions until an unpin route exists.
 
 On `Pending`: a scheduler re-runs `correlate` for pending items whenever `connection_registry` inserts rows, and once a minute; after `W`, a connection with no strong candidate becomes `unmatched`, and `note` says why. `NO_QUALIFYING_GATEWAY_RECORD`: only weak candidates were found. `NO_GATEWAY_RECORD`: the registry recorded without interruption during the whole of [t − T, t + T], the endpoint clock offset is known, and there is no record of this IPv4 connection. `REGISTRY_COVERAGE_UNKNOWN`: every other case. `NO_GATEWAY_RECORD` does not prove that no packet reached the gateway: a connection whose first packet the gateway drops has no conntrack record either.
 
