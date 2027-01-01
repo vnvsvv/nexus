@@ -5,7 +5,7 @@ Every scenario script writes a **ground-truth manifest** (`/lab/manifests/<scena
 | ID | Endpoint | Story | Expected rule | Expected network side | Response |
 |---|---|---|---|---|---|
 | L1 | Linux | `python3` starts one Bash process. Bash runs `cat` on the lab canary and then runs `curl` to POST a fixed marker to the Windows VM on `:8443`. | NX-LIN-001 | matched connection; flow likely **benign** by ML — shown anyway | manual terminate (denied: curl not allowlisted) — demonstrates the gate |
-| L2 | Linux | `/lab/bin/beacon-sim` (a 20-line Python script copied there, compiled with `pyinstaller` or run as script) connects to Windows VM `:9000` every 5 s | NX-LIN-003 | matched; ML verdict whatever it is | **automatic terminate** (allowlisted path; dry_run=false on the lab VM) |
+| L2 | Linux | `/lab/bin/beacon-sim` (`beacon_sim.py` built with Nuitka `--standalone`, see [L2 build and install](#l2-build-and-install)) connects to Windows VM `:9000` every 5 s | NX-LIN-003 | matched; ML verdict whatever it is | **automatic terminate** (allowlisted path; dry_run=false on the lab VM) |
 | L3 | Linux | one process connects to 30 sequential ports on the Windows VM (a Python loop; no third-party tools) | NX-LIN-002 | 30 matched gateway connections; several flows may be flagged suspicious → standalone alerts linked to the incident | none |
 | W1 | Windows | `cmd` → `powershell -ExecutionPolicy Bypass -File w1_stage.ps1` → writes `C:\Lab\staging\report.zip` → `Invoke-WebRequest` to Linux VM `:8080` | NX-WIN-001 | matched; gap `FILE_READ_NOT_OBSERVABLE_ON_WINDOWS` shown | manual terminate (denied) |
 | W2 | Windows | `C:\Lab\bin\eicar.com` is **created** (Sysmon 11) and a copy of `C:\Lab\bin\lab-test.exe` (a renamed harmless console app) is executed | NX-WIN-002 (+ NX-ANY-001 on the EICAR hash if executed via a wrapper) | none required | **automatic terminate** |
@@ -85,9 +85,86 @@ process-start record shows `/lab/bin/beacon-sim` under `/lab/bin/`.
 Running `beacon_sim.py` through Python can exercise the workload but
 normally identifies the Python interpreter as the executable. The writer
 records `/proc/self/exe`, and the evaluator uses that observation to check
-identity. The executable build and sensor observation still need lab
-verification. The writers leave expected incident root unknown because
-Core can choose an ancestor of the workload.
+identity. The executable build and the sensor observation were rehearsed on
+2026-12-29 on Omar's own VM: a replayed Tetragon log, no gateway and no
+response action. They have not yet been run in the lab. The writers leave
+expected incident root unknown because Core can choose an ancestor of the
+workload.
+
+### L2 build and install
+
+Build on a machine with `gcc` and network access for `pip`, from a clean
+checkout of the repository. Set `REPO` to its absolute path and `VENV` once to
+an absolute path outside the repository; every command below uses them. Nuitka
+needs `patchelf` on `PATH`; the pip package installs it into the venv, so put
+`$VENV/bin` on `PATH`. The rehearsal build used Nuitka 4.4.4, patchelf
+0.19.3.0 and these versions:
+
+```bash
+REPO=/absolute/path/to/nexus
+VENV=$HOME/nexus-l2-build/venv
+python3.11 -m venv "$VENV"
+"$VENV/bin/pip" install nuitka==4.4.4 patchelf==0.19.3.0 pydantic==2.14.4 \
+  jsonschema==4.26.0 referencing==0.37.0 PyYAML==6.0.5
+PATH=$VENV/bin:$PATH PYTHONPATH=$REPO:$REPO/endpoint-linux \
+  "$VENV/bin/python" -m nuitka --standalone --output-filename=beacon-sim \
+  --output-dir=$PWD/build --assume-yes-for-downloads \
+  $REPO/lab/scenarios/beacon_sim.py
+build/beacon_sim.dist/beacon-sim --help   # exit 0; without --isolated-lab: exit 2
+tar -C build/beacon_sim.dist -czf beacon-sim-nuitka.tar.gz .
+sha256sum beacon-sim-nuitka.tar.gz build/beacon_sim.dist/beacon-sim
+```
+
+The build took about 6 minutes. Install the **contents** of the `.dist`
+folder into `/lab/bin` on linux-vm-01 (as root), so that `beacon-sim` sits
+next to its `libpython3.11.so.1.0` and library folders, and record the
+SHA-256 of the archive and of `/lab/bin/beacon-sim` with the run. First remove
+any older beacon-sim build from `/lab/bin`, including a PyInstaller
+`_internal` folder (check with `ls -la /lab/bin`). Without the two options
+below, `tar` run as root gives `/lab/bin` and its files to the build user;
+`/lab/bin` is the allowlisted path for the automatic response, so it must
+stay owned by root.
+
+```bash
+tar --no-same-owner --no-overwrite-dir -C /lab/bin -xzf beacon-sim-nuitka.tar.gz
+sha256sum /lab/bin/beacon-sim
+```
+
+The binary was only checked on its build host (x86_64); build it on the lab
+VM's OS.
+
+**Why not PyInstaller.** The PyInstaller `--onedir` build restarts itself
+under the same PID, so Tetragon records two process instances. In the
+rehearsal NX-LIN-003 still fired, but `nexus_eval compare` tied the manifest
+to the first instance, while the second one made the connections, and
+reported `MISSING_INCIDENT`. The Nuitka build makes one `execve` and no child
+process (checked with `strace` on `--help`). Do not use `--onefile` either:
+it is expected to run the program from a temporary folder, which would not
+match `/lab/bin/` (not tested).
+
+### Running L2 and L3
+
+Start L3 with the venv's **real** Python file (`readlink -f`), with the
+venv's `site-packages` on `PYTHONPATH`. Tetragon logs the path that was
+executed, so a venv symlink would appear as the symlink, while the manifest
+records the real file from `/proc/self/exe`; `compare` needs an exact match.
+L3 needs this venv, with the same packages, on linux-vm-01; `REPO` and `VENV`
+are absolute paths as in the build steps.
+
+```bash
+cd "$REPO"
+PY=$(readlink -f "$VENV/bin/python")
+SITE=$("$VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$REPO:$REPO/endpoint-linux:$SITE \
+  "$PY" lab/scenarios/l3_many_ports.py --isolated-lab
+```
+
+Leave **at least 3 minutes** between runs, including failed ones. Core adds
+a new detection to an open incident with the same root until 120 s after its
+last match, and the runs share the parent shell, so runs within 120 s can
+merge into one incident. In the rehearsal an L2 run's rule match came 115 s
+after the match of a failed L3 run, and L2 became new versions of the L3
+incident.
 
 ### Receiver for L2 and L3 (`tcp_receiver.py`)
 
@@ -104,11 +181,29 @@ Windows. The summary at the end, also after Ctrl+C, lists per port the
 connections accepted, rejected by source and dropped by a cap.
 
 ```powershell
-python C:\Lab\scenarios\tcp_receiver.py --seconds 600
+python C:\Lab\scenarios\tcp_receiver.py --seconds 1800
 ```
 
-`--seconds` is required (1 to 3600). Choose a time that covers the whole run,
-then run L2 and L3 on the Linux VM after the `ready:` line appears.
+`--seconds` is required (1 to 3600). 1800 s covers L2 plus three L3 runs with
+3-minute gaps; otherwise restart the receiver for each run. Run L2 and L3 on
+the Linux VM only after the `ready:` line appears, and check before each run
+that all 31 ports are still listening. On windows-vm-01 this should print 31
+(not tested on Windows):
+
+```powershell
+(Get-NetTCPConnection -State Listen -LocalAddress 192.168.20.10 | Where-Object { $_.LocalPort -eq 9000 -or ($_.LocalPort -ge 9100 -and $_.LocalPort -le 9129) } | Measure-Object).Count
+```
+
+Do not probe all 31 ports from linux-vm-01 in one loop: one process connecting
+to 15 or more ports of one host within 10 s is what NX-LIN-002 detects.
+
+A run is valid only if the receiver's summary shows `dropped_cap` 0 and
+`rejected_source` 0 in the `total` row.
+
+The receiver runs as `python.exe`, so expect it to show up in the Windows
+agent's data on windows-vm-01; that is the receiver, not a scenario. This has
+not been observed on windows-vm-01 yet. Stopping it with Ctrl+C has not been
+checked on Windows yet.
 
 Windows Firewall needs a temporary inbound rule. Run in an elevated
 PowerShell on windows-vm-01, before starting the receiver:
@@ -150,8 +245,11 @@ Remove-NetFirewallRule -DisplayName "NEXUS L2-L3 receiver (temporary)"
 Get-NetFirewallRule -DisplayName "NEXUS L2-L3 receiver (temporary)" -ErrorAction SilentlyContinue
 ```
 
-The receiver has been tested only on loopback (see below). It has not been
-run on Windows.
+The receiver's loopback tests (see below) pass on Linux, and on Windows 11
+(reported by Anas in his approval of #70). On 2026-12-29 it accepted all 3 L2
+and all 30 L3 connections in the rehearsal on Omar's own Linux VM, with both
+lab addresses on a dummy interface, so no traffic crossed a real network. It
+has not yet been run on windows-vm-01 or over the lab network.
 
 ### Offline verification
 
