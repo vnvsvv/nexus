@@ -11,9 +11,10 @@ import pwd
 import re
 import signal
 import stat
+import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import FileIO
@@ -38,6 +39,8 @@ _CHUNK_SIZE = 64 * 1024
 _HASH_LIMIT = 64 * 1024 * 1024
 _IDENTITY_TOLERANCE_NS = 10_000_000
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# Diagnostics about the log file itself, not about a record: not counted as losses.
+_FILE_DIAGNOSTICS = frozenset({"log_open_failed", "log_read_failed", "log_stat_failed"})
 # datetime.fromisoformat() can normalize malformed offset minutes.
 _TIMESTAMP = re.compile(
     r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
@@ -221,7 +224,15 @@ def _exit_info(body: dict[str, Any], attributes: dict[str, Any]) -> ExitInfo | N
 
 
 class TetragonAdapter:
-    """Follow the export in order, beginning with the existing log contents."""
+    """Follow the export in order, beginning with the existing log contents.
+
+    With ``start_at_end=True`` a log that opens at the first attempt is read
+    from its end: its existing lines are never read, and a partial last line
+    is skipped and counted. A log that opens only later, the file after a
+    rotation and a truncated file are read from their start.
+    ``on_ready`` is called once, from the reading thread, when the first log
+    is open and its start position is set.
+    """
 
     def __init__(
         self,
@@ -233,6 +244,8 @@ class TetragonAdapter:
         max_line_bytes: int = 1024 * 1024,
         identity_cache_size: int = 50_000,
         hash_cache_size: int = 4096,
+        start_at_end: bool = False,
+        on_ready: Callable[[], None] | None = None,
     ) -> None:
         if not re.fullmatch(r"[a-z0-9-]+", endpoint_id):
             raise ValueError("invalid endpoint_id")
@@ -248,12 +261,27 @@ class TetragonAdapter:
         self.max_line_bytes = max_line_bytes
         self.identity_cache_size = identity_cache_size
         self.hash_cache_size = hash_cache_size
+        self.start_at_end = start_at_end
+        self.on_ready = on_ready
+        self._losses: dict[str, int] = {}
+        self._losses_lock = threading.Lock()
         self._identities: OrderedDict[int, list[_Execution]] = OrderedDict()
         self._exits: OrderedDict[tuple[int, str], int | None] = OrderedDict()
         self._evicted_exit_ns: int | None = None
         self._hashes: OrderedDict[tuple[str, int, int, int, int, int], str] = (
             OrderedDict()
         )
+
+    def losses(self) -> dict[str, int]:
+        """Sensor records that did not become an event, by fixed reason code."""
+        with self._losses_lock:
+            return dict(self._losses)
+
+    def _report(self, reason: str, raw_ref: str, **fields: object) -> None:
+        if reason not in _FILE_DIAGNOSTICS:
+            with self._losses_lock:
+                self._losses[reason] = self._losses.get(reason, 0) + 1
+        _report(reason, raw_ref, **fields)
 
     def events(self) -> Iterator[HostEvent]:
         """Yield events in export order. Close the iterator to release its file."""
@@ -265,17 +293,17 @@ class TetragonAdapter:
                 line = raw.decode("utf-8")
                 record = json.loads(line)
             except (UnicodeError, ValueError, RecursionError):
-                _report("invalid_json", raw_ref)
+                self._report("invalid_json", raw_ref)
                 continue
             if not isinstance(record, dict):
-                _report("invalid_json_record", raw_ref)
+                self._report("invalid_json_record", raw_ref)
                 continue
             try:
                 yield from self._normalize(record, raw_ref, line)
             except _Rejected as exc:
-                _report(str(exc), raw_ref)
+                self._report(str(exc), raw_ref)
             except (ValidationError, PydanticSerializationError, UnicodeError):
-                _report("host_event_model_invalid", raw_ref)
+                self._report("host_event_model_invalid", raw_ref)
 
     def _raw_lines(self) -> Iterator[tuple[str, bytes]]:
         """Open the successor, then drain the replaced inode before switching.
@@ -288,6 +316,8 @@ class TetragonAdapter:
         try:
             generation = 0
             last_error: int | None = None
+            at_end = self.start_at_end
+            ready = False
             while True:
                 try:
                     if successor is None:
@@ -295,10 +325,13 @@ class TetragonAdapter:
                     else:
                         log, successor = successor, None
                 except OSError as exc:
+                    at_end = False
                     if not self.follow:
                         raise
                     if exc.errno != last_error:
-                        _report("log_open_failed", str(self.log_path), errno=exc.errno)
+                        self._report(
+                            "log_open_failed", str(self.log_path), errno=exc.errno
+                        )
                         last_error = exc.errno
                     time.sleep(self.poll_interval)
                     continue
@@ -313,6 +346,24 @@ class TetragonAdapter:
                     skipping = False
                     offset = start = 0
                     head = tail = b""
+                    if at_end and info.st_size:
+                        # Seed both byte checks as if the skipped bytes were read.
+                        offset = start = info.st_size
+                        head = os.pread(fd, min(64, offset), 0)
+                        tail = os.pread(fd, min(64, offset), offset - min(64, offset))
+                        log.seek(offset)
+                        if not tail.endswith(b"\n"):
+                            skipping = True
+                            self._report(
+                                "partial_line_at_start",
+                                f"{self.log_path}:{file_id[0]}:{file_id[1]}:"
+                                f"{generation}:{offset}",
+                            )
+                    at_end = False
+                    if not ready:
+                        ready = True
+                        if self.on_ready is not None:
+                            self.on_ready()
                     while True:
                         prefix = (
                             f"{self.log_path}:{file_id[0]}:{file_id[1]}:{generation}"
@@ -325,7 +376,7 @@ class TetragonAdapter:
                                 or os.pread(fd, len(tail), offset - len(tail)) != tail
                             ):
                                 if pending:
-                                    _report("incomplete_line", f"{prefix}:{start}")
+                                    self._report("incomplete_line", f"{prefix}:{start}")
                                 log.seek(0)
                                 generation += 1
                                 pending.clear()
@@ -337,7 +388,7 @@ class TetragonAdapter:
                         except OSError as exc:
                             if not self.follow:
                                 raise
-                            _report(
+                            self._report(
                                 "log_read_failed", f"{prefix}:{offset}", errno=exc.errno
                             )
                             time.sleep(self.poll_interval)
@@ -346,11 +397,11 @@ class TetragonAdapter:
                         if not chunk:
                             if not self.follow:
                                 if pending:
-                                    _report("incomplete_line", f"{prefix}:{start}")
+                                    self._report("incomplete_line", f"{prefix}:{start}")
                                 return
                             if successor is not None:
                                 if pending:
-                                    _report("incomplete_line", f"{prefix}:{start}")
+                                    self._report("incomplete_line", f"{prefix}:{start}")
                                 generation += 1
                                 break
                             try:
@@ -359,7 +410,7 @@ class TetragonAdapter:
                                 # The writer may be between rename and recreation.
                                 current = None
                             except OSError as exc:
-                                _report(
+                                self._report(
                                     "log_stat_failed",
                                     str(self.log_path),
                                     errno=exc.errno,
@@ -374,7 +425,7 @@ class TetragonAdapter:
                                         successor.close()
                                         successor = None
                                     if exc.errno != last_error:
-                                        _report(
+                                        self._report(
                                             "log_open_failed",
                                             str(self.log_path),
                                             errno=exc.errno,
@@ -399,7 +450,7 @@ class TetragonAdapter:
                             end = newline + 1 if newline >= 0 else len(chunk)
                             if not skipping:
                                 if len(pending) + end - pos > self.max_line_bytes:
-                                    _report("line_too_large", f"{prefix}:{start}")
+                                    self._report("line_too_large", f"{prefix}:{start}")
                                     pending.clear()
                                     skipping = True
                                 else:
@@ -454,7 +505,7 @@ class TetragonAdapter:
             elif event_type == "file_access":
                 files = list(_file_access(body, attributes))
         except _Rejected as exc:
-            _report(str(exc), raw_ref, raw_jsonl=raw_jsonl)
+            self._report(str(exc), raw_ref, raw_jsonl=raw_jsonl)
             return
 
         proc = _obj(body.get("process"))
@@ -481,14 +532,14 @@ class TetragonAdapter:
                 row.exec_id == exec_id and not row.active
                 for row in self._identities.get(pid, ())
             ):
-                _report("process_start_after_exit", raw_ref, raw_jsonl=raw_jsonl)
+                self._report("process_start_after_exit", raw_ref, raw_jsonl=raw_jsonl)
                 return
             if self._evicted_exit_ns is not None and (
                 event_ns <= self._evicted_exit_ns
                 or (start_ns is not None and start_ns <= self._evicted_exit_ns)
             ):
                 # We can no longer tell a delayed start from a closed execution.
-                _report(
+                self._report(
                     "process_start_before_retained_exits", raw_ref, raw_jsonl=raw_jsonl
                 )
                 return
@@ -532,7 +583,7 @@ class TetragonAdapter:
                 pid, exec_id, start_ns, event_ns, identity
             )
             if exec_id is None:
-                _report("missing_process_identity", raw_ref, raw_jsonl=raw_jsonl)
+                self._report("missing_process_identity", raw_ref, raw_jsonl=raw_jsonl)
                 return
         if exec_id is None:
             raise _Rejected("missing_process_identity")
