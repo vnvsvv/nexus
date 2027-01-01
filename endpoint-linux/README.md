@@ -151,8 +151,9 @@ Limits:
   NX-LIN-002 can.
 - The rotation limits above apply unchanged.
 - This mode is tested with synthetic Tetragon records and the repository's mock
-  server only. It has **not been validated with a live Tetragon or the
-  gateway**.
+  server, plus **one live L1 smoke test** in the lab. See
+  [Live agent in the lab](#live-agent-in-the-lab) for the result and for what
+  is still not tested live.
 
 ## Test with fixtures
 
@@ -407,7 +408,18 @@ The Tetragon log is readable by root only, so the lab run needs root:
 4. Stop the agent with Ctrl+C or SIGTERM after the incident has been
    delivered. Activity while the agent is stopped is not seen.
 
-The live agent has not been run with a live Tetragon or the gateway yet.
+**Live test, 2027-01-01.** One L1 run at 12:37:20Z with a live Tetragon, the
+agent at commit `3a2be73` and the server at `cd6e185`. linux-vm-01, nexus-gw
+and windows-vm-01 all ran on one laptop, and the receiver was
+`l1_receiver.py` on 192.168.20.10:8443.
+
+- NX-LIN-001 fired, and the agent sent one incident automatically over TLS with
+  the endpoint token: 1 delivery attempt, 1 delivered, no transient failures.
+- The agent's telemetry line showed no losses.
+- The server showed high confidence and 1 matched connection.
+
+This is a lab smoke test, not evaluation evidence. Still not tested live: L2,
+L3, log rotation, a restart during activity, long runs and the noise run.
 
 ### Gate G1
 
