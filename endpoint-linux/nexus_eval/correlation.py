@@ -127,6 +127,10 @@ LIMITATIONS = [
     "Analyst pins are listed and treated as ambiguous; they are never automatic matches.",
     "Noise is not evaluated.",
     "Port reuse was tested with synthetic data only, not in the lab.",
+    (
+        "If two linked incidents hold the same connection and only one copy ties to the "
+        "manifest step, the other copy counts as a precision error (synthetic data only)."
+    ),
 ]
 
 

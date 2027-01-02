@@ -1,2 +1,53 @@
-# nexus-registry: conntrack -E reader. Roadmap: R9. Not written yet.
-# Least privilege: only CAP_NET_ADMIN (needed to read conntrack events).
+# nexus-registry: conntrack -E reader (server/registry.py, R4).
+# Least privilege: its own system user, only CAP_NET_ADMIN (conntrack reads kernel
+# connection events over netlink; the capability is inherited by the conntrack child),
+# no new privileges, read-only system.
+# Needs in /etc/nexus/nexus.env: NEXUS_DB_URL, NEXUS_ENDPOINT_IPS, NEXUS_GATEWAY_IPS,
+# NEXUS_INTERFACE_SUBNETS (real interface names, e.g. ens34:192.168.10.0/24,...).
+# Install (group nexus from server/deploy/setup-ti.sh; conntrack from apt conntrack):
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid nexus nexus-registry
+#   sudo cp server/systemd/nexus-registry.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now nexus-registry
+# Requires the conntrack sysctls from lab/gateway/gateway-setup.sh
+# (net.netfilter.nf_conntrack_timestamp=1, nf_conntrack_acct=1).
+# Rollback: systemctl disable --now nexus-registry; rm the unit; daemon-reload.
+[Unit]
+Description=NEXUS gateway connection registry (nexus-registry)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nexus-registry
+Group=nexus
+WorkingDirectory=/opt/nexus/repo
+EnvironmentFile=/etc/nexus/nexus.env
+ExecStart=/opt/nexus/venv/bin/python -m server.registry
+Restart=on-failure
+RestartSec=5
+
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# AF_NETLINK for conntrack events, AF_INET/AF_INET6/AF_UNIX for PostgreSQL.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+LockPersonality=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+UMask=0077
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
