@@ -1,7 +1,7 @@
-import {createContext, useContext, useEffect, useState, type ReactNode} from "react";
+import {createContext, useContext, useLayoutEffect, useEffect, useState, type ReactNode} from "react";
 import { createRoot } from "react-dom/client";
 import { useLocation, createBrowserRouter, RouterProvider, Link, NavLink, Outlet, Navigate, useLoaderData, useRouteError, isRouteErrorResponse } from "react-router-dom";
-import { getIncident, listAlerts, listResponses, listIncidents } from "./api";
+import { getIncident, loadMonitoring, listAlerts, listResponses, listIncidents } from "./api";
 import {Intelligence} from "./Intelligence";
 import { IncidentGraph, Connections } from "./IncidentEvidence";
 import {subscribe} from "./live";
@@ -14,7 +14,10 @@ import {Incidents, Responses} from "./Lists";
 import {Network} from "./Network";
 import {Icon} from "./WorkspaceUI";
 import {evidenceFile} from "./operations";
+import {Endpoints} from "./Endpoints";
 import "./workspace.css";
+import "./monitoring.css";
+import {Walkthrough, Techniques} from "./Walkthrough";
 
 function ErrorView({ detail = false }: { detail?: boolean }) {
   const error = useRouteError();
@@ -35,8 +38,8 @@ function download(view: Awaited<ReturnType<typeof getIncident>>) {
 const Identity = createContext<ReactNode>(null);
 function Frame() {
   const {pathname} = useLocation();
-  useEffect(() => {
-    const page = pathname === "/network" ? "Network alerts" : pathname === "/responses" ? "Response history" : "Incidents";
+  useLayoutEffect(() => {
+    const page = pathname === "/endpoints" ? "Endpoints" : pathname === "/network" ? "Network alerts" : pathname === "/responses" ? "Response history" : "Incidents";
     document.title = "NEXUS · " + page;
     window.scrollTo(0, 0);
   }, [pathname]);
@@ -51,6 +54,7 @@ function Frame() {
       <nav aria-label="Workspace">
         <NavLink to="/incidents"><Icon name="incidents"/>Incidents</NavLink>
         <NavLink to="/network"><Icon name="network"/>Network alerts</NavLink>
+        <NavLink to="/endpoints"><Icon name="server"/>Endpoints</NavLink>
         <NavLink to="/responses"><Icon name="history"/>Response history</NavLink>
       </nav>
       <div className="identity">{useContext(Identity)}</div>
@@ -68,6 +72,8 @@ function Detail({session}: {session: Session | null}) {
     <h1 className="title">{incident.title || incident.incident_id}</h1>
     <div className="meta"><strong>{incident.severity} severity</strong><span>{incident.status}</span><span>{incident.confidence} confidence</span></div>
     <p>{incident.endpoint_id} · {incident.os} · {incident.detected_at_utc}</p>
+    <Techniques ids={incident.technique_ids}/>
+    <Walkthrough key={"tour-"+incident.incident_id}/>
     <IncidentGraph {...view}/><section><h2>Evidence timeline</h2>{events.length === 0 && <p>No events recorded.</p>}
       {events.map(e => <div className="row" key={e.event_id}><time>{e.event.timestamp_utc.slice(11)} </time><div><b>{e.event.event_type.replaceAll("_"," ")}</b> · {e.role}<p>{e.event.file?.path || e.event.command_line || e.event.binary || e.event_id}</p></div></div>)}</section>
     <Connections {...view} session={session}/>
@@ -86,6 +92,7 @@ function Workspace({session, account, expire}: {session: Session | null; account
       {path: "incidents", loader: ({request}) => listIncidents(request.signal, session), element: <Incidents/>, errorElement: <ErrorView/>},
       {path: "incidents/:id", loader: ({params, request}) => getIncident(params.id!, request.signal, session), element: <Detail session={session}/>, errorElement: <ErrorView detail/>},
       {path: "network", loader: ({request}) => listAlerts(request.signal,session), element:<Network session={session}/>, errorElement:<ErrorView/>},
+      {path: "endpoints", loader: ({request}) => loadMonitoring(request.signal,session), element:<Endpoints/>, errorElement:<ErrorView/>},
       {path: "responses", loader: ({request}) => listResponses(request.signal,session), element:<Responses/>, errorElement:<ErrorView/>},
       {path: "*", element:<section><h1>Page not found</h1><Link to="/incidents">Return to incidents</Link></section>},
     ]}], {basename: import.meta.env.BASE_URL});

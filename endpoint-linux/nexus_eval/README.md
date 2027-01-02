@@ -223,6 +223,12 @@ ambiguous identity and activity outside observed slots. Unrepresented manifest
 links appear in a separate list so missing edges remain visible even when
 reported-edge precision is 100%.
 
+**Known limit: L2 expected-edge coverage.** L2's three connections go to one
+IP and port. The incident graph keeps one `CONNECTED_TO` edge per destination
+on purpose, while `compare` expects one per connection. An edge with several
+linked connections is `UNVERIFIABLE`, so L2 expected-edge coverage is 0/3 even
+when the run is detected. This is a known limit, not a detection failure.
+
 ### Report format 3.0 (M7)
 
 Format 3.0 adds enumeration values that a 2.0 consumer switching exhaustively
@@ -792,6 +798,11 @@ Each expected connection gets one outcome: `MATCHED`, `AMBIGUOUS`,
     information only and doesn't change precision.
 - In pooled figures (per scenario and total) each connection counts once. A
   connection judged in one run and left out in another counts as judged only.
+- **Known limit: one connection in two linked incidents.** If two linked
+  incidents hold the same connection and only one copy ties to the manifest
+  step, the other copy is untied. When it carries the gateway id credited to
+  the tied copy, it counts as a precision error (`MATCHED_NOT_IN_MANIFEST`).
+  Seen with synthetic data only.
 - **Left out of the metrics.** Every connection and attempt that no metric counts
   is listed under `outside_metrics`, with its count and state per category:
   `MATCHED_NOT_JUDGED`, `MATCHED_JOIN_UNRESOLVED`, `MATCHED_UNSUCCESSFUL_ATTEMPT`,

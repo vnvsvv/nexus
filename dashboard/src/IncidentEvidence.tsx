@@ -52,7 +52,7 @@ export function IncidentGraph({incident, server}: View) {
     }
   }
   const [note, setNote] = useState("");
-  return <section><h2>Incident graph</h2><p>Solid = observed, dashed = inferred.</p>
+  return <section data-step="graph"><h2>Incident graph</h2><p>Solid = observed, dashed = inferred.</p>
     {nodes.size ? <div className="incident-graph"><ReactFlow nodes={[...nodes.values()]} edges={edges}
       fitView minZoom={0.1} nodesDraggable={false} nodesConnectable={false}
       onEdgeMouseEnter={(_, e) => setNote(String(e.data?.note ?? ""))}
@@ -95,7 +95,11 @@ function PinForm({incident, connection, candidates, session}: {incident: string;
 
 export function Connections({incident, server, session}: View & {session: Session | null}) {
   const mayPin = fixtureMode || session?.role === "responder";
-  return <section><h2>Connections</h2>{!incident.connections.length && <p>No host connections recorded.</p>}
+  const hasScore=incident.connections.some(c=> {
+    const match=server.correlations.find(r=>r.connection_id===c.connection_id);
+    return server.network_evidence.some(e=>e.gateway_connection.gateway_connection_id===match?.gateway_connection_id && e.flows?.some(f=>f.ml));
+  });
+  return <section data-step="connections"><h2>Connections</h2>{!incident.connections.length && <p>No host connections recorded.</p>}
     {incident.connections.map(c => {
       const r = server.correlations.find(row => row.connection_id === c.connection_id);
       const evidence = server.network_evidence.find(e => e.gateway_connection.gateway_connection_id === r?.gateway_connection_id);
@@ -117,8 +121,8 @@ export function Connections({incident, server, session}: View & {session: Sessio
           <p>Original: {g.bytes_orig ?? "—"} bytes / {g.packets_orig ?? "—"} packets · Reply: {g.bytes_reply ?? "—"} bytes / {g.packets_reply ?? "—"} packets</p></>}
         {evidence?.flows?.map(f => <div key={f.flow_id}><h4>{f.application_name || f.flow_id}</h4>
           <p>{f.src_ip}:{f.src_port} → {f.dst_ip}:{f.dst_port}</p>
-          {f.ml && <p>{f.ml.label} · score {f.ml.score} · {f.ml.model_version}</p>}
+          {f.ml && <p data-step="prediction"><b>{f.ml.label}</b> · Raw score {f.ml.score} · Threshold {f.ml.threshold} · {f.ml.model_version}</p>}
           <details><summary>Flow features · {f.feature_version}</summary><pre>{JSON.stringify(f.features, null, 2)}</pre></details></div>)}
       </article>;
-    })}</section>;
+    })}{!hasScore && <p data-step="prediction">No model verdict reported for these connections.</p>}</section>;
 }

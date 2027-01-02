@@ -15,7 +15,7 @@ export function Intelligence({entries}: {entries: Entries}) {
     if (group) group.push(entry);
     else groups.set(key, [entry]);
   }
-  return <section className="intelligence">
+  return <section className="intelligence" data-step="intelligence">
     <h2>Threat intelligence</h2>
     {!groups.size && <p>No enrichment reported for this incident.</p>}
     {Array.from(groups, ([key, hits]) => <div key={key} className="indicator">

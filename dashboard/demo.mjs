@@ -1,3 +1,4 @@
+import {techniques} from "./techniques.mjs";
 // Isolated local demonstration. No proxy, no gateway credentials, no executor.
 import {randomUUID} from "node:crypto";
 import {readFile} from "node:fs/promises";
@@ -60,6 +61,13 @@ const items = cases.map(({incident:i,server})=>({
   local_response_status:i.local_response.status
 }));
 
+const endpoints = [
+  {endpoint_id:"linux-vm-01",os:"Linux",ip_addresses:["192.168.10.10"],sensor_status:"ok",
+    agent_version:"0.1.0",last_heartbeat_utc:at(7000),clock_offset_ms:-3.2,dry_run:true},
+  {endpoint_id:"windows-vm-01",os:"Windows",ip_addresses:["192.168.20.10"],sensor_status:"degraded",
+    agent_version:"0.1.0",last_heartbeat_utc:at(24000),clock_offset_ms:22,dry_run:true},
+];
+
 const history = ["queued","dry_run","delivered","denied","failed","executed"].map((status,i)=>{
   const {flow:f,incident_id} = alerts[i];
   const command_id = "cmd-demo-"+i;
@@ -83,6 +91,9 @@ async function respond(req,res,next) {
   if (req.method==="GET") {
     if (path==="/auth/session") return json({username:"demo",role:"responder",csrf_token:csrf,
       expires_utc:new Date(Date.now()+86400000).toISOString()});
+    if (path==="/api/v1/endpoints") return json(endpoints);
+    if (path==="/api/v1/stats") return json({incidents:items.length,endpoints:endpoints.length,commands:history.length});
+    if (path==="/api/v1/health") return json({status:"ok",model_version:flow.ml.model_version,server_time_utc:at(-20000)});
     if (path==="/api/v1/stream") {
       res.writeHead(200,{"Content-Type":"text/event-stream","Cache-Control":"no-cache"});
       res.write(": demo\n\n");
@@ -121,7 +132,7 @@ async function respond(req,res,next) {
 }
 
 const server = await createServer({
-  configFile:false,mode:"demo",envFile:false,define:{__NEXUS_FIXTURE_MODE__:"false"},
+  configFile:false,mode:"demo",envFile:false,define:{__NEXUS_TECHNIQUES__:JSON.stringify(techniques),__NEXUS_FIXTURE_MODE__:"false"},
   server:{host:"127.0.0.1",port:5178,strictPort:true,cors:false},
   plugins:[{name:"local-examples",configureServer(vite){
     vite.middlewares.use((req,res,next)=>respond(req,res,next).catch(next));
