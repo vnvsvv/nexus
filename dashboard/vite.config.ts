@@ -1,3 +1,4 @@
+import {techniques} from "./techniques.mjs";
 import { defineConfig } from "vite";
 
 export default defineConfig(({command, isPreview}) => {
@@ -10,7 +11,7 @@ export default defineConfig(({command, isPreview}) => {
   }
 
   const mockProxy = fixture ? {
-    "^/api/v1/(?:incidents(?:/[^/?]+(?:/correlations/[^/?]+/pin)?)?|network/alerts|response/commands)(?:[?].*)?$": {
+    "^/api/v1/(?:incidents(?:/[^/?]+(?:/correlations/[^/?]+/pin)?)?|health|stats|endpoints|network/alerts|response/commands)(?:[?].*)?$": {
       target: "http://127.0.0.1:8000",
       configure(proxy: import("vite").ProxyServer) {
         proxy.on("proxyReq", (request, incoming) => {
@@ -30,7 +31,7 @@ export default defineConfig(({command, isPreview}) => {
 
   return {
     base: development ? "/" : "/ui/",
-    define: {__NEXUS_FIXTURE_MODE__: JSON.stringify(Boolean(fixture))},
+    define: {__NEXUS_TECHNIQUES__:JSON.stringify(techniques),__NEXUS_FIXTURE_MODE__: JSON.stringify(Boolean(fixture))},
     server: {host: "127.0.0.1", proxy: apiProxy},
     preview: {proxy: {}},
   };

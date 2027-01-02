@@ -11,9 +11,9 @@ export function Incidents() {
   const active=q||severity||status||endpoint;
   return <>
     <Heading title="Incidents" description="Review detections, trace their evidence and investigate connections."/>
-    {items.length<total && <p>Filters and totals cover the latest {items.length} of {total} incidents.</p>}
+    {items.length<total && <p>Filters and breakdowns cover the latest {items.length} of {total} incidents.</p>}
     <div className="metrics">{([
-      ["incidents","Total incidents",items.length],
+      ["incidents","Total incidents",total],
       ["clock","Open",items.filter(i=>i.status==="open").length],
       ["bolt","Critical",items.filter(i=>i.severity==="critical").length],
       ["network","With ML flags",items.filter(i=>i.correlation_summary.ml_suspicious).length]
@@ -55,6 +55,7 @@ export function Responses() {
   });
   return <>
     <Heading title="Response history" description="Track gateway and endpoint commands from request to result."/>
+    {import.meta.env.MODE==="demo" && <p className="demo-notice">Simulated history. All outcomes are examples, including live-mode commands. No actions were executed.</p>}
     {history.length===500 && <p>Showing the latest 500 commands.</p>}
     <section className="records"><div className="toolbar">
       <Search value={q} set={setQ} hint="Search action, target, ID or analyst"/>
@@ -74,7 +75,7 @@ export function Responses() {
             <td data-label="Action / Target"><b className="capitalize">{c.action.replaceAll("_"," ")}</b>
               <small>{c.endpoint_id || (c.params.dst_ip ? c.params.dst_ip+":"+c.params.dst_port : c.target_kind)}</small></td>
             <td data-label="Requested by">{c.requested_by}</td>
-            <td data-label="Mode"><Badge value={c.dry_run?"simulation":"live"} label={c.dry_run?"Dry run":"Live"}/></td>
+            <td data-label="Mode"><Badge value={c.dry_run?"simulation":"live"} label={c.dry_run?"Dry run":import.meta.env.MODE==="demo"?"Live example":"Live"}/></td>
             <td data-label="Outcome"><Badge value={outcome} label={outcome==="dry_run"?"Simulated":undefined}/>{result && <small>{result.executor}</small>}</td>
             <td data-label="Incident"><Related id={c.incident_id}/></td>
             <td data-label="Details"><button className="toggle" aria-label={"Inspect "+id} aria-expanded={expanded} onClick={()=>setSelected(expanded?undefined:id)}><Icon name="next"/></button></td>
