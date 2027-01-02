@@ -1,6 +1,6 @@
 # Does the destination port explain the false alarms?
 
-Removing only `l4_dst_port` prevented 41 false alarms on UNSW and 18 on CSE. The new forest still flagged **87,907 of 88,048 benign CSE flows**. Keep the released 24-feature model frozen for lab evaluation. Neither candidate meets the external 1% false-positive target.
+Removing `l4_dst_port`, retraining and selecting a new threshold (0.060 to 0.092) yielded 41 fewer false alarms on UNSW and 18 fewer on CSE. The new forest still flagged **87,907 of 88,048 benign CSE flows**. Keep the released 24-feature model frozen for lab evaluation. Neither candidate meets the external 1% false-positive target.
 
 [Full report and model card](Report.pdf) · [All six comparisons](Comparison.csv) · [Recorded metrics and input digests](ablation.json)
 
