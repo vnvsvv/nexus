@@ -116,6 +116,20 @@ python -m ml.lab parity --live "$FLOW_ID" /private/l1-row.json
 
 There is no automatic fallback, proxy or redirect. Do not turn off certificate verification or put tokens in command arguments, reports or messages.
 
+### Complete NOISE export on the gateway
+
+For Omar's noise-only run, keep the original manifest. Once ingestion has settled, the gateway operator can export **every** linked and unlinked alert in the half-open UTC window and every incident for the manifest endpoint. The browser list and the alerts API stop at 500. This path does not use those lists.
+
+Use the gateway Python environment with the repository packages and psycopg from server/requirements.txt. Run from the repository root with an existing PostgreSQL service profile for this lab database. The example name below is illustrative. Use a read-only account with visibility of all relevant rows and SELECT access to network_alerts (alert_id, created_utc) and incidents (endpoint_id, incident_id, detected_at_utc). Keep credentials in the operator's private PostgreSQL configuration.
+
+```sh
+export PGSERVICE=nexus_lab_reader
+python -m ml.noise_export /private/NOISE.json /private/run-01
+python -m ml.lab noise-run /private/NOISE.json /private/run-01/alerts.json /private/run-01/incidents.json
+```
+
+The destination must be new. In one repeatable-read, read-only snapshot the tool checks database totals against the distinct counts from noise-run. An undated row of unknown relevance or a count mismatch stops the export. Keep the manifest, the two minimal ID/time arrays and result.json together. Discard an incomplete run without result.json. A database snapshot proves only which rows were visible at export time. If late records arrive, repeat in a fresh directory. Document clock synchronization and continuous detection separately, and mark offline replay explicitly. A zero with missing coverage is unmeasured.
+
 ### Frozen baseline in the isolated lab
 
 On the external CSE sample, ROC AUC was 0.136 for RF and 0.191 for XGBoost. Both values fall below 0.5, so check whether flow encoding and direction differ across datasets. The scores alone cannot establish the cause. Keep the thresholds frozen for lab evaluation.
